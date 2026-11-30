@@ -185,6 +185,8 @@ void App::drawSettings() {
 
     sectionLabel("О приложении");
     {
+        Rect v = row(30);
+        ui.label(v, "Версия " + (plat.appVersion.empty() ? std::string("разработка") : plat.appVersion), 14, theme::text, 0);
         Rect hint = row(60);
         ui.label(hint, "PrismLab: сцены и анимация на телефоне. Настройки хранятся на устройстве и не требуют сети.", 12, theme::textDim, 0);
     }

@@ -869,7 +869,7 @@ bool Scene::boxOfObject(const Object& o, Vec3& centerW, Quat& q, Vec3& half, Vec
 }
 
 void Scene::bakePhysics() {
-    if (baking_) return;
+    if (baking_ || deferBake_) return;
     uint64_t sig = physSignature();
     if (phys_.valid && phys_.sig == sig) return;
     phys_.mats.clear();

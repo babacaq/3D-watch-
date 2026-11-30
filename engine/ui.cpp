@@ -23,12 +23,12 @@ bool gradient() { return cur == 2; }
 void apply(int id) {
     if (id < 0 || id >= kCount) id = 0;
     cur = id;
-    if (id == 0) {  // нейтральный графит и оранжевый акцент, без фиолетового
-        bg = Col::hex(0x0A0A0B); panel = Col::hex(0x141416); panel2 = Col::hex(0x1C1C1F); widget = Col::hex(0x2A2A2E); widgetHot = Col::hex(0x3A3A40);
-        accent = Col::hex(0xFF7A1A); accent2 = Col::hex(0x4DB8FF); text = Col::hex(0xF2F2F2); textDim = Col::hex(0x9A9AA2);
-        danger = Col::hex(0xE5484D); ok = Col::hex(0x3DD68C); keyCol = Col::hex(0xFFC83D); line = Col::hex(0x2E2E33); orange = Col::hex(0xFFB020);
-        onAccent = Col::hex(0x141414); accentEnd = accent; overlay = Col(0.04f, 0.04f, 0.045f, 0.62f); shade = Col(0, 0, 0, 0.7f);
-        popup = Col(0.06f, 0.06f, 0.07f, 0.92f); homeTop = Col::hex(0x161618); thumb = Col::hex(0x1E1E21);
+    if (id == 0) {  // нейтральный графит как в Prisma 3D: серые панели, тонкие линии, один спокойный синий акцент
+        bg = Col::hex(0x161618); panel = Col::hex(0x212124); panel2 = Col::hex(0x2A2A2E); widget = Col::hex(0x37373C); widgetHot = Col::hex(0x47474D);
+        accent = Col::hex(0x3B82F6); accent2 = Col::hex(0xBFD8FF); text = Col::hex(0xECECEE); textDim = Col::hex(0x95959D);
+        danger = Col::hex(0xE5484D); ok = Col::hex(0x3DD68C); keyCol = Col::hex(0xF5C542); line = Col::hex(0x3A3A40); orange = Col::hex(0xF59E0B);
+        onAccent = Col::hex(0xFFFFFF); accentEnd = accent; overlay = Col(0.07f, 0.07f, 0.08f, 0.62f); shade = Col(0, 0, 0, 0.62f);
+        popup = Col(0.13f, 0.13f, 0.14f, 0.96f); homeTop = Col::hex(0x1E1E21); thumb = Col::hex(0x2A2A2E);
     } else if (id == 1) {
         bg = Col::hex(0xEDEDF0); panel = Col::hex(0xFFFFFF); panel2 = Col::hex(0xF5F5F7); widget = Col::hex(0xE3E3E8); widgetHot = Col::hex(0xD2D2DA);
         accent = Col::hex(0x1F6FEB); accent2 = Col::hex(0x0B6BC9); text = Col::hex(0x16161A); textDim = Col::hex(0x666672);
@@ -209,17 +209,18 @@ void Gfx::quad(const Rect& r, float m, const Col& top, const Col& bot, float hx,
     vtx(x0, y1, lx0, ly1, bot, hx, hy, rad, mode, sw);
 }
 
+static const float kRound = 0.7f;  // чуть строже углы, меньше «пузырьков»
 void Gfx::rect(const Rect& r, const Col& c, float radius) {
     if (r.w <= 0 || r.h <= 0 || c.a <= 0) return;
-    quad(r, 1.f, c, c, r.w * 0.5f, r.h * 0.5f, std::min(radius, std::min(r.w, r.h) * 0.5f), 0, 0);
+    quad(r, 1.f, c, c, r.w * 0.5f, r.h * 0.5f, std::min(radius * kRound, std::min(r.w, r.h) * 0.5f), 0, 0);
 }
 void Gfx::rectGrad(const Rect& r, const Col& top, const Col& bot, float radius) {
     if (r.w <= 0 || r.h <= 0) return;
-    quad(r, 1.f, top, bot, r.w * 0.5f, r.h * 0.5f, std::min(radius, std::min(r.w, r.h) * 0.5f), 0, 0);
+    quad(r, 1.f, top, bot, r.w * 0.5f, r.h * 0.5f, std::min(radius * kRound, std::min(r.w, r.h) * 0.5f), 0, 0);
 }
 void Gfx::stroke(const Rect& r, const Col& c, float radius, float width) {
     if (r.w <= 0 || r.h <= 0 || c.a <= 0) return;
-    quad(r, 1.f, c, c, r.w * 0.5f, r.h * 0.5f, std::min(radius, std::min(r.w, r.h) * 0.5f), 2, width);
+    quad(r, 1.f, c, c, r.w * 0.5f, r.h * 0.5f, std::min(radius * kRound, std::min(r.w, r.h) * 0.5f), 2, width);
 }
 
 void Gfx::image(GLuint tex, const Rect& r, float alpha) {

@@ -135,6 +135,7 @@ bool App::importModelPath(const std::string& path, std::string* err) {
     float maxDur = 0;
     for (auto& c : m->clips) maxDur = std::max(maxDur, c.duration);
     int id = scene.addModel(std::move(m), path, stemOf(path));
+    libraryAdd(path);
     uploadPending();
     if (maxDur > 0) {
         int need = (int)std::ceil(maxDur * scene.proj.fps) + scene.proj.frameStart;
@@ -282,6 +283,7 @@ void App::touch(int action, int id, float x, float y) { events_.push_back({actio
 
 bool App::onBack() {
     if (settingsOpen_ && modal_.kind == Modal::None) { settingsOpen_ = false; return true; }
+    if (libOpen_ && modal_.kind == Modal::None) { libOpen_ = false; return true; }
     if (modal_.kind != Modal::None) {
         if (exp_.kind == Export::None) modal_ = Modal();
         return true;
@@ -307,14 +309,14 @@ void App::layout() {
     rTop_ = Rect(0, 0, (float)W_, topH);
     bool open = tab_ != Tab::None;
     if (!land_) {
-        float barH = 78 * S, tlH = ((open ? 150 : 164) + (tlTall_ ? 104 : 0)) * S;
+        float barH = 78 * S, tlH = ((open ? 150 : 164) + (tlTall_ ? 104 : 0) + (tlCtxBar_ ? 31 : 0)) * S;
         float panelH = open ? std::min(H_ * 0.36f, 330.f * S) : 0.f;
         rTab_ = Rect(0, H_ - barH, (float)W_, barH);
         rTL_ = Rect(0, rTab_.y - tlH, (float)W_, tlH);
         rPanel_ = Rect(0, rTL_.y - panelH, (float)W_, panelH);
         rVP_ = Rect(0, topH, (float)W_, rPanel_.y - topH);
     } else {
-        float barW = 88 * S, tlH = (140 + (tlTall_ ? 100 : 0)) * S;
+        float barW = 88 * S, tlH = (140 + (tlTall_ ? 100 : 0) + (tlCtxBar_ ? 31 : 0)) * S;
         float panelW = open ? std::min(W_ * 0.42f, 380.f * S) : 0.f;
         rTab_ = Rect(W_ - barW, topH, barW, H_ - topH);
         rPanel_ = Rect(rTab_.x - panelW, topH, panelW, H_ - topH);
@@ -419,6 +421,8 @@ void App::frame(double now) {
         if (edge) break;
     }
 
+    // пока палец на экране физика не пересчитывается: перетаскивание гизмо/ползунка иначе запускало пересчёт каждый кадр
+    scene.setPhysicsDeferred(primary_.down && !home_);
     uploadPending();
     ui.S = density_ * settings.uiScale;
     updateCameraMotion();
@@ -448,7 +452,7 @@ void App::frame(double now) {
     renderViewport();
 
     ui.begin(W_, H_, density_ * settings.uiScale, primary_, dt_);
-    ui.blocked = modal_.kind != Modal::None || settingsOpen_;
+    ui.blocked = modal_.kind != Modal::None || settingsOpen_ || libOpen_;
     vpId_ = ui.zone(rVP_);
     drawTopBar();
     drawViewportOverlay();
@@ -458,6 +462,7 @@ void App::frame(double now) {
     if (!ui.blocked) viewportGestures();
     ui.blocked = modal_.kind != Modal::None;
     glViewport(0, 0, W_, H_);
+    drawLibrary();
     drawSettings();
     ui.blocked = false;
     drawModal();
@@ -648,20 +653,30 @@ int App::gizmoHit(float x, float y) {
     gizmoGeometry(O, L, ax);
     float ox, oy;
     if (!project(O, ox, oy)) return -1;
-    float best = ui.dp(24);
+    float best = ui.dp(gm == 1 ? 28 : 24);
     int hitId = -1;
+    Vec3 fwd = normalize(-Vec3(view_.view.m[2], view_.view.m[6], view_.view.m[10]));
+    Vec3 camR(view_.view.m[0], view_.view.m[4], view_.view.m[8]), camU(view_.view.m[1], view_.view.m[5], view_.view.m[9]);
+    float hitParam = 0.f;  // положение точки захвата на кольце (угол)
+    Vec3 hitU, hitV;       // базис плоскости выбранного кольца
+    float hitR = 0.f;
     if (std::hypot(ox - x, oy - y) < ui.dp(20) && gm != 1) { hitId = 3; best = std::hypot(ox - x, oy - y) - ui.dp(2); }
     for (int i = 0; i < 3; i++) {
         if (gm == 1) {
+            // кольца: берём только половину, обращённую к камере (задняя половина рисуется бледно и не ловит касание)
             Vec3 u = ax[(i + 1) % 3], v = ax[(i + 2) % 3];
-            float px0 = 0, py0 = 0;
+            float px0 = 0, py0 = 0, a0 = 0;
             bool have = false;
-            for (int k = 0; k <= 48; k++) {
-                float a = 6.2831853f * k / 48.f;
+            for (int k = 0; k <= 72; k++) {
+                float a = 6.2831853f * k / 72.f;
+                Vec3 off = (u * std::cos(a) + v * std::sin(a)) * (L * 0.85f);
                 float sx, sy;
-                if (!project(O + (u * std::cos(a) + v * std::sin(a)) * (L * 0.85f), sx, sy)) { have = false; continue; }
-                if (have) { float d = distPointSeg(x, y, px0, py0, sx, sy); if (d < best) { best = d; hitId = i; } }
-                px0 = sx; py0 = sy; have = true;
+                if (dot(off, fwd) > L * 0.12f || !project(O + off, sx, sy)) { have = false; continue; }
+                if (have) {
+                    float d = distPointSeg(x, y, px0, py0, sx, sy);
+                    if (d < best) { best = d; hitId = i; hitParam = (a0 + a) * 0.5f; hitU = u; hitV = v; hitR = L * 0.85f; }
+                }
+                px0 = sx; py0 = sy; a0 = a; have = true;
             }
         } else {
             float sx, sy;
@@ -669,6 +684,25 @@ int App::gizmoHit(float x, float y) {
             float d = distPointSeg(x, y, ox, oy, sx, sy);
             if (d < best) { best = d; hitId = i; }
         }
+    }
+    if (gm == 1) {
+        // внешнее кольцо: вращение вокруг направления взгляда
+        float px0 = 0, py0 = 0, a0 = 0;
+        bool have = false;
+        for (int k = 0; k <= 72; k++) {
+            float a = 6.2831853f * k / 72.f;
+            float sx, sy;
+            if (!project(O + (camR * std::cos(a) + camU * std::sin(a)) * (L * 1.02f), sx, sy)) { have = false; continue; }
+            if (have) {
+                float d = distPointSeg(x, y, px0, py0, sx, sy);
+                if (d < best - ui.dp(3)) { best = d; hitId = 3; hitParam = (a0 + a) * 0.5f; hitU = camR; hitV = camU; hitR = L * 1.02f; }
+            }
+            px0 = sx; py0 = sy; a0 = a; have = true;
+        }
+        // внутри круга: вращение «шаром»
+        float rx, ry;
+        float rpx = project(O + camR * (L * 0.85f), rx, ry) ? std::hypot(rx - ox, ry - oy) : ui.dp(70);
+        if (hitId < 0 && std::hypot(ox - x, oy - y) < rpx) hitId = 4;
     }
     if (hitId < 0) return -1;
     // начало перетаскивания
@@ -683,14 +717,23 @@ int App::gizmoHit(float x, float y) {
     rayFromScreen(x, y, ro, rd);
     if (hitId < 3) gAxis_ = ax[hitId];
     if (gm == 1) {
-        Vec3 n = gAxis_;
-        float den = dot(n, rd);
-        Vec3 h = std::fabs(den) > 0.08f ? ro + rd * (dot(O - ro, n) / den) : O;
-        Vec3 u = std::fabs(n.y) < 0.9f ? normalize(cross({0, 1, 0}, n)) : Vec3(1, 0, 0);
-        Vec3 v = cross(n, u);
-        gAng0_ = std::atan2(dot(h - O, v), dot(h - O, u));
-        gAngPrev_ = gAng0_;
+        if (hitId == 3) gAxis_ = cross(camR, camU);  // «на нас»
         gAngAcc_ = 0;
+        gAng0_ = hitParam;
+        if (hitId <= 3) {
+            // направление пальца по экрану, которое увеличивает угол: касательная к кольцу в точке захвата
+            Vec3 p0 = O + (hitU * std::cos(hitParam) + hitV * std::sin(hitParam)) * hitR;
+            Vec3 tg = (hitV * std::cos(hitParam) - hitU * std::sin(hitParam)) * hitR;
+            float sx0, sy0, sx1, sy1;
+            gTanX_ = 1; gTanY_ = 0;
+            if (project(p0, sx0, sy0) && project(p0 + tg * 0.05f, sx1, sy1)) {
+                float dx = sx1 - sx0, dy = sy1 - sy0, l = std::hypot(dx, dy);
+                if (l > 1e-4f) { gTanX_ = dx / l; gTanY_ = dy / l; }
+            }
+            float rx, ry;
+            gRingPx_ = project(O + hitU * hitR, rx, ry) ? std::max(ui.dp(40), std::hypot(rx - ox, ry - oy)) : ui.dp(70);
+            if (hitId == 3) gRingPx_ = std::max(gRingPx_, ui.dp(70));
+        }
     } else if (hitId < 3) {
         Vec3 a = gAxis_, w0 = O - ro;
         float b = dot(a, rd), d = dot(a, w0), e = dot(rd, w0), den = 1.f - b * b;
@@ -739,23 +782,24 @@ void App::gizmoDrag(float x, float y) {
         W = translation(delta) * gW0_;
         boneMove = delta;
     } else if (gm == 1) {
-        Vec3 n = gAxis_;
-        float den = dot(n, rd), ang;
-        if (std::fabs(den) > 0.08f) {
-            Vec3 h = ro + rd * (dot(O - ro, n) / den);
-            Vec3 u = std::fabs(n.y) < 0.9f ? normalize(cross({0, 1, 0}, n)) : Vec3(1, 0, 0);
-            Vec3 v = cross(n, u);
-            float a = std::atan2(dot(h - O, v), dot(h - O, u));
-            float d = a - gAngPrev_;
-            while (d > kPi) d -= 2 * kPi;
-            while (d < -kPi) d += 2 * kPi;
-            gAngAcc_ += d;
-            gAngPrev_ = a;
-            ang = gAngAcc_;
-        } else ang = (x - gStartX_) * 0.01f;
-        if (snap_) ang = std::round(ang / (kPi / 12.f)) * (kPi / 12.f);
-        W = translation(O) * axisAngle(n, ang) * translation(-O) * gW0_;
-        boneRot = quatAxisAngle(n, ang);
+        float ang;
+        Mat4 Rm;
+        if (gizmoActive_ == 4) {
+            // шар: сдвиг пальца вращает вокруг осей экрана
+            Vec3 right(view_.view.m[0], view_.view.m[4], view_.view.m[8]), up(view_.view.m[1], view_.view.m[5], view_.view.m[9]);
+            float k = 0.011f / std::max(0.5f, ui.S) * ui.S;
+            Quat q = quatAxisAngle(up, (x - gStartX_) * k) * quatAxisAngle(right, (y - gStartY_) * k);
+            W = translation(O) * fromQuat(q) * translation(-O) * gW0_;
+            boneRot = q;
+            gAngAcc_ = 0;
+        } else {
+            Vec3 n = gAxis_;
+            ang = ((x - gStartX_) * gTanX_ + (y - gStartY_) * gTanY_) / std::max(1.f, gRingPx_);
+            if (snap_) ang = std::round(ang / (kPi / 12.f)) * (kPi / 12.f);
+            gAngAcc_ = ang;
+            W = translation(O) * axisAngle(n, ang) * translation(-O) * gW0_;
+            boneRot = quatAxisAngle(n, ang);
+        }
     } else {
         float f;
         Mat4 S;
@@ -806,10 +850,23 @@ void App::drawGizmo() {
     for (int i = 0; i < 3; i++) {
         const float* c = gizmoActive_ == i ? act : cols[i];
         if (gm == 1) {
+            // кольцо: передняя половина яркая и толстая, задняя бледная и тонкая; активное подсвечено и показывает угол
             Vec3 u = ax[(i + 1) % 3], v = ax[(i + 2) % 3];
-            for (int k = 0; k < 48; k++) {
-                float a0 = 6.2831853f * k / 48.f, a1 = 6.2831853f * (k + 1) / 48.f;
-                lb.add(O + (u * std::cos(a0) + v * std::sin(a0)) * (L * 0.85f), O + (u * std::cos(a1) + v * std::sin(a1)) * (L * 0.85f), c, w);
+            bool dimOthers = gizmoActive_ >= 0 && gizmoActive_ != i;
+            for (int k = 0; k < 64; k++) {
+                float a0 = 6.2831853f * k / 64.f, a1 = 6.2831853f * (k + 1) / 64.f;
+                Vec3 p0 = (u * std::cos(a0) + v * std::sin(a0)) * (L * 0.85f), p1 = (u * std::cos(a1) + v * std::sin(a1)) * (L * 0.85f);
+                bool front = dot((p0 + p1) * 0.5f, f) <= L * 0.12f;
+                float col4[4] = {c[0], c[1], c[2], front ? (dimOthers ? 0.35f : 1.f) : 0.22f};
+                lb.add(O + p0, O + p1, col4, front ? w * (gizmoActive_ == i ? 1.5f : 1.f) : w * 0.45f);
+            }
+            if (gizmoActive_ == i && std::fabs(gAngAcc_) > 1e-3f) {
+                // дуга от точки захвата до текущего угла
+                int n = std::max(2, (int)(std::fabs(gAngAcc_) / 0.12f));
+                for (int k = 0; k < n; k++) {
+                    float t0 = gAng0_ + gAngAcc_ * k / n, t1 = gAng0_ + gAngAcc_ * (k + 1) / n;
+                    lb.add(O + (u * std::cos(t0) + v * std::sin(t0)) * (L * 0.7f), O + (u * std::cos(t1) + v * std::sin(t1)) * (L * 0.7f), act, w * 1.2f);
+                }
             }
         } else {
             Vec3 tip = O + ax[i] * L;
@@ -833,6 +890,23 @@ void App::drawGizmo() {
             }
         }
     }
+    if (gm == 1) {
+        // внешнее кольцо: вращение вокруг направления взгляда
+        Vec3 cr(view_.view.m[0], view_.view.m[4], view_.view.m[8]), cu(view_.view.m[1], view_.view.m[5], view_.view.m[9]);
+        const float* c = gizmoActive_ == 3 ? act : white;
+        float ca[4] = {c[0], c[1], c[2], gizmoActive_ == 3 ? 1.f : (gizmoActive_ >= 0 ? 0.25f : 0.7f)};
+        for (int k = 0; k < 64; k++) {
+            float a0 = 6.2831853f * k / 64.f, a1 = 6.2831853f * (k + 1) / 64.f;
+            lb.add(O + (cr * std::cos(a0) + cu * std::sin(a0)) * (L * 1.02f), O + (cr * std::cos(a1) + cu * std::sin(a1)) * (L * 1.02f), ca, w * (gizmoActive_ == 3 ? 1.4f : 0.8f));
+        }
+        if (gizmoActive_ == 3 && std::fabs(gAngAcc_) > 1e-3f) {
+            int n = std::max(2, (int)(std::fabs(gAngAcc_) / 0.12f));
+            for (int k = 0; k < n; k++) {
+                float t0 = gAng0_ + gAngAcc_ * k / n, t1 = gAng0_ + gAngAcc_ * (k + 1) / n;
+                lb.add(O + (cr * std::cos(t0) + cu * std::sin(t0)) * (L * 0.9f), O + (cr * std::cos(t1) + cu * std::sin(t1)) * (L * 0.9f), act, w * 1.2f);
+            }
+        }
+    }
     if (gm != 1) {
         const float* c = gizmoActive_ == 3 ? act : white;
         Vec3 r1 = Vec3(view_.view.m[0], view_.view.m[4], view_.view.m[8]) * (L * 0.1f), u1 = Vec3(view_.view.m[1], view_.view.m[5], view_.view.m[9]) * (L * 0.1f);
@@ -846,6 +920,24 @@ void App::drawGizmo() {
     lb.flush(view_.proj * view_.view, (int)viewRect_.w, (int)viewRect_.h, 1.f, false);
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, W_, H_);
+    if (gm == 1) {
+        float ox, oy;
+        if (project(O, ox, oy)) {
+            Vec3 cr(view_.view.m[0], view_.view.m[4], view_.view.m[8]);
+            float rx, ry;
+            float rpx = project(O + cr * (L * 0.85f), rx, ry) ? std::hypot(rx - ox, ry - oy) : ui.dp(70);
+            // лёгкая подложка: внутри круга можно вращать «шаром»
+            ui.g.circle(ox, oy, rpx, Col(1, 1, 1, gizmoActive_ == 4 ? 0.10f : 0.035f));
+            if (gizmoActive_ >= 0 && gizmoActive_ <= 3 && std::fabs(gAngAcc_) > 1e-3f) {
+                char buf[24];
+                std::snprintf(buf, sizeof buf, "%+.0f°", gAngAcc_ * 180.f / kPi);
+                float fs = 15 * ui.S, tw = ui.g.textWidth(buf, fs) + 18 * ui.S;
+                Rect lr(ox - tw * 0.5f, oy - rpx - 34 * ui.S, tw, 26 * ui.S);
+                ui.g.rect(lr, theme::overlay.alpha(1.2f), 13 * ui.S);
+                ui.g.textIn(lr, buf, fs, theme::text, 1);
+            }
+        }
+    }
 }
 
 void App::viewportGestures() {
@@ -863,8 +955,9 @@ void App::viewportGestures() {
             if (boneScreenPos(*so, selBone_, bx, by) && std::hypot(bx - ui.downX(), by - ui.downY()) < ui.dp(34)) boneGrab = true;
         }
         if (boneGrab) { gest_ = Gest::Bone; ui.claimPointer(); }
-        else if (h >= 0) { gest_ = Gest::Gizmo; gizmoActive_ = h; ui.claimPointer(); }
-        else gest_ = Gest::Armed;
+        else if (h == 4) { gest_ = Gest::Armed; gizmoActive_ = 4; gTrackPending_ = true; }  // тап выберет, сдвиг повернёт
+        else if (h >= 0) { gest_ = Gest::Gizmo; gizmoActive_ = h; ui.claimPointer(); gTrackPending_ = false; }
+        else { gest_ = Gest::Armed; gTrackPending_ = false; }
     }
     if (gest_ == Gest::Bone) {
         if (ui.pointerDown() && ui.moved()) { ui.claimPointer(); boneDrag(ui.dragDx(), ui.dragDy()); }
@@ -875,6 +968,10 @@ void App::viewportGestures() {
             gest_ = Gest::Pinch;
             pinchPrevD_ = std::hypot(ui.px() - second->x, ui.py() - second->y);
             pinchMx_ = (ui.px() + second->x) * 0.5f; pinchMy_ = (ui.py() + second->y) * 0.5f;
+            ui.claimPointer();
+        } else if (gTrackPending_ && gest_ == Gest::Armed && ui.pointerDown() && ui.moved()) {
+            gest_ = Gest::Gizmo;  // начали тянуть внутри кольца: вращаем шаром
+            gTrackPending_ = false;
             ui.claimPointer();
         } else if (ui.pointerDown() && ui.moved()) {
             if (gest_ == Gest::Armed) gest_ = Gest::Orbit;
@@ -915,6 +1012,7 @@ void App::viewportGestures() {
         if (gest_ == Gest::Gizmo || gest_ == Gest::Bone) { scene.simulateTo((int)std::lround(frameF_)); }
         gest_ = Gest::None;
         gizmoActive_ = -1;
+        gTrackPending_ = false;
         editStarted_ = false;
     }
     if (!ui.pointerDown() && !ui.releasedNow()) { gest_ = Gest::None; gizmoActive_ = -1; }

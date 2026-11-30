@@ -894,7 +894,7 @@ void Renderer::gatherLights(Scene& sc, FrameLights& fl) {
     } else { sceneCenter_ = {0, 0.5f, 0}; sceneRadius_ = 4.f; }
 }
 
-void Renderer::shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& lightVP, float jitterCone) {
+void Renderer::shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& lightVP, float jitterCone, const View* cam) {
     Vec3 L = fl.sunDir;
     if (jitterCone > 0.f) {
         // сдвиг направления света внутри конуса: мягкие тени при накоплении
@@ -906,7 +906,57 @@ void Renderer::shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& ligh
     }
     float R = sceneRadius_;
     Vec3 up = std::fabs(L.y) > 0.95f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
-    lightVP = ortho(-R, R, -R, R, 0.1f, R * 6.f) * lookAt(sceneCenter_ + L * (R * 3.f), sceneCenter_, up);
+    // Карта теней «по камере»: ортографический ящик обнимает только ту часть сцены, которую видно, поэтому
+    // вблизи текселей хватает на мелкие детали (раньше карта растягивалась на всю сцену и давала полосы и ступеньки).
+    float half = R, cx = 0.f, cy = 0.f;
+    float D = R * 3.f;
+    Mat4 lv = lookAt(sceneCenter_ + L * D, sceneCenter_, up);
+    if (cam) {
+        Mat4 inv = inverse(cam->proj * cam->view);
+        float maxDist = length(cam->eye - sceneCenter_) + R;
+        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+        bool ok = true;
+        for (int i = 0; i < 4; i++) {
+            float x = (i & 1) ? 1.f : -1.f, y = (i & 2) ? 1.f : -1.f;
+            float pn[4] = {x, y, -1.f, 1.f}, pf[4] = {x, y, 1.f, 1.f};
+            auto unproject = [&](const float* q, Vec3& out) {
+                float w = inv.m[3] * q[0] + inv.m[7] * q[1] + inv.m[11] * q[2] + inv.m[15] * q[3];
+                if (std::fabs(w) < 1e-12f) return false;
+                out = Vec3((inv.m[0] * q[0] + inv.m[4] * q[1] + inv.m[8] * q[2] + inv.m[12] * q[3]) / w,
+                           (inv.m[1] * q[0] + inv.m[5] * q[1] + inv.m[9] * q[2] + inv.m[13] * q[3]) / w,
+                           (inv.m[2] * q[0] + inv.m[6] * q[1] + inv.m[10] * q[2] + inv.m[14] * q[3]) / w);
+                return true;
+            };
+            Vec3 a, b;
+            if (!unproject(pn, a) || !unproject(pf, b)) { ok = false; break; }
+            float len = length(b - a);
+            if (len > maxDist) b = a + (b - a) * (maxDist / len);
+            for (const Vec3& q : {a, b}) {
+                Vec3 l = transformPoint(lv, q);
+                lo[0] = std::min(lo[0], l.x); hi[0] = std::max(hi[0], l.x);
+                lo[1] = std::min(lo[1], l.y); hi[1] = std::max(hi[1], l.y);
+            }
+        }
+        if (ok) {
+            // не выходим за шар сцены (центр шара в координатах света это (0,0,-D))
+            lo[0] = std::max(lo[0], -R); hi[0] = std::min(hi[0], R);
+            lo[1] = std::max(lo[1], -R); hi[1] = std::min(hi[1], R);
+            if (hi[0] - lo[0] > 0.05f && hi[1] - lo[1] > 0.05f) {
+                float w = std::max(hi[0] - lo[0], hi[1] - lo[1]) * 0.5f * 1.06f;
+                w = std::max(w, 0.4f);
+                // ступенчатый размер: при плавном зуме тени не «плывут»
+                float stepLog = std::ceil(std::log(w) / std::log(1.15f));
+                w = std::min(R, std::pow(1.15f, stepLog));
+                float texel = 2.f * w / (float)shadowSize_;
+                cx = std::floor((lo[0] + hi[0]) * 0.5f / texel + 0.5f) * texel;
+                cy = std::floor((lo[1] + hi[1]) * 0.5f / texel + 0.5f) * texel;
+                half = w;
+            }
+        }
+    }
+    shHalf_ = half;
+    shDepth_ = 2.f * R + 0.2f;
+    lightVP = ortho(cx - half, cx + half, cy - half, cy + half, D - R - 0.1f, D + R + 0.1f) * lv;
     lastLightVP_ = lightVP;
     glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
     glViewport(0, 0, shadowSize_, shadowSize_);
@@ -1122,8 +1172,8 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glBindTexture(GL_TEXTURE_2D, shadowTex_ ? shadowTex_ : whiteTex_);
     if (rawSampler_) glBindSampler(6, rawSampler_);
     glUniform1i(L_.shadowRaw, 6);
-    glUniform1f(L_.uvPerM, 1.f / (2.f * std::max(0.5f, sceneRadius_)));
-    glUniform1f(L_.shRange, std::max(0.5f, sceneRadius_) * 6.f);
+    glUniform1f(L_.uvPerM, 1.f / (2.f * std::max(0.2f, shHalf_)));
+    glUniform1f(L_.shRange, std::max(1.f, shDepth_));
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(L_.nPl, fl.n);
     float pl[32], plc[24];
@@ -1425,7 +1475,7 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     hasSun_ = fl.hasSun; sunDir_ = fl.sunDir; contactOn_ = sc.render.contactShadows;
     Mat4 lvp;
     bool sh = sc.render.shadows && fl.hasSun && shadowFbo_;
-    if (sh) shadowPass(sc, fl, 0, lvp, 0.f);
+    if (sh) shadowPass(sc, fl, 0, lvp, 0.f, &v);
     ensureSet(rt_, rw, rh, false);
     scenePass(sc, rt_, v, sh ? lvp : Mat4(), fl, 0, true, &ov);
     bool useAo = sc.render.ao;
@@ -1469,7 +1519,7 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
         jv.proj.m[8] += jx * 2.f / w;
         jv.proj.m[9] += jy * 2.f / h;
         Mat4 lvp;
-        if (sh) shadowPass(sc, fl, i, lvp, samples > 1 ? 0.02f * std::max(0.2f, sc.render.shadowSoft) : 0.f);
+        if (sh) shadowPass(sc, fl, i, lvp, samples > 1 ? 0.02f * std::max(0.2f, sc.render.shadowSoft) : 0.f, &v);
         scenePass(sc, st_, jv, sh ? lvp : Mat4(), fl, i, false, nullptr);
         if (sc.render.ao) ssaoPass(st_, jv, i, sc.render.aoStrength);
         accumulate(st_, 1.f / samples, sc.render.ao);

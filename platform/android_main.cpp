@@ -66,6 +66,11 @@ bool attachJni(Host& a) {
     a.midVFrame = a.env->GetMethodID(cls, "videoFrame", "(Ljava/nio/ByteBuffer;III)Z");
     a.midVEnd = a.env->GetMethodID(cls, "videoEnd", "()Z");
     a.midVCancel = a.env->GetMethodID(cls, "videoCancel", "()V");
+    jmethodID midVer = a.env->GetMethodID(cls, "appVersion", "()Ljava/lang/String;");
+    if (midVer) {
+        jstring jv = (jstring)a.env->CallObjectMethod(a.app->activity->clazz, midVer);
+        if (!clearExc(a.env)) { a.papp.plat.appVersion = jstr(a.env, jv); if (jv) a.env->DeleteLocalRef(jv); }
+    }
     a.midPickDir = a.env->GetMethodID(cls, "pickExportDir", "()V");
     a.midResetDir = a.env->GetMethodID(cls, "resetExportDir", "()V");
     a.midDirName = a.env->GetMethodID(cls, "exportDirName", "()Ljava/lang/String;");

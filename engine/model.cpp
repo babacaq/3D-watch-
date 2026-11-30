@@ -1,5 +1,7 @@
 #include "model.h"
 
+#include <unordered_map>
+
 #include <cstddef>
 #include <functional>
 
@@ -52,7 +54,67 @@ void MeshData::draw() const {
     glDrawElements(GL_TRIANGLES, (GLsizei)indices.size(), GL_UNSIGNED_INT, nullptr);
 }
 
+
+// Если у меша все нормали «плоские» (у каждой вершины нормаль равна нормали своего треугольника), органические формы
+// (голова, шар) выглядят гранёными. Сглаживаем нормали между соседними гранями, угол между которыми меньше порога;
+// острые рёбра (кубики, руки-блоки) остаются резкими.
+static void autoSmoothFlat(MeshData& m, float angleDeg) {
+    size_t T = m.indices.size() / 3;
+    if (T < 8 || m.verts.empty()) return;
+    std::vector<Vec3> fn(T);
+    for (size_t t = 0; t < T; t++) {
+        uint32_t i0 = m.indices[t * 3], i1 = m.indices[t * 3 + 1], i2 = m.indices[t * 3 + 2];
+        if (i0 >= m.verts.size() || i1 >= m.verts.size() || i2 >= m.verts.size()) return;
+        Vec3 a(m.verts[i0].p[0], m.verts[i0].p[1], m.verts[i0].p[2]), b(m.verts[i1].p[0], m.verts[i1].p[1], m.verts[i1].p[2]), c(m.verts[i2].p[0], m.verts[i2].p[1], m.verts[i2].p[2]);
+        fn[t] = cross(b - a, c - a);
+    }
+    // 1) все ли нормали плоские
+    size_t flat = 0, nz = 0;
+    for (size_t t = 0; t < T; t++) {
+        float l = length(fn[t]);
+        if (l < 1e-14f) continue;
+        Vec3 u = fn[t] * (1.f / l);
+        nz++;
+        bool ok = true;
+        for (int k = 0; k < 3; k++) {
+            const Vertex& v = m.verts[m.indices[t * 3 + k]];
+            Vec3 n(v.n[0], v.n[1], v.n[2]);
+            if (std::fabs(dot(n, u)) < 0.995f) { ok = false; break; }
+        }
+        if (ok) flat++;
+    }
+    if (nz < 8 || flat < nz * 98 / 100) return;
+    // 2) группировка по положению
+    struct Key { int x, y, z; bool operator==(const Key& o) const { return x == o.x && y == o.y && z == o.z; } };
+    struct KH { size_t operator()(const Key& k) const { return ((size_t)(unsigned)k.x * 73856093u) ^ ((size_t)(unsigned)k.y * 19349663u) ^ ((size_t)(unsigned)k.z * 83492791u); } };
+    auto key = [](const Vertex& v) { return Key{(int)std::lround(v.p[0] * 5000.f), (int)std::lround(v.p[1] * 5000.f), (int)std::lround(v.p[2] * 5000.f)}; };
+    std::unordered_map<Key, std::vector<uint32_t>, KH> at;  // положение -> треугольники
+    at.reserve(m.verts.size());
+    for (size_t t = 0; t < T; t++)
+        for (int k = 0; k < 3; k++) at[key(m.verts[m.indices[t * 3 + k]])].push_back((uint32_t)t);
+    const float cosT = std::cos(angleDeg * 3.14159265f / 180.f);
+    std::vector<Vertex> out = m.verts;
+    for (size_t t = 0; t < T; t++) {
+        float lt = length(fn[t]);
+        if (lt < 1e-14f) continue;
+        Vec3 ut = fn[t] * (1.f / lt);
+        for (int k = 0; k < 3; k++) {
+            uint32_t vi = m.indices[t * 3 + k];
+            Vec3 sum;
+            for (uint32_t o : at[key(m.verts[vi])]) {
+                float lo = length(fn[o]);
+                if (lo < 1e-14f) continue;
+                if (dot(ut, fn[o] * (1.f / lo)) >= cosT) sum += fn[o];  // вес по площади
+            }
+            float l = length(sum);
+            if (l > 1e-12f) { out[vi].n[0] = sum.x / l; out[vi].n[1] = sum.y / l; out[vi].n[2] = sum.z / l; }
+        }
+    }
+    m.verts.swap(out);
+}
+
 void Model::finalize() {
+    for (MeshData& mm : meshes) autoSmoothFlat(mm, 40.f);
     // Топологический порядок (родители раньше детей).
     order.clear();
     std::vector<char> done(nodes.size(), 0);

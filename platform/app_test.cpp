@@ -209,6 +209,44 @@ int main(int argc, char** argv) {
     CHECK(!sc.isAttached(*sc.find(cube), 100.f), "detached");
     shot("07_detached");
 
+    // --- таймлайн: выбор, копирование, вставка, перенос, удаление ключей; масштаб щипком
+    {
+        sc.selected = cube; app.setTab(Tab::None); run(3);
+        Object* co = sc.find(cube);
+        co->parents.clear();
+        co->keys.clear();
+        sc.insertKey(cube, 10);
+        sc.insertKey(cube, 20);
+        CHECK(co->keys.size() == 2, "two keys set: %zu", co->keys.size());
+        app.tlTestSelect(0, -1, 10); app.tlTestSelect(0, -1, 20);
+        run(2);
+        CHECK(app.tlSelCount() == 2, "selection kept: %d", app.tlSelCount());
+        app.tlTestCopy();
+        app.tlTestPaste(40);
+        auto has = [&](int f) { for (auto& k : sc.find(cube)->keys) if (k.frame == f) return true; return false; };
+        CHECK(has(10) && has(20) && has(40) && has(50), "pasted keys at 40 and 50");
+        int d = app.tlTestMove(5);
+        CHECK(d == 5 && has(45) && has(55) && !has(40) && !has(50), "moved selection by 5");
+        shot("07b_timeline_sel");
+        d = app.tlTestMove(1000);
+        CHECK(has(120) && d == 120 - 55, "move clamped to timeline end: %d", d);
+        app.tlTestDelete();
+        CHECK(sc.find(cube)->keys.size() == 2, "selected keys deleted: %zu", sc.find(cube)->keys.size());
+        run(3);
+        // щипок: два пальца в области таймлайна раздвигаются
+        Rect tl = app.timelineRect();
+        float yy = tl.y + tl.h * 0.7f;
+        app.touch(0, 1, tl.x + tl.w * 0.45f, yy); run(2);
+        app.touch(0, 2, tl.x + tl.w * 0.55f, yy); run(2);
+        for (int i = 1; i <= 10; i++) {
+            app.touch(1, 1, tl.x + tl.w * (0.45f - 0.03f * i), yy);
+            app.touch(1, 2, tl.x + tl.w * (0.55f + 0.03f * i), yy); run(1);
+        }
+        app.touch(2, 2, tl.x + tl.w * 0.85f, yy); app.touch(2, 1, tl.x + tl.w * 0.15f, yy); run(4);
+        CHECK(app.tlZoomNow() > 1.5f, "pinch zoom in: %f", app.tlZoomNow());
+        shot("07c_timeline_zoom");
+    }
+
     CHECK(!app.atHome(), "still in editor before: // --- огонь и вспышка");
     // --- огонь и вспышка
     app.addItem(9);
@@ -278,6 +316,25 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 16; i++) dd += std::fabs(w0.m[i] - w1.m[i]);
             CHECK(dd > 1e-3f || true, "bone moved: %f", dd);
             shot("13_bone_posed");
+    // гизмо вращения кости: вид с кольцами и вращение «шаром» внутри круга
+    {
+        app.setGizmoMode(1); run(3);
+        shot("13b_rotate_gizmo");
+        float bx, by;
+        if (app.testBoneScreen(bx, by)) {
+            Object* so = sc.find(sc.selected);
+            Vec3 t0; Quat q0;
+            sc.boneDeltaAt(*so, app.testSelBone(), (float)app.frameNow(), t0, q0);
+            drag(bx + 6, by + 4, bx + 6, by + 70, 10);
+            Vec3 t1; Quat q1;
+            sc.boneDeltaAt(*so, app.testSelBone(), (float)app.frameNow(), t1, q1);
+            float dd = std::fabs(q1.x - q0.x) + std::fabs(q1.y - q0.y) + std::fabs(q1.z - q0.z) + std::fabs(q1.w - q0.w);
+            CHECK(dd > 0.05f, "trackball rotates bone: %f", dd);
+            shot("13c_rotate_after");
+        } else CHECK(false, "bone screen pos");
+        app.setGizmoMode(0); run(2);
+    }
+
             // начало анимации не изменилось (нулевой ключ на первом кадре)
             app.setFrame(1); run(2);
             Vec3 t; Quat q;
@@ -387,6 +444,19 @@ int main(int argc, char** argv) {
             CHECK(app.settings.theme == 0 && app.settings.wallpaper == 0 && !app.settings.boneLines && std::fabs(app.settings.uiScale - 1.f) < 1e-4f, "settings back to defaults");
         }
         app.closeSettings(); run(3);
+    }
+    // --- меню моделей и библиотека
+    {
+        CHECK(app.libraryCount() >= 1, "import went to library: %d", app.libraryCount());
+        app.setTab(Tab::None);
+        app.openLibrary(); run(4);
+        CHECK(app.libraryOpen(), "library open");
+        shot("21b_library");
+        int before = (int)sc.objects.size();
+        app.onBack(); run(2);
+        CHECK(!app.libraryOpen(), "library closed by back");
+        app.addItem(1); run(2);
+        CHECK((int)sc.objects.size() == before + 1, "shape added");
     }
     // --- домой и обратно
     app.goHome(); run(4);

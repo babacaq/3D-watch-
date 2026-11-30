@@ -573,7 +573,7 @@ void Scene::applyCloth(Object& o, float f) {
         if (rt.meshes[mi].verts.empty()) continue;
         bool still = false;
         for (const ClothMeshBake& mb : cb.meshes) if ((size_t)mb.mesh == mi) still = true;
-        if (!still) { rt.meshes[mi].release(); rt.meshes[mi] = MeshData(); }
+        if (!still) { rt.meshes[mi].release(); rt.meshes[mi] = MeshData(); if (mi < rt.restPn.size()) rt.restPn[mi].clear(); }
     }
     int frame = std::max(cb.first, std::min((int)std::lround(f), cb.last)) - cb.first;
     for (const ClothMeshBake& mb : cb.meshes) {
@@ -593,23 +593,42 @@ void Scene::applyCloth(Object& o, float f) {
             const Vec3& p = mb.pos[base + (size_t)mb.vmap[v]];
             dst.verts[v].p[0] = p.x; dst.verts[v].p[1] = p.y; dst.verts[v].p[2] = p.z;
         }
-        // нормали по сваренным частицам: шов UV не даёт разрыва освещения
-        std::vector<Vec3> pn((size_t)mb.particles);
-        for (size_t t = 0; t + 2 < dst.indices.size(); t += 3) {
-            uint32_t i0 = dst.indices[t], i1 = dst.indices[t + 1], i2 = dst.indices[t + 2];
-            if (i0 >= dst.verts.size() || i1 >= dst.verts.size() || i2 >= dst.verts.size()) continue;
-            Vec3 p0(dst.verts[i0].p[0], dst.verts[i0].p[1], dst.verts[i0].p[2]);
-            Vec3 p1(dst.verts[i1].p[0], dst.verts[i1].p[1], dst.verts[i1].p[2]);
-            Vec3 p2(dst.verts[i2].p[0], dst.verts[i2].p[1], dst.verts[i2].p[2]);
-            Vec3 n = cross(p1 - p0, p2 - p0);
-            pn[(size_t)mb.vmap[i0]] += n;
-            pn[(size_t)mb.vmap[i1]] += n;
-            pn[(size_t)mb.vmap[i2]] += n;
-        }
+        // Нормали: считаем сглаженные нормали частиц в исходной и в текущей форме и поворачиваем исходные нормали вершин на разницу.
+        // Так жёсткие рёбра и характер материала сохраняются (полное сглаживание давало «стеклянный» блеск на волосах).
+        auto particleNormals = [&](const std::vector<Vertex>& vs, std::vector<Vec3>& out) {
+            out.assign((size_t)mb.particles, Vec3());
+            for (size_t t = 0; t + 2 < dst.indices.size(); t += 3) {
+                uint32_t i0 = dst.indices[t], i1 = dst.indices[t + 1], i2 = dst.indices[t + 2];
+                if (i0 >= vs.size() || i1 >= vs.size() || i2 >= vs.size()) continue;
+                Vec3 p0(vs[i0].p[0], vs[i0].p[1], vs[i0].p[2]);
+                Vec3 p1(vs[i1].p[0], vs[i1].p[1], vs[i1].p[2]);
+                Vec3 p2(vs[i2].p[0], vs[i2].p[1], vs[i2].p[2]);
+                Vec3 n = cross(p1 - p0, p2 - p0);
+                out[(size_t)mb.vmap[i0]] += n;
+                out[(size_t)mb.vmap[i1]] += n;
+                out[(size_t)mb.vmap[i2]] += n;
+            }
+            for (Vec3& n : out) { float l = length(n); n = l > 1e-12f ? n * (1.f / l) : Vec3(); }
+        };
+        if (rt.restPn.size() != rt.meshes.size()) rt.restPn.assign(rt.meshes.size(), {});
+        std::vector<Vec3>& rest = rt.restPn[(size_t)mb.mesh];
+        if (rest.size() != (size_t)mb.particles) particleNormals(src.verts, rest);
+        std::vector<Vec3> now;
+        particleNormals(dst.verts, now);
         for (size_t v = 0; v < dst.verts.size(); v++) {
-            const Vec3& n = pn[(size_t)mb.vmap[v]];
-            float l = length(n);
-            if (l > 1e-12f) { dst.verts[v].n[0] = n.x / l; dst.verts[v].n[1] = n.y / l; dst.verts[v].n[2] = n.z / l; }
+            size_t pi = (size_t)mb.vmap[v];
+            Vec3 a = rest[pi], b = now[pi];
+            Vec3 n0(src.verts[v].n[0], src.verts[v].n[1], src.verts[v].n[2]);
+            Vec3 r = n0;
+            float la = length(a), lb = length(b);
+            if (la > 0.5f && lb > 0.5f) {
+                Vec3 ax = cross(a, b);
+                float s2 = dot(ax, ax), c = dot(a, b);
+                if (s2 > 1e-10f) r = n0 * c + cross(ax, n0) + ax * (dot(ax, n0) * (1.f - c) / s2);
+                else if (c < 0.f) r = n0 * -1.f;
+            } else if (lb > 0.5f) r = b;
+            float l = length(r);
+            if (l > 1e-8f) { dst.verts[v].n[0] = r.x / l; dst.verts[v].n[1] = r.y / l; dst.verts[v].n[2] = r.z / l; }
         }
         dst.stale = true;
     }

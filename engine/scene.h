@@ -107,6 +107,7 @@ struct ClothProps {
 // Деформированные копии мешей объекта (ткань); GL-буферы заводит и обновляет рендерер.
 struct ClothRt {
     std::vector<MeshData> meshes;  // по индексу меша модели; без вершин = не ткань
+    std::vector<std::vector<Vec3>> restPn;  // нормали сваренных частиц в исходной форме (чтобы сохранить жёсткие рёбра и блеск материала)
     bool dirty = false;
     ClothRt() = default;
     ClothRt(const ClothRt&) = delete;
@@ -275,6 +276,8 @@ public:
     bool boneWorldPos(const Object& o, int node, Vec3& p) const;  // положение сустава в мире
 
     // ---- физика ----
+    void setPhysicsDeferred(bool d) { deferBake_ = d; }  // пока палец на экране (тянут гизмо, ползунок) физика не пересчитывается, это убирает лаги
+    bool physicsStale() const { return deferBake_ && phys_.valid && phys_.sig != physSignature(); }
     void bakePhysics();                       // пересчитывается сама при изменении сцены (твёрдые тела, рэгдолл, маятник, ткань)
     bool ragdollBaked(int id) const { auto it = rag_.find(id); return it != rag_.end() && !it->second.mats.empty(); }
     bool clothBaked(int id) const { auto it = cloth_.find(id); return it != cloth_.end() && !it->second.meshes.empty(); }
@@ -326,6 +329,7 @@ private:
         uint64_t sig = 0;
         bool valid = false;
     } phys_;
+    bool deferBake_ = false;
     bool physOff_ = false, baking_ = false, ragOff_ = false, secOff_ = false, clothOff_ = false;
     uint64_t physSignature() const;
     bool boxOfObject(const Object& o, Vec3& centerW, Quat& q, Vec3& half, Vec3& localC) const;

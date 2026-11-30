@@ -24,6 +24,7 @@ struct Platform {
     std::function<bool()> videoEnd;
     std::function<void()> videoCancel;
     std::function<void(const std::string&)> toast;
+    std::string appVersion;                               // версия сборки (из Android)
     std::function<void()> pickExportDir;                  // выбрать папку для экспорта (необязательно)
     std::function<void()> resetExportDir;                 // вернуть папку по умолчанию
     std::function<std::string()> exportDirName;           // как называется выбранная папка (пусто: по умолчанию)
@@ -61,6 +62,10 @@ public:
     Settings settings;
     void loadSettings();
     void saveSettings() const;
+    void openLibrary();
+    bool libraryOpen() const { return libOpen_; }
+    bool libraryAdd(const std::string& file, const std::string& name = std::string());
+    int libraryCount() const { return (int)lib_.size(); }
     void openSettings() { settingsOpen_ = true; scrollSettings_.off = 0; }
     void closeSettings() { settingsOpen_ = false; }
     void resetSettings();
@@ -116,6 +121,17 @@ public:
     std::string lastExportInfo;
     bool project(const Vec3& w, float& sx, float& sy) const;
     Rect timelineRect() const { return rTL_; }
+    void setGizmoMode(int m) { gizmoMode_ = m; }
+    bool testBoneScreen(float& x, float& y) { Object* o = scene.find(scene.selected); return o && selBone_ >= 0 && boneScreenPos(*o, selBone_, x, y); }
+    int testSelBone() const { return selBone_; }
+    // для автотестов таймлайна
+    int tlSelCount() const { return (int)tlSel_.size(); }
+    float tlZoomNow() const { return tlZoom_; }
+    void tlTestSelect(int kind, int node, int frame) { tlSel_.push_back({kind, node, frame}); tlSelObj_ = scene.selected; }
+    void tlTestCopy() { tlCopy(); }
+    void tlTestPaste(int f) { tlPaste(f); }
+    int tlTestMove(int d) { return tlMoveSel(d); }
+    void tlTestDelete() { tlDeleteSel(); }
     Rect panelRect() const { return rPanel_; }
     int frameNow() const { return (int)std::lround(frameF_); }
     bool modalOpen() const { return modal_.kind != Modal::None; }
@@ -151,7 +167,6 @@ private:
     void drawViewportOverlay();
     void drawTimeline();
     void attachFlow(int id);
-    bool tlMoveKey(int kind, int node, int from, int to);
     void tlJumpKey(int dir);
     void drawTabs();
     void drawPanel();
@@ -217,6 +232,19 @@ private:
     float dt_ = 1.f / 60;
     double now_ = 0;
     // настройки и камера
+    // библиотека моделей и меню «Выберите модель»
+    struct LibEntry { std::string name, file; };
+    std::vector<LibEntry> lib_;
+    bool libOpen_ = false, libLoaded_ = false;
+    std::string libQuery_;
+    ScrollState scrollLib_;
+    float contentLib_ = 0;
+    std::string libraryPath() const;
+    void loadLibrary();
+    void saveLibrary() const;
+    void libraryEntryMenu(int idx);
+    void addLibraryModel(const std::string& file);
+    void drawLibrary();
     bool settingsOpen_ = false;
     ScrollState scrollSettings_;
     float contentSettings_ = 0;
@@ -251,10 +279,26 @@ private:
 
     // таймлайн
     ScrollState scrollTL_;
-    bool tlTall_ = false, tlBodyOpen_ = true, tlBonesOpen_ = false;
-    int tlTarget_ = 0;  // 0 ключи тела, 2 ключи выбранной кости
-    Tab tlPrevTab_ = Tab::None;
-    struct TlDrag { int state = 0, kind = -1, node = -1, frame = 0, grab = 0; } tlDrag_;
+    bool tlTall_ = false, tlBonesOpen_ = true;
+    struct KeyRef { int kind, node, frame; };  // kind: 0 тело, 2 кость
+    std::vector<KeyRef> tlSel_;                // выбранные ключи (у объекта tlSelObj_)
+    int tlSelObj_ = -1;
+    bool tlSelectMode_ = false, tlCtxBar_ = false;
+    struct TlClipItem { int kind, node, df; TKey tk; BoneKey bk; };
+    std::vector<TlClipItem> tlClip_;           // буфер обмена ключей
+    float tlZoom_ = 1.f, tlPan_ = 0.f;         // масштаб и сдвиг (в кадрах от начала)
+    bool tlPinching_ = false, tlIgnore_ = false;
+    float tlPinchD0_ = 1.f, tlPinchZ0_ = 1.f, tlPinchAnchor_ = 0.f;
+    float tlBoxX1_ = 0, tlBoxY1_ = 0;
+    struct TlDrag { int state = 0, kind = -1, node = -1, frame = 0, grab = 0; } tlDrag_;  // state: 1 перенос ключей, 2 перемотка, 3 рамка
+    bool tlIsSel(int kind, int node, int frame) const;
+    void tlCopy();
+    void tlPaste(int frame);
+    void tlDuplicate();
+    void tlDeleteSel();
+    int tlMoveSel(int delta);  // возвращает реальный сдвиг (с учётом границ шкалы)
+    void tlCycleEase();
+    void tlSelectAll();
 
     // кости
     int selBone_ = -1;
@@ -298,6 +342,8 @@ private:
     float gT0_ = 0, gAng0_ = 0, gAngAcc_ = 0, gAngPrev_ = 0;
     Vec3 gHit0_;
     float gStartX_ = 0, gStartY_ = 0;
+    float gTanX_ = 1, gTanY_ = 0, gRingPx_ = 60;  // вращение кольцом: направление пальца по экрану и радиус кольца в пикселях
+    bool gTrackPending_ = false;                   // нажали внутри кольца: тап выберет объект, сдвиг начнёт вращение «шаром»
     float pinchD0_ = 0, pinchPrevD_ = 0;
     float pinchMx_ = 0, pinchMy_ = 0;
     bool editStarted_ = false;

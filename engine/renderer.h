@@ -100,7 +100,7 @@ private:
 
     static void applyTimeOfDay(const RenderSettings& r, FrameLights& fl, bool sunObjExists);
     void gatherLights(Scene& sc, FrameLights& fl);
-    void shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& lightVP, float softness);
+    void shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& lightVP, float softness, const View* cam = nullptr);
     void scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lightVP, const FrameLights& fl, int pass, bool realtime, const Overlay* ov);
     void drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye);  // 0 тень, 1 непрозрачное, 2 прозрачное
     void drawFloor(Scene& sc, const Locs& L);
@@ -127,6 +127,7 @@ private:
     Mat4 lastLightVP_;
     Vec3 sceneCenter_{0, 1, 0};
     float sceneRadius_ = 4.f;
+    float shHalf_ = 4.f, shDepth_ = 24.f;  // размер карты теней в метрах (по ширине/глубине) для расчёта мягкости
     float pixelScale_ = 1.f;
     Scene* fxScene_ = nullptr;
     Vec3 sunDir_{0, 1, 0};

@@ -1,3 +1,4 @@
+#include <functional>
 #include "particles.h"
 
 #include <algorithm>
@@ -198,6 +199,7 @@ uniform vec3 u_cam, u_sun; uniform float u_light, u_outScale;
 out vec4 o;
 void main(){
   vec3 N = normalize(v_n); if (!gl_FrontFacing) N = -N;
+  N = normalize(N + (vec3(fract(v_s * 7.13), fract(v_s * 3.71), fract(v_s * 11.9)) - 0.5) * 0.35);  // у каждого осколка своя «огранка»
   vec3 V = normalize(u_cam - v_w);
   float nv = abs(dot(N, V));
   float F = 0.06 + 0.94 * pow(1.0 - nv, 4.0);
@@ -539,54 +541,115 @@ static Quat quatBasis(Vec3 u, Vec3 v, Vec3 n) {
     return normalize(q);
 }
 
+// Трещины расходятся лучами от места удара, а кольца делят стекло на осколки: мелкие у удара, крупные у краёв.
 void Particles::glassBreak(Vec3 c, Vec3 u, Vec3 v, Vec3 n, float hu, float hv, Vec3 impact, Vec3 push, float power, float shardScale) {
     u = normalize(u); v = normalize(v); n = normalize(n);
-    float area = std::max(1e-3f, 4.f * hu * hv);
-    float cs = std::max(0.07f, 0.14f * std::max(0.4f, shardScale));
-    cs = std::max(cs, std::sqrt(area / 90.f));
-    int nu = std::max(2, (int)std::ceil(2.f * hu / cs)), nv = std::max(2, (int)std::ceil(2.f * hv / cs));
-    std::vector<Vec3> grid((size_t)(nu + 1) * (nv + 1));
-    auto G = [&](int i, int j) -> Vec3& { return grid[(size_t)j * (nu + 1) + i]; };
-    float du = 2.f * hu / nu, dv = 2.f * hv / nv;
-    for (int j = 0; j <= nv; j++)
-        for (int i = 0; i <= nu; i++) {
-            float a = -hu + du * i, b = -hv + dv * j;
-            if (i > 0 && i < nu) a += rr(-0.35f, 0.35f) * du;
-            if (j > 0 && j < nv) b += rr(-0.35f, 0.35f) * dv;
-            G(i, j) = c + u * a + v * b;
+    const float sc = std::max(0.5f, std::min(2.2f, shardScale));
+    float ia = dot(impact - c, u), ib = dot(impact - c, v);
+    ia = std::max(-hu * 0.85f, std::min(hu * 0.85f, ia));
+    ib = std::max(-hv * 0.85f, std::min(hv * 0.85f, ib));
+    auto edgeDist = [&](float dx, float dy) {
+        float t = 1e9f;
+        if (dx > 1e-6f) t = std::min(t, (hu - ia) / dx); else if (dx < -1e-6f) t = std::min(t, (-hu - ia) / dx);
+        if (dy > 1e-6f) t = std::min(t, (hv - ib) / dy); else if (dy < -1e-6f) t = std::min(t, (-hv - ib) / dy);
+        return t;
+    };
+    // лучи: четыре на углы стекла (чтобы края оставались ровными) и случайные между ними
+    std::vector<float> ang;
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sy = -1; sy <= 1; sy += 2) ang.push_back(std::atan2(sy * hv - ib, sx * hu - ia));
+    int extra = std::max(7, std::min(20, (int)std::lround(11.f / sc)));
+    for (int k = 0; k < extra; k++) ang.push_back(rr(-3.14159f, 3.14159f));
+    std::sort(ang.begin(), ang.end());
+    // слишком близкие лучи дают щепки; убираем
+    std::vector<float> a2;
+    for (float a : ang) if (a2.empty() || a - a2.back() > 0.09f) a2.push_back(a);
+    if (a2.size() > 2 && (a2.front() + 6.2831853f) - a2.back() < 0.09f) a2.pop_back();
+    const int K = (int)a2.size();
+    const int M = std::max(4, std::min(10, (int)std::lround(7.f / sc)));
+    float rmax = 0.f;
+    for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2) rmax = std::max(rmax, std::hypot(sx * hu - ia, sy * hv - ib));
+    std::vector<float> te((size_t)K);
+    for (int k = 0; k < K; k++) te[k] = edgeDist(std::cos(a2[k]), std::sin(a2[k]));
+    // точки (a, b) в плоскости стекла: P[m][k]
+    std::vector<Vec3> P((size_t)(M + 1) * K);  // z не используется
+    auto PP = [&](int m, int k) -> Vec3& { return P[(size_t)m * K + k]; };
+    for (int k = 0; k < K; k++) {
+        float dx = std::cos(a2[k]), dy = std::sin(a2[k]);
+        for (int m = 0; m <= M; m++) {
+            float r = m == 0 ? 0.f : rmax * std::pow((float)m / (float)M, 1.7f) * (m < M ? rr(0.88f, 1.12f) : 1.f);
+            r = std::min(r, te[k]);
+            if (m == M) r = te[k];
+            PP(m, k) = Vec3(ia + dx * r, ib + dy * r, 0.f);
         }
+    }
+    float glassArea = 4.f * hu * hv;
+    float maxArea = glassArea / 34.f * sc;
     Quat q0 = quatBasis(u, v, n);
     Vec3 pd = length(push) > 1e-4f ? normalize(push) : n * -1.f;
     float pw = std::max(0.1f, power);
-    for (int j = 0; j < nv; j++)
-        for (int i = 0; i < nu; i++) {
-            Vec3 p00 = G(i, j), p10 = G(i + 1, j), p11 = G(i + 1, j + 1), p01 = G(i, j + 1);
-            bool flip = rnd() < 0.5f;
-            Vec3 tri[2][3] = {{p00, p10, flip ? p11 : p01}, {flip ? p00 : p10, p11, p01}};
-            if (!flip) { tri[0][0] = p00; tri[0][1] = p10; tri[0][2] = p01; tri[1][0] = p10; tri[1][1] = p11; tri[1][2] = p01; }
-            for (int t = 0; t < 2; t++) {
-                if (shards_.size() >= 600) return;
-                Shard s;
-                Vec3 cen = (tri[t][0] + tri[t][1] + tri[t][2]) * (1.f / 3.f);
-                // локальные вершины в системе (u, v, n)
-                for (int k = 0; k < 3; k++) {
-                    Vec3 d = tri[t][k] - cen;
-                    s.v[k] = Vec3(dot(d, u), dot(d, v), dot(d, n));
-                    s.v[k] = s.v[k] * 0.97f;
-                }
-                s.pos = cen; s.q = q0; s.seed = rnd();
-                Vec3 rel = cen - impact;
-                rel = rel - n * dot(rel, n);
-                float d = length(rel);
-                Vec3 dirIn = d > 1e-3f ? rel * (1.f / d) : rndDir();
-                float sIn = std::min(6.f, pw * 1.4f / (0.3f + d));
-                float sPush = pw * 2.4f / (1.f + d * 3.5f);
-                s.vel = dirIn * (sIn * 0.5f) + pd * sPush + Vec3(rr(-0.3f, 0.3f), rr(-0.1f, 0.6f), rr(-0.3f, 0.3f));
-                Vec3 ax = rndDir();
-                s.spin = ax * (rr(2.f, 9.f) / (0.6f + d * 0.6f)) * std::min(1.f, 0.4f + pw * 0.3f);
-                shards_.push_back(s);
-            }
+    float thick = 0.0055f * std::max(0.7f, std::min(1.6f, sc));
+    const size_t kMaxShards = 900;
+    std::function<void(Vec3, Vec3, Vec3, int)> addTri = [&](Vec3 a, Vec3 b, Vec3 cc, int depth) {
+        float area = 0.5f * std::fabs((b.x - a.x) * (cc.y - a.y) - (cc.x - a.x) * (b.y - a.y));
+        if (area < 2e-6f) return;
+        if (area > maxArea && depth < 3) {
+            // делим по длинной стороне
+            Vec3 e[3] = {a, b, cc};
+            int li = 0;
+            float bl = -1;
+            for (int q = 0; q < 3; q++) { float l = length(e[(q + 1) % 3] - e[q]); if (l > bl) { bl = l; li = q; } }
+            Vec3 p0 = e[li], p1 = e[(li + 1) % 3], p2 = e[(li + 2) % 3];
+            Vec3 mid = lerp(p0, p1, rr(0.38f, 0.62f));
+            addTri(p0, mid, p2, depth + 1);
+            addTri(mid, p1, p2, depth + 1);
+            return;
         }
+        if (shards_.size() >= kMaxShards) return;
+        Vec3 tri3[3] = {a, b, cc};
+        Vec3 cen2 = (a + b + cc) * (1.f / 3.f);
+        Vec3 cenW = c + u * cen2.x + v * cen2.y;
+        Shard s;
+        for (int k = 0; k < 3; k++) {
+            Vec3 d = tri3[k] - cen2;
+            s.v[k] = Vec3(d.x, d.y, 0.f) * 0.985f;  // чуть уже, чтобы между осколками была щель
+        }
+        s.th = thick;
+        s.pos = cenW; s.q = q0; s.seed = rnd();
+        Vec3 rel = cenW - impact;
+        rel = rel - n * dot(rel, n);
+        float d = length(rel);
+        Vec3 dirIn = d > 1e-3f ? rel * (1.f / d) : rndDir();
+        float sIn = std::min(6.f, pw * 1.4f / (0.3f + d));
+        float sPush = pw * 2.4f / (1.f + d * 3.5f);
+        // мелкие осколки летят быстрее и дальше
+        float lite = 1.f + 0.9f * std::max(0.f, 1.f - area / std::max(1e-5f, maxArea));
+        s.vel = (dirIn * (sIn * 0.5f) + pd * sPush) * lite + Vec3(rr(-0.3f, 0.3f), rr(-0.1f, 0.6f), rr(-0.3f, 0.3f));
+        s.spin = rndDir() * (rr(2.f, 11.f) / (0.6f + d * 0.6f)) * std::min(1.f, 0.4f + pw * 0.3f) * lite;
+        shards_.push_back(s);
+    };
+    for (int k = 0; k < K; k++) {
+        int k1 = (k + 1) % K;
+        addTri(PP(0, k), PP(1, k), PP(1, k1), 0);
+        for (int m = 1; m < M; m++) {
+            Vec3 a = PP(m, k), b = PP(m, k1), cc = PP(m + 1, k1), d = PP(m + 1, k);
+            if (rnd() < 0.5f) { addTri(a, b, cc, 0); addTri(a, cc, d, 0); }
+            else { addTri(a, b, d, 0); addTri(b, cc, d, 0); }
+        }
+    }
+    // мелкая крошка у места удара
+    int dust = 70;
+    for (int i = 0; i < dust && shards_.size() < kMaxShards; i++) {
+        float a = rr(0.f, 6.2831853f), r = rr(0.f, std::min(hu, hv) * 0.35f);
+        float cx = std::max(-hu, std::min(hu, ia + std::cos(a) * r)), cy = std::max(-hv, std::min(hv, ib + std::sin(a) * r));
+        float s0 = rr(0.006f, 0.02f), ra = rr(0.f, 6.2831853f);
+        Vec3 t0(cx + std::cos(ra) * s0, cy + std::sin(ra) * s0, 0), t1(cx + std::cos(ra + 2.1f) * s0 * rr(0.6f, 1.1f), cy + std::sin(ra + 2.1f) * s0, 0), t2(cx + std::cos(ra + 4.3f) * s0 * rr(0.6f, 1.1f), cy + std::sin(ra + 4.3f) * s0, 0);
+        float save = maxArea;
+        maxArea = 1e9f;
+        addTri(t0, t1, t2, 0);
+        maxArea = save;
+        if (!shards_.empty()) { Shard& s = shards_.back(); s.vel = s.vel * 1.6f + rndDir() * 0.8f; s.th = 0.002f; }
+    }
 }
 
 void Particles::updateShards(float dt, float groundY) {
@@ -624,15 +687,27 @@ void Particles::updateShards(float dt, float groundY) {
 void Particles::drawShards(const Mat4& vp, Vec3 cam) {
     if (!shProg_ || shards_.empty()) return;
     std::vector<float> buf;
-    buf.reserve(shards_.size() * 30);
+    buf.reserve(shards_.size() * 24 * 10);
+    auto put = [&](Vec3 w, Vec3 nn, float b0, float b1, float b2, float sd) {
+        float vtx[10] = {w.x, w.y, w.z, nn.x, nn.y, nn.z, b0, b1, b2, sd};
+        buf.insert(buf.end(), vtx, vtx + 10);
+    };
     for (const Shard& s : shards_) {
         Mat4 R = fromQuat(s.q);
         Vec3 n = transformDir(R, Vec3(0, 0, 1));
         static const float bc[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        Vec3 w[3], wb[3];
         for (int k = 0; k < 3; k++) {
-            Vec3 w = s.pos + transformDir(R, s.v[k]);
-            float vtx[10] = {w.x, w.y, w.z, n.x, n.y, n.z, bc[k][0], bc[k][1], bc[k][2], s.seed};
-            buf.insert(buf.end(), vtx, vtx + 10);
+            w[k] = s.pos + transformDir(R, s.v[k]) + n * (s.th * 0.5f);
+            wb[k] = w[k] - n * s.th;
+        }
+        for (int k = 0; k < 3; k++) put(w[k], n, bc[k][0], bc[k][1], bc[k][2], s.seed);       // лицевая сторона
+        for (int k = 0; k < 3; k++) put(wb[k], n * -1.f, bc[k][0], bc[k][1], bc[k][2], s.seed);  // обратная
+        for (int k = 0; k < 3; k++) {                                                       // торцы: яркие грани
+            int k1 = (k + 1) % 3;
+            Vec3 en = normalize(cross(w[k1] - w[k], n));
+            put(w[k], en, 0, 0, 1, s.seed); put(w[k1], en, 0, 0, 1, s.seed); put(wb[k1], en, 0, 0, 1, s.seed);
+            put(w[k], en, 0, 0, 1, s.seed); put(wb[k1], en, 0, 0, 1, s.seed); put(wb[k], en, 0, 0, 1, s.seed);
         }
     }
     glUseProgram(shProg_);
@@ -650,7 +725,7 @@ void Particles::drawShards(const Mat4& vp, Vec3 cam) {
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(shards_.size() * 3));
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(buf.size() / 10));
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glBindVertexArray(0);

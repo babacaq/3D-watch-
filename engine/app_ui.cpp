@@ -157,14 +157,7 @@ void App::openMainMenu() {
              {Icon::Plus, Icon::Model, Icon::Palette, Icon::Gear});
 }
 
-void App::openAddMenu() {
-    pickList("Добавить",
-             {"Модель из файла…", "Куб", "Сфера", "Цилиндр", "Конус", "Плоскость", "Солнце", "Точечный свет", "Камера", "Огонь", "Дым", "Искры",
-              "Выстрел: пистолет", "Выстрел: дробовик", "Выстрел: автомат (очередь)", "Взрыв", "Кровь: брызги", "Кровь: течёт", "Разбить стекло (эффект)", "Фонарик", "Стекло (панель)"},
-             [this](int i) { addItem(i); },
-             {Icon::Folder, Icon::Cube, Icon::Cube, Icon::Cube, Icon::Cube, Icon::Cube, Icon::Sun, Icon::Bulb, Icon::Camera, Icon::Flame, Icon::Smoke, Icon::Sparks,
-              Icon::Bolt, Icon::Bolt, Icon::Bolt, Icon::Flame, Icon::Drop, Icon::Drop, Icon::Glass, Icon::Bolt, Icon::Glass});
-}
+void App::openAddMenu() { openLibrary(); }
 
 void App::addFxMenu() {
     pickList("Добавить эффект",
@@ -423,43 +416,209 @@ void App::drawViewportOverlay() {
 }
 
 // ============================================================ таймлайн
-// ---- Таймлайн: строки-дорожки (тело, кости по отдельности, события, эффект); ключи можно тянуть ----
+// Дорожки: «Положение тела» (ключи объекта целиком), «Кости» (по дорожке на каждую кость), события, эффект.
+// Ключи: выбрать (тап), выбрать несколько (режим «Выбор» или рамка), перенести, копировать/вставить, дублировать,
+// сменить плавность, удалить. Масштаб щипком, сдвиг двумя пальцами.
 namespace {
 struct TLRow {
-    int kind = 0;  // 0 всё тело, 1 свёртка костей, 2 кость, 3 эффект, 4 события (прицепы, клипы, видимость)
+    int kind = 0;  // 0 тело, 1 свёртка костей, 2 кость, 3 эффект, 4 события (прицепы, клипы, видимость)
     int node = -1;
     std::string name;
     std::vector<int> fr;
     bool dim = false;
 };
+
+struct KeyData {
+    int kind = 0, node = -1, frame = 1;
+    TKey tk;
+    BoneKey bk;
+};
+
+BoneTrack* trackOf(Object& o, int node, bool create) {
+    for (auto& tr : o.boneTracks) if (tr.node == node) return &tr;
+    if (!create) return nullptr;
+    o.boneTracks.push_back(BoneTrack());
+    o.boneTracks.back().node = node;
+    return &o.boneTracks.back();
+}
+
+bool peekKey(Object& o, int kind, int node, int frame, KeyData& out) {
+    out.kind = kind; out.node = node; out.frame = frame;
+    if (kind == 0) {
+        for (auto& k : o.keys) if (k.frame == frame) { out.tk = k; return true; }
+    } else if (kind == 2) {
+        if (BoneTrack* tr = trackOf(o, node, false))
+            for (auto& k : tr->keys) if (k.frame == frame) { out.bk = k; return true; }
+    }
+    return false;
+}
+
+bool takeKey(Object& o, int kind, int node, int frame, KeyData& out) {
+    if (!peekKey(o, kind, node, frame, out)) return false;
+    if (kind == 0) {
+        o.keys.erase(std::remove_if(o.keys.begin(), o.keys.end(), [&](const TKey& k) { return k.frame == frame; }), o.keys.end());
+    } else {
+        BoneTrack* tr = trackOf(o, node, false);
+        tr->keys.erase(std::remove_if(tr->keys.begin(), tr->keys.end(), [&](const BoneKey& k) { return k.frame == frame; }), tr->keys.end());
+    }
+    return true;
+}
+
+void putKey(Object& o, const KeyData& kd, int frame) {
+    if (kd.kind == 0) {
+        o.keys.erase(std::remove_if(o.keys.begin(), o.keys.end(), [&](const TKey& k) { return k.frame == frame; }), o.keys.end());
+        TKey k = kd.tk;
+        k.frame = frame;
+        o.keys.push_back(k);
+        std::sort(o.keys.begin(), o.keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
+    } else {
+        BoneTrack* tr = trackOf(o, kd.node, true);
+        tr->keys.erase(std::remove_if(tr->keys.begin(), tr->keys.end(), [&](const BoneKey& k) { return k.frame == frame; }), tr->keys.end());
+        BoneKey k = kd.bk;
+        k.frame = frame;
+        tr->keys.push_back(k);
+        std::sort(tr->keys.begin(), tr->keys.end(), [](const BoneKey& a, const BoneKey& b) { return a.frame < b.frame; });
+    }
+}
 }  // namespace
 
-bool App::tlMoveKey(int kind, int node, int from, int to) {
+bool App::tlIsSel(int kind, int node, int frame) const {
+    for (const KeyRef& r : tlSel_) if (r.kind == kind && r.node == node && r.frame == frame) return true;
+    return false;
+}
+
+void App::tlCopy() {
     Object* o = scene.find(scene.selected);
-    if (!o || from == to) return false;
-    to = std::max(scene.proj.frameStart, std::min(scene.proj.frameEnd, to));
-    if (to == from) return false;
-    if (kind == 0) {
-        for (auto& k : o->keys) if (k.frame == to) return false;
-        for (auto& k : o->keys) if (k.frame == from) { k.frame = to; break; }
-        std::sort(o->keys.begin(), o->keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
-    } else if (kind == 2) {
-        for (auto& tr : o->boneTracks) {
-            if (tr.node != node) continue;
-            for (auto& k : tr.keys) if (k.frame == to) return false;
-            for (auto& k : tr.keys) if (k.frame == from) { k.frame = to; break; }
-            std::sort(tr.keys.begin(), tr.keys.end(), [](const BoneKey& a, const BoneKey& b) { return a.frame < b.frame; });
+    if (!o || tlSel_.empty()) { toast("Сначала выберите ключи"); return; }
+    int lo = 1 << 30;
+    for (const KeyRef& r : tlSel_) lo = std::min(lo, r.frame);
+    tlClip_.clear();
+    for (const KeyRef& r : tlSel_) {
+        KeyData kd;
+        if (!peekKey(*o, r.kind, r.node, r.frame, kd)) continue;
+        tlClip_.push_back({r.kind, r.node, r.frame - lo, kd.tk, kd.bk});
+    }
+    toast(tlClip_.empty() ? "Нечего копировать" : "Скопировано ключей: " + std::to_string(tlClip_.size()) + ". Выберите кадр и нажмите «Встав.»");
+}
+
+void App::tlPaste(int frame) {
+    Object* o = scene.find(scene.selected);
+    if (!o) return;
+    if (tlClip_.empty()) { toast("Буфер пуст: выберите ключи и нажмите «Копир.»"); return; }
+    bool isModel = o->type == ObjType::Model && o->model >= 0 && o->model < (int)scene.models.size() && scene.models[o->model].model;
+    int nodes = isModel ? (int)scene.models[o->model].model->nodes.size() : 0;
+    // ключи одной кости можно вставить на другую выбранную кость
+    bool singleBone = true;
+    int srcNode = -2;
+    for (const TlClipItem& it : tlClip_) {
+        if (it.kind != 2) { singleBone = false; break; }
+        if (srcNode == -2) srcNode = it.node; else if (srcNode != it.node) singleBone = false;
+    }
+    int a = scene.proj.frameStart, b = scene.proj.frameEnd;
+    beginEdit();
+    tlSel_.clear();
+    int done = 0, skipped = 0;
+    for (const TlClipItem& it : tlClip_) {
+        int f = frame + it.df;
+        if (f < a || f > b) { skipped++; continue; }
+        KeyData kd;
+        kd.kind = it.kind; kd.node = it.node; kd.tk = it.tk; kd.bk = it.bk;
+        if (it.kind == 2) {
+            if (!isModel) { skipped++; continue; }
+            if (singleBone && selBone_ >= 0) kd.node = selBone_;
+            if (kd.node < 0 || kd.node >= nodes) { skipped++; continue; }
+            // у кости ещё не было дорожки: нулевая поза на первом кадре, чтобы поза не «протекала» назад
+            BoneTrack* tr = trackOf(*o, kd.node, false);
+            if ((!tr || tr->keys.empty()) && f > a) {
+                KeyData z; z.kind = 2; z.node = kd.node; z.bk.frame = a; z.bk.ease = 1;
+                putKey(*o, z, a);
+            }
         }
-    } else return false;
+        putKey(*o, kd, f);
+        tlSel_.push_back({kd.kind, kd.node, f});
+        done++;
+    }
     scene.evaluate(scene.frame());
-    return true;
+    editStarted_ = false;
+    scene.resetEffects(); scene.simulateTo(curFrame());
+    toast(skipped ? "Вставлено: " + std::to_string(done) + ", за пределами шкалы: " + std::to_string(skipped) : "Вставлено ключей: " + std::to_string(done));
+}
+
+void App::tlDuplicate() {
+    if (tlSel_.empty()) { toast("Сначала выберите ключи"); return; }
+    int hi = -1 << 30;
+    for (const KeyRef& r : tlSel_) hi = std::max(hi, r.frame);
+    tlCopy();
+    tlPaste(hi + 1);
+}
+
+void App::tlDeleteSel() {
+    Object* o = scene.find(scene.selected);
+    if (!o || tlSel_.empty()) return;
+    beginEdit();
+    int n = 0;
+    for (const KeyRef& r : tlSel_) { KeyData kd; if (takeKey(*o, r.kind, r.node, r.frame, kd)) n++; }
+    tlSel_.clear();
+    scene.evaluate(scene.frame());
+    editStarted_ = false;
+    scene.resetEffects(); scene.simulateTo(curFrame());
+    toast("Удалено ключей: " + std::to_string(n));
+}
+
+int App::tlMoveSel(int delta) {
+    Object* o = scene.find(scene.selected);
+    if (!o || tlSel_.empty() || delta == 0) return 0;
+    int a = scene.proj.frameStart, b = scene.proj.frameEnd;
+    int lo = 1 << 30, hi = -1 << 30;
+    for (const KeyRef& r : tlSel_) { lo = std::min(lo, r.frame); hi = std::max(hi, r.frame); }
+    delta = std::max(a - lo, std::min(b - hi, delta));
+    if (delta == 0) return 0;
+    std::vector<KeyData> taken;
+    for (const KeyRef& r : tlSel_) { KeyData kd; if (takeKey(*o, r.kind, r.node, r.frame, kd)) taken.push_back(kd); }
+    tlSel_.clear();
+    for (const KeyData& kd : taken) {
+        putKey(*o, kd, kd.frame + delta);
+        tlSel_.push_back({kd.kind, kd.node, kd.frame + delta});
+    }
+    scene.evaluate(scene.frame());
+    return delta;
+}
+
+void App::tlCycleEase() {
+    Object* o = scene.find(scene.selected);
+    if (!o || tlSel_.empty()) { toast("Сначала выберите ключи"); return; }
+    int cur = 1;
+    {
+        KeyData kd;
+        const KeyRef& r = tlSel_[0];
+        if (peekKey(*o, r.kind, r.node, r.frame, kd)) cur = r.kind == 0 ? kd.tk.ease : kd.bk.ease;
+    }
+    int nx = (cur + 1) % 3;
+    beginEdit();
+    for (const KeyRef& r : tlSel_) {
+        if (r.kind == 0) { for (auto& k : o->keys) if (k.frame == r.frame) k.ease = nx; }
+        else if (BoneTrack* tr = trackOf(*o, r.node, false)) { for (auto& k : tr->keys) if (k.frame == r.frame) k.ease = nx; }
+    }
+    scene.evaluate(scene.frame());
+    editStarted_ = false;
+    static const char* nm[3] = {"Линейная: ровное движение", "Плавная: разгон и торможение", "Ступенька: скачок на следующий ключ"};
+    toast(nm[nx]);
+}
+
+void App::tlSelectAll() {
+    Object* o = scene.find(scene.selected);
+    if (!o) return;
+    tlSel_.clear();
+    bool isModel = o->type == ObjType::Model;
+    if (!(isModel && selBone_ >= 0)) for (auto& k : o->keys) tlSel_.push_back({0, -1, k.frame});
+    if (isModel) for (auto& tr : o->boneTracks) for (auto& k : tr.keys) tlSel_.push_back({2, tr.node, k.frame});
 }
 
 void App::tlJumpKey(int dir) {
     Object* o = scene.find(scene.selected);
     if (!o) return;
     std::vector<int> fr;
-    bool boneMode = o->type == ObjType::Model && selBone_ >= 0 && (tab_ == Tab::Bones || tlTarget_ == 2);
+    bool boneMode = o->type == ObjType::Model && selBone_ >= 0;
     if (boneMode) { for (auto& tr : o->boneTracks) if (tr.node == selBone_) for (auto& k : tr.keys) fr.push_back(k.frame); }
     else for (auto& k : o->keys) fr.push_back(k.frame);
     int cf = curFrame(), best = -1;
@@ -477,21 +636,30 @@ void App::drawTimeline() {
     float S = ui.S;
     g.rect(rTL_, theme::panel, 0);
     g.rect(Rect(rTL_.x, rTL_.y, rTL_.w, 1), theme::line, 0);
-    // автоматика: в костях ключи «по частям», вне костей - раскрытие по желанию
-    if (tab_ != tlPrevTab_) {
-        if (tab_ == Tab::Bones) { tlBodyOpen_ = false; tlBonesOpen_ = true; tlTarget_ = 2; }
-        else if (tlPrevTab_ == Tab::Bones) { tlBodyOpen_ = true; tlBonesOpen_ = false; tlTarget_ = 0; }
-        tlPrevTab_ = tab_;
-    }
     float pad = 8 * S, bs = 34 * S, y = rTL_.y + 5 * S, x = rTL_.x + pad;
     bool wide = rTL_.w > 560 * S;
     int cf = curFrame();
     int a = scene.proj.frameStart, b = scene.proj.frameEnd;
+    int fps = std::max(1, scene.proj.fps);
+    float span = (float)std::max(1, b - a);
     Object* sel = scene.find(scene.selected);
     bool isModel = sel && sel->type == ObjType::Model && sel->anim;
-    bool boneMode = isModel && selBone_ >= 0 && (tab_ == Tab::Bones || tlTarget_ == 2);
+    bool boneMode = isModel && selBone_ >= 0;  // выбрана кость: ключ ставится ей, а не всему телу
+    const Model* mdl = (isModel && sel->model >= 0 && sel->model < (int)scene.models.size()) ? scene.models[sel->model].model.get() : nullptr;
+    auto boneName = [&](int n) {
+        if (mdl && n >= 0 && n < (int)mdl->nodes.size() && !mdl->nodes[n].name.empty()) return mdl->nodes[n].name;
+        return "кость " + std::to_string(n);
+    };
 
-    // ---- кнопки: слева управление временем ----
+    // выбор ключей относится к одному объекту; пропавшие ключи (отмена, удаление) убираем
+    if ((sel ? sel->id : -1) != tlSelObj_) { tlSel_.clear(); tlSelObj_ = sel ? sel->id : -1; }
+    if (sel) {
+        KeyData tmp;
+        tlSel_.erase(std::remove_if(tlSel_.begin(), tlSel_.end(), [&](const KeyRef& r) { return !peekKey(*sel, r.kind, r.node, r.frame, tmp); }), tlSel_.end());
+    } else tlSel_.clear();
+    const bool ctxShown = tlCtxBar_;
+
+    // ---- слева: управление временем ----
     if (wide) {
         if (ui.iconBtn(Rect(x, y, bs, bs), Icon::ToStart, false, nullptr, false)) { playing_ = false; gotoFrame(a); }
         x += bs + 2 * S;
@@ -520,84 +688,159 @@ void App::drawTimeline() {
     Rect nkR(addR.x - bs - 6 * S, y, bs, bs), pkR(nkR.x - bs - 2 * S, y, bs, bs);
     if (ui.iconBtn(addR, Icon::KeyAdd, false, nullptr, true) && sel) {
         beginEdit();
-        if (boneMode) boneKeyNow();
-        else if (!scene.insertKey(sel->id, cf)) toast("Объект прицеплен: его положение задаётся относительно родителя");
+        if (boneMode) { boneKeyNow(); toast("Ключ позы: " + boneName(selBone_)); }
+        else if (scene.insertKey(sel->id, cf)) toast(isModel ? "Ключ положения всего тела (чтобы ключить кость, выберите её точкой)" : "Ключ положения");
+        else toast("Объект прицеплен: его положение задаётся относительно родителя");
         editStarted_ = false;
     }
     if (ui.iconBtn(delR, Icon::Trash, false, nullptr, true) && sel) {
-        beginEdit();
-        bool ok = boneMode ? scene.deleteBoneKey(sel->id, selBone_, cf) : scene.deleteKey(sel->id, cf);
-        if (!ok) toast("На этом кадре нет ключа");
-        editStarted_ = false;
+        if (!tlSel_.empty()) tlDeleteSel();
+        else {
+            beginEdit();
+            bool ok = boneMode ? scene.deleteBoneKey(sel->id, selBone_, cf) : scene.deleteKey(sel->id, cf);
+            if (!ok) toast("На этом кадре нет ключа");
+            editStarted_ = false;
+        }
     }
     if (pkR.x > x + 56 * S) {
         if (ui.iconBtn(pkR, Icon::PrevKey, false, nullptr, false)) tlJumpKey(-1);
         if (ui.iconBtn(nkR, Icon::NextKey, false, nullptr, false)) tlJumpKey(+1);
     }
 
-    // ---- таблица ----
+    // ---- линейка ----
     float labW = (land_ ? 104 : 86) * S;
     float rulerY = y + bs + 4 * S, rulerH = 22 * S;
-    float rowH = 26 * S;
+    float zbw = 24 * S;
+    Rect zP(rTL_.r() - pad - zbw, rulerY, zbw, rulerH), zM(zP.x - zbw - 3 * S, rulerY, zbw, rulerH);
     Rect rulerL(rTL_.x + pad, rulerY, labW, rulerH);
-    Rect track(rTL_.x + pad + labW + 4 * S, rulerY, rTL_.r() - pad - (rTL_.x + pad + labW + 4 * S), rulerH);
-    Rect rowsView(rTL_.x + pad, rulerY + rulerH + 2 * S, rTL_.w - 2 * pad, std::max(rowH, rTL_.b() - 4 * S - (rulerY + rulerH + 2 * S)));
-    float span = (float)std::max(1, b - a);
+    float trackX = rTL_.x + pad + labW + 4 * S;
+    Rect track(trackX, rulerY, zM.x - 4 * S - trackX, rulerH);
+    Rect ctxR(rTL_.x + pad, rulerY + rulerH + 3 * S, rTL_.w - 2 * pad, 28 * S);
+    float rowsTop = rulerY + rulerH + 2 * S + (ctxShown ? 31 * S : 0.f);
+    float rowH = 26 * S;
+    Rect rowsView(rTL_.x + pad, rowsTop, rTL_.w - 2 * pad, std::max(rowH, rTL_.b() - 4 * S - rowsTop));
     float inL = track.x + 10 * S, inW = std::max(1.f, track.w - 20 * S);
-    auto fxp = [&](float f) { return inL + (f - a) / span * inW; };
-    auto frameAt = [&](float xx) { return a + (int)std::lround(clampf((xx - inL) / inW, 0.f, 1.f) * span); };
-    float pxPer = inW / span;
+    const float maxZoom = std::max(1.f, span / 8.f);
+    auto clampPan = [&]() {
+        tlZoom_ = clampf(tlZoom_, 1.f, maxZoom);
+        float vs = span / tlZoom_;
+        tlPan_ = tlZoom_ <= 1.001f ? 0.f : clampf(tlPan_, 0.f, span - vs);
+    };
+    clampPan();
 
-    // кадр / всего
+    // щипок двумя пальцами в области таймлайна: масштаб; сдвиг пальцев: прокрутка
+    bool ignore = tlIgnore_;
+    {
+        bool two = ptrs_.size() >= 2 && rTL_.has(ptrs_[0].x, ptrs_[0].y) && rTL_.has(ptrs_[1].x, ptrs_[1].y);
+        if (two) {
+            float dx = ptrs_[1].x - ptrs_[0].x, dy = ptrs_[1].y - ptrs_[0].y;
+            float d = std::max(12.f, std::hypot(dx, dy));
+            float mid = (ptrs_[0].x + ptrs_[1].x) * 0.5f;
+            if (!tlPinching_) {
+                tlPinching_ = true;
+                tlPinchD0_ = d; tlPinchZ0_ = tlZoom_;
+                tlPinchAnchor_ = a + tlPan_ + clampf((mid - inL) / inW, 0.f, 1.f) * (span / tlZoom_);
+            }
+            tlZoom_ = clampf(tlPinchZ0_ * d / tlPinchD0_, 1.f, maxZoom);
+            float vs = span / tlZoom_;
+            tlPan_ = tlPinchAnchor_ - a - clampf((mid - inL) / inW, 0.f, 1.f) * vs;
+            clampPan();
+            tlIgnore_ = true; ignore = true;
+            tlDrag_ = TlDrag();
+        } else tlPinching_ = false;
+        if (!ui.pointerDown()) tlIgnore_ = false;
+    }
+    float visSpan = span / tlZoom_;
+    // при масштабе кадр воспроизведения всегда в окне
+    if (tlZoom_ > 1.001f && !tlPinching_ && tlDrag_.state == 0) {
+        float lo = a + tlPan_, hi = lo + visSpan;
+        if (cf < lo + visSpan * 0.04f) tlPan_ = (float)(cf - a) - visSpan * 0.04f;
+        else if (cf > hi - visSpan * 0.04f) tlPan_ = (float)(cf - a) - visSpan * 0.96f;
+        clampPan();
+    }
+    float vis0 = a + tlPan_;
+    auto fxp = [&](float f) { return inL + (f - vis0) / visSpan * inW; };
+    auto frameAt = [&](float xx) { return std::max(a, std::min(b, (int)std::lround(vis0 + (xx - inL) / inW * visSpan))); };
+    float pxPer = inW / visSpan;
+    auto edgePan = [&](float xx) {
+        if (tlZoom_ <= 1.001f) return;
+        float e = 30 * S;
+        float v = 0.f;
+        if (xx < inL + e) v = -(inL + e - xx) / e; else if (xx > inL + inW - e) v = (xx - (inL + inW - e)) / e;
+        if (v != 0.f) { tlPan_ += v * visSpan * 1.2f * dt_; clampPan(); }
+    };
+
+    // кадр / время
     {
         char buf[48];
-        std::snprintf(buf, sizeof buf, "Кадр %d / %d", cf, b);
+        std::snprintf(buf, sizeof buf, "%d · %.1f с", cf, (float)(cf - a) / (float)fps);
         g.rect(rulerL, theme::widget, 6 * S);
         g.textIn(rulerL, buf, 11.5f * S, theme::text, 1);
     }
-    // линейка
+    if (ui.button(zM, "−", 0, 15)) { float c = a + tlPan_ + visSpan * 0.5f; tlZoom_ /= 1.6f; clampPan(); tlPan_ = c - a - span / tlZoom_ * 0.5f; clampPan(); }
+    if (ui.button(zP, "+", 0, 15)) { float c = a + tlPan_ + visSpan * 0.5f; tlZoom_ *= 1.6f; clampPan(); tlPan_ = c - a - span / tlZoom_ * 0.5f; clampPan(); }
     g.rect(track, theme::widget, 6 * S);
-    int steps[] = {1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000};
-    int step = 1000;
-    for (int s : steps) if (pxPer * s >= 34 * S) { step = s; break; }
-    for (int f = a; f <= b; f++) {
-        bool major = ((f - a) % step) == 0;
-        if (!major && pxPer < 6 * S) continue;
-        float xx = fxp((float)f);
-        g.rect(Rect(xx - 0.5f * S, track.y + (major ? 3 : 14) * S, 1.f * S, (major ? 9 : 5) * S), theme::textDim.alpha(major ? 0.7f : 0.35f), 0);
-        if (major) g.textIn(Rect(xx - 18 * S, track.y + 11 * S, 36 * S, 11 * S), std::to_string(f), 9.5f * S, theme::textDim, 1);
+    g.pushClip(track);
+    {
+        bool bySec = pxPer * (float)fps >= 40 * S;
+        int steps[] = {1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000};
+        int step = 1000;
+        for (int s : steps) if (pxPer * s >= 34 * S) { step = s; break; }
+        int f0 = std::max(a, (int)std::floor(vis0)), f1 = std::min(b, (int)std::ceil(vis0 + visSpan));
+        for (int f = f0; f <= f1; f++) {
+            bool major = bySec ? ((f - a) % fps) == 0 : ((f - a) % step) == 0;
+            if (!major && pxPer < 6 * S) continue;
+            if (!major && bySec && pxPer < 9 * S && ((f - a) % std::max(1, fps / 4)) != 0) continue;
+            float xx = fxp((float)f);
+            g.rect(Rect(xx - 0.5f * S, track.y + (major ? 3 : 14) * S, 1.f * S, (major ? 9 : 5) * S), theme::textDim.alpha(major ? 0.7f : 0.35f), 0);
+            if (major) {
+                std::string lab = bySec ? std::to_string((f - a) / fps) + " с" : std::to_string(f);
+                g.textIn(Rect(xx - 18 * S, track.y + 11 * S, 36 * S, 11 * S), lab, 9.5f * S, theme::textDim, 1);
+            }
+        }
     }
+    g.popClip();
     uint32_t rulerZ = ui.zone(track);
-    if (ui.pointerDown() && ui.pressedId(rulerZ) && !ui.blocked) {
+    if (!ignore && ui.pointerDown() && ui.pressedId(rulerZ) && !ui.blocked) {
         ui.takeOwner(rulerZ);
+        edgePan(ui.px());
         int f = frameAt(ui.px());
         if (f != cf) { playing_ = false; gotoFrame(f); }
+    }
+
+    // ---- панель действий над выбранными ключами ----
+    if (ctxShown) {
+        g.rect(ctxR, theme::widget.alpha(0.6f), 6 * S);
+        const int N = 7;
+        std::string selLab = "Выбор";
+        if (ui.button(cell(ctxR, 0, N, 2), selLab, tlSelectMode_ ? 1 : 0, 11)) tlSelectMode_ = !tlSelectMode_;
+        if (ui.button(cell(ctxR, 1, N, 2), "Копир.", 0, 11)) tlCopy();
+        if (ui.button(cell(ctxR, 2, N, 2), "Встав.", tlClip_.empty() ? 0 : 1, 11)) tlPaste(cf);
+        if (ui.button(cell(ctxR, 3, N, 2), "Дубл.", 0, 11)) tlDuplicate();
+        if (ui.button(cell(ctxR, 4, N, 2), "Плавн.", 0, 11)) tlCycleEase();
+        if (ui.button(cell(ctxR, 5, N, 2), "Все", 0, 11)) tlSelectAll();
+        if (ui.button(cell(ctxR, 6, N, 2), "Убрать", 2, 11)) tlDeleteSel();
     }
 
     // ---- строки ----
     std::vector<TLRow> rows;
     if (sel) {
-        const Model* m = (isModel && sel->model >= 0 && sel->model < (int)scene.models.size()) ? scene.models[sel->model].model.get() : nullptr;
-        auto boneName = [&](int n) {
-            if (m && n >= 0 && n < (int)m->nodes.size() && !m->nodes[n].name.empty()) return m->nodes[n].name;
-            return "кость " + std::to_string(n);
-        };
         TLRow body;
         body.kind = 0;
         body.name = isModel ? "Всё тело" : "Положение";
         for (auto& k : sel->keys) body.fr.push_back(k.frame);
-        if (isModel && !tlBodyOpen_) body.dim = true;
-        if (sel->type != ObjType::Effect || !sel->keys.empty()) rows.push_back(body);
+        body.dim = boneMode;
+        if (sel->type != ObjType::Effect || !sel->keys.empty()) if (!(isModel && sel->keys.empty() && boneMode)) rows.push_back(body);
         if (isModel) {
             std::vector<int> nodes;
             for (auto& tr : sel->boneTracks) if (!tr.keys.empty()) nodes.push_back(tr.node);
-            if (selBone_ >= 0 && tab_ == Tab::Bones && std::find(nodes.begin(), nodes.end(), selBone_) == nodes.end()) nodes.push_back(selBone_);
+            if (boneMode && std::find(nodes.begin(), nodes.end(), selBone_) == nodes.end()) nodes.push_back(selBone_);
             std::sort(nodes.begin(), nodes.end());
             if (!nodes.empty()) {
                 bool open = tlBonesOpen_;
                 TLRow hdr;
                 hdr.kind = 1;
-                hdr.name = std::string(open ? "Кости (" : "Кости (") + std::to_string(nodes.size()) + ")";
+                hdr.name = "Кости (" + std::to_string(nodes.size()) + ")";
                 hdr.dim = !open;
                 for (auto& tr : sel->boneTracks) for (auto& k : tr.keys) hdr.fr.push_back(k.frame);
                 rows.push_back(hdr);
@@ -617,7 +860,6 @@ void App::drawTimeline() {
         }
         if (sel->type == ObjType::Effect) { TLRow fr; fr.kind = 3; fr.name = "Эффект"; rows.push_back(fr); }
     }
-    // «тело» свернуто: оставляем тонкую строку-заголовок без ключей
     float contentH = rows.size() * rowH;
     g.rect(rowsView, theme::widget.alpha(0.45f), 6 * S);
     ui.beginScroll(rowsView, scrollTL_, contentH);
@@ -628,35 +870,29 @@ void App::drawTimeline() {
         g.tri(xx, yy - k, xx + k, yy, xx, yy + k, c);
         g.tri(xx, yy - k, xx, yy + k, xx - k, yy, c);
     };
-    if (!sel) {
-        g.textIn(rowsView, "Выберите объект, чтобы увидеть его ключи", 12 * S, theme::textDim, 1);
-    }
+    if (!sel) g.textIn(rowsView, "Выберите объект, чтобы увидеть его ключи", 12 * S, theme::textDim, 1);
     Rect barR, handleL, handleR;
     bool haveBar = false;
+    Rect keysClip(track.x, rowsView.y, track.w, rowsView.h);
     for (size_t i = 0; i < rows.size(); i++) {
         const TLRow& r = rows[i];
         Rect rr(rowsView.x, ry0 + i * rowH, rowsView.w, rowH);
         if (rr.b() < rowsView.y || rr.y > rowsView.b()) continue;
-        bool isSelRow = (r.kind == 2 && r.node == selBone_) || (r.kind == 0 && tlTarget_ == 0 && !r.dim && !(isModel && tab_ == Tab::Bones));
+        bool isSelRow = (r.kind == 2 && r.node == selBone_) || (r.kind == 0 && !boneMode);
         if (i & 1) g.rect(rr, Col(1, 1, 1, 0.025f), 0);
         if (isSelRow) g.rect(rr, theme::accent.alpha(0.14f), 0);
-        // подпись
         Rect lab(rr.x + 4 * S, rr.y, labW - 4 * S, rr.h);
         Col tc = r.dim ? theme::textDim : (isSelRow ? theme::text : theme::text.alpha(0.88f));
         float indent = r.kind == 2 ? 10.f * S : 0.f;
-        if (r.kind == 1 || (r.kind == 0 && isModel)) {
-            bool open = r.kind == 1 ? tlBonesOpen_ : tlBodyOpen_;
-            g.icon(open ? Icon::ChevDown : Icon::ChevUp, Rect(lab.x - 2 * S, lab.cy() - 7 * S, 14 * S, 14 * S), theme::textDim);
+        if (r.kind == 1) {
+            g.icon(tlBonesOpen_ ? Icon::ChevDown : Icon::ChevUp, Rect(lab.x - 2 * S, lab.cy() - 7 * S, 14 * S, 14 * S), theme::textDim);
             indent = 12 * S;
         }
         g.textIn(Rect(lab.x + indent, lab.y, lab.w - indent, lab.h), g.fit(r.name, 11.5f * S, lab.w - indent - 2 * S), 11.5f * S, tc, 0);
         g.rect(Rect(rr.x + labW + 2 * S, rr.y + 3 * S, 1, rr.h - 6 * S), theme::line, 0);
         float cy = rr.cy();
-        if (r.dim && r.kind == 0) {
-            g.rect(Rect(track.x + 6 * S, cy - 0.5f * S, track.w - 12 * S, 1.f * S), theme::textDim.alpha(0.25f), 0);
-            continue;
-        }
-        g.rect(Rect(track.x + 4 * S, cy - 0.5f * S, track.w - 8 * S, 1.f * S), theme::line.alpha(0.6f), 0);
+        g.pushClip(keysClip.intersect(rowsView));
+        g.rect(Rect(track.x + 4 * S, cy - 0.5f * S, track.w - 8 * S, 1.f * S), theme::line.alpha(r.dim ? 0.3f : 0.6f), 0);
         if (r.kind == 4) {
             for (auto& k : sel->parents) g.circle(fxp((float)k.frame), cy, 4 * S, k.parent >= 0 ? theme::accent2 : Col(1, 0.5f, 0.3f, 1));
             for (auto& k : sel->clipKeys) g.rect(Rect(fxp((float)k.frame) - 3 * S, cy - 5 * S, 6 * S, 10 * S), theme::ok, 2 * S);
@@ -671,13 +907,28 @@ void App::drawTimeline() {
             g.rect(Rect(barR.x, barR.y, 4 * S, barR.h), Col(1, 1, 1, 0.9f), 2 * S);
             g.rect(Rect(barR.r() - 4 * S, barR.y, 4 * S, barR.h), Col(1, 1, 1, 0.9f), 2 * S);
         } else {
+            // отрезок между соседними ключами: видно, где идёт движение
+            for (size_t q = 0; q + 1 < r.fr.size(); q++) {
+                std::vector<int> s = r.fr;
+                std::sort(s.begin(), s.end());
+                if (q + 1 >= s.size()) break;
+                float xa = fxp((float)s[q]), xb = fxp((float)s[q + 1]);
+                g.rect(Rect(xa, cy - 2 * S, std::max(0.f, xb - xa), 4 * S), (r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : theme::keyCol).alpha(r.dim ? 0.1f : 0.22f), 2 * S);
+            }
             Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : theme::keyCol);
+            if (r.dim) base = base.alpha(0.45f);
             for (int f : r.fr) {
+                float xx = fxp((float)f);
+                if (xx < track.x - 10 * S || xx > track.r() + 10 * S) continue;
                 bool on = f == cf;
-                bool dragging = tlDrag_.state == 1 && tlDrag_.kind == r.kind && tlDrag_.node == r.node && tlDrag_.frame == f;
-                diamond(fxp((float)f), cy, on || dragging ? theme::text : base, on || dragging ? ks * 1.25f : ks);
+                bool chosen = (r.kind == 0 || r.kind == 2) && tlIsSel(r.kind, r.node, f);
+                if (chosen) {
+                    diamond(xx, cy, Col(1, 1, 1, 1), ks * 1.45f);
+                    diamond(xx, cy, theme::accent, ks * 1.05f);
+                } else diamond(xx, cy, on ? theme::text : base, on ? ks * 1.25f : ks);
             }
         }
+        g.popClip();
     }
 
     // ---- касания таблицы ----
@@ -686,7 +937,7 @@ void App::drawTimeline() {
         auto rowAt = [&](float yy) { return (int)std::floor((yy - ry0) / rowH); };
         auto keyNear = [&](int ri, float xx, int& frame) {
             if (ri < 0 || ri >= (int)rows.size()) return false;
-            float best = 14 * S;
+            float best = 15 * S;
             bool ok = false;
             for (int f : rows[ri].fr) {
                 float d = std::fabs(fxp((float)f) - xx);
@@ -694,58 +945,91 @@ void App::drawTimeline() {
             }
             return ok;
         };
+        auto selectOnly = [&](int kind, int node, int f) { tlSel_.clear(); tlSel_.push_back({kind, node, f}); };
         // подписи: раскрытие и выбор кости
         Rect labZone(rowsView.x, rowsView.y, labW, rowsView.h);
         uint32_t labZ = ui.zone(labZone);
-        if (ui.tapOn(labZ, labZone)) {
+        if (!ignore && ui.tapOn(labZ, labZone)) {
             int ri = rowAt(ui.py());
             if (ri >= 0 && ri < (int)rows.size()) {
                 const TLRow& r = rows[ri];
                 if (r.kind == 1) tlBonesOpen_ = !tlBonesOpen_;
-                else if (r.kind == 0) { if (isModel) tlBodyOpen_ = !tlBodyOpen_; tlTarget_ = 0; }
-                else if (r.kind == 2) { selBone_ = r.node; tlTarget_ = 2; }
+                else if (r.kind == 0) selBone_ = -1;
+                else if (r.kind == 2) selBone_ = r.node;
             }
         }
         bool bar = haveBar && sel;
         uint32_t idM = 0, idL = 0, idR = 0;
         if (bar) { idM = ui.zone(barR.inset(0, -3 * S)); idL = ui.zone(handleL); idR = ui.zone(handleR); }
         bool onBar = bar && (ui.pressedId(idM) || ui.pressedId(idL) || ui.pressedId(idR));
-        if (!ui.blocked && ui.pointerDown() && ui.pressedId(rowsZ) && !onBar) {
+        if (!ignore && !ui.blocked && ui.pointerDown() && ui.pressedId(rowsZ) && !onBar) {
             if (ui.moved() && ui.axis() == 1 && tlDrag_.state == 0) {
                 int ri = rowAt(ui.downY()), kf = 0;
                 if (keyNear(ri, ui.downX(), kf) && (rows[ri].kind == 0 || rows[ri].kind == 2)) {
-                    tlDrag_.state = 1; tlDrag_.kind = rows[ri].kind; tlDrag_.node = rows[ri].node; tlDrag_.frame = kf;
+                    int kind = rows[ri].kind, node = rows[ri].node;
+                    if (!tlIsSel(kind, node, kf)) { if (tlSelectMode_) tlSel_.push_back({kind, node, kf}); else selectOnly(kind, node, kf); }
+                    tlDrag_.state = 1; tlDrag_.kind = kind; tlDrag_.node = node; tlDrag_.frame = kf;
                     tlDrag_.grab = kf - frameAt(ui.downX());
-                    if (rows[ri].kind == 2) { selBone_ = rows[ri].node; tlTarget_ = 2; } else tlTarget_ = 0;
+                    if (kind == 2) selBone_ = node; else selBone_ = -1;
+                } else if (tlSelectMode_) {
+                    tlDrag_.state = 3;
                 } else tlDrag_.state = 2;
                 ui.takeOwner(rowsZ);
             }
             if (ui.owner() == rowsZ) {
+                edgePan(ui.px());
                 if (tlDrag_.state == 1) {
                     int to = frameAt(ui.px()) + tlDrag_.grab;
                     if (to != tlDrag_.frame) {
                         beginEdit();
-                        if (tlMoveKey(tlDrag_.kind, tlDrag_.node, tlDrag_.frame, to)) tlDrag_.frame = std::max(a, std::min(b, to));
+                        tlDrag_.frame += tlMoveSel(to - tlDrag_.frame);
                     }
                 } else if (tlDrag_.state == 2) {
                     int f = frameAt(ui.px());
                     if (f != cf) { playing_ = false; gotoFrame(f); }
+                } else if (tlDrag_.state == 3) {
+                    tlBoxX1_ = ui.px(); tlBoxY1_ = ui.py();
+                    Rect bx(std::min(ui.downX(), tlBoxX1_), std::min(ui.downY(), tlBoxY1_), std::fabs(tlBoxX1_ - ui.downX()), std::fabs(tlBoxY1_ - ui.downY()));
+                    g.rect(bx, theme::accent.alpha(0.18f), 2 * S);
+                    g.stroke(bx, theme::accent.alpha(0.9f), 2 * S, 1.2f * S);
                 }
             }
         }
-        if (ui.tapOn(rowsZ, rowsView) && !onBar) {
+        // отпустили рамку: выбрать ключи внутри
+        if (tlDrag_.state == 3 && !ui.pointerDown()) {
+            Rect bx(std::min(ui.downX(), tlBoxX1_), std::min(ui.downY(), tlBoxY1_), std::fabs(tlBoxX1_ - ui.downX()), std::fabs(tlBoxY1_ - ui.downY()));
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (rows[i].kind != 0 && rows[i].kind != 2) continue;
+                float cy = ry0 + i * rowH + rowH * 0.5f;
+                if (cy < bx.y - rowH * 0.5f || cy > bx.b() + rowH * 0.5f) continue;
+                for (int f : rows[i].fr) {
+                    float xx = fxp((float)f);
+                    if (xx >= bx.x - 6 * S && xx <= bx.r() + 6 * S && !tlIsSel(rows[i].kind, rows[i].node, f)) tlSel_.push_back({rows[i].kind, rows[i].node, f});
+                }
+            }
+            tlDrag_ = TlDrag();
+        }
+        if (!ignore && ui.tapOn(rowsZ, rowsView) && !onBar) {
             int ri = rowAt(ui.py()), kf = 0;
             bool hit = keyNear(ri, ui.px(), kf);
+            bool editable = hit && (rows[ri].kind == 0 || rows[ri].kind == 2);
             if (ri >= 0 && ri < (int)rows.size()) {
-                if (rows[ri].kind == 2) { selBone_ = rows[ri].node; tlTarget_ = 2; }
-                else if (rows[ri].kind == 0) tlTarget_ = 0;
+                if (rows[ri].kind == 2) selBone_ = rows[ri].node;
+                else if (rows[ri].kind == 0) selBone_ = -1;
             }
+            if (editable) {
+                int kind = rows[ri].kind, node = rows[ri].node;
+                if (tlSelectMode_) {
+                    if (tlIsSel(kind, node, kf)) tlSel_.erase(std::remove_if(tlSel_.begin(), tlSel_.end(), [&](const KeyRef& r) { return r.kind == kind && r.node == node && r.frame == kf; }), tlSel_.end());
+                    else tlSel_.push_back({kind, node, kf});
+                } else selectOnly(kind, node, kf);
+            } else if (!tlSelectMode_) tlSel_.clear();
             playing_ = false;
             gotoFrame(hit ? kf : frameAt(ui.px()));
         }
-        if (!ui.pointerDown()) editStarted_ = false;
+        if (!ui.pointerDown()) { editStarted_ = false; if (tlDrag_.state != 3) tlDrag_ = TlDrag(); }
         // полоса эффекта: тянуть за края - длительность, за середину - сдвиг по времени
-        if (bar) {
+        if (bar && !ignore) {
             static float acc = 0;
             if (ui.pressedNow()) acc = 0;
             bool changed = false;
@@ -770,8 +1054,18 @@ void App::drawTimeline() {
 
     // линия текущего кадра поверх всего
     float px = fxp((float)cf);
-    g.rect(Rect(px - 1 * S, track.y + 1 * S, 2 * S, rowsView.b() - track.y - 2 * S), theme::accent2.alpha(0.9f), 0);
-    g.circle(px, track.y + 5 * S, 5 * S, theme::accent2);
+    if (px >= track.x - 2 * S && px <= track.r() + 2 * S) {
+        g.pushClip(Rect(track.x - 6 * S, track.y, track.w + 12 * S, rowsView.b() - track.y));
+        g.rect(Rect(px - 1 * S, track.y + 1 * S, 2 * S, rowsView.b() - track.y - 2 * S), theme::accent2.alpha(0.9f), 0);
+        g.circle(px, track.y + 5 * S, 5 * S, theme::accent2);
+        g.popClip();
+    }
+    // индикатор масштаба: тонкая полоса сверху линейки
+    if (tlZoom_ > 1.001f) {
+        float tw = track.w * (1.f / tlZoom_), tx = track.x + track.w * (tlPan_ / span);
+        g.rect(Rect(tx, track.y - 2 * S, tw, 2 * S), theme::accent.alpha(0.8f), 1 * S);
+    }
+    tlCtxBar_ = tlSelectMode_ || !tlSel_.empty();
 }
 
 // ============================================================ нижняя панель инструментов
@@ -952,6 +1246,16 @@ void App::panelObject(const Rect& r) {
 
         transformRows(*o);
 
+        if (o->type == ObjType::Model && o->model >= 0 && o->model < (int)scene.models.size() && scene.models[o->model].source.compare(0, 5, "prim:") != 0) {
+            Rect sv = row(40);
+            if (ui.button(sv, "Сохранить модель в библиотеку…", 0, 13)) {
+                std::string src = scene.models[o->model].source;
+                editText("Имя модели в библиотеке", o->name, [this, src](const std::string& nm) {
+                    if (libraryAdd(src, nm)) toast("Модель сохранена в библиотеку: «Добавить» → «Пользовательский»");
+                    else toast("Эту модель нельзя сохранить");
+                });
+            }
+        }
         if (o->type == ObjType::Model) {
             sectionLabel("Материал");
             Rect tg = row(38);

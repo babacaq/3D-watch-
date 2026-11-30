@@ -125,6 +125,15 @@ public class MainActivity extends NativeActivity {
     public boolean videoEnd() { return video.end(); }
     public void videoCancel() { video.cancel(); }
 
+    /** Из C++: версия приложения (versionName из сборки). */
+    public String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
     /** Из C++: выбрать папку для экспорта. */
     public void pickExportDir() {
         runOnUiThread(() -> {

@@ -22,6 +22,7 @@ struct Shard {
     Vec3 pos, vel, spin, v[3];
     Quat q;
     float seed = 0;
+    float th = 0.005f;  // толщина стекла, м
     bool rest = false;
 };
 
