@@ -14,7 +14,7 @@ android {
         // номер сборки растёт с каждым запуском GitHub Actions; основная версия меняется вручную
         def build = (System.getenv('GITHUB_RUN_NUMBER') ?: '0').toInteger()
         versionCode 100 + build
-        versionName "1.4.${build}"
+        versionName "1.5.${build}"
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
         externalNativeBuild {
             cmake {
@@ -30,12 +30,27 @@ android {
         }
     }
 
+    // Постоянный ключ подписи лежит в репозитории: каждая сборка подписана одним и тем же ключом,
+    // поэтому новый APK ставится поверх старого без удаления приложения и без потери проектов.
+    signingConfigs {
+        prism {
+            storeFile file('prismlab.keystore')
+            storePassword 'prismlab123'
+            keyAlias 'prismlab'
+            keyPassword 'prismlab123'
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            // APK подписывается отладочным ключом, чтобы его можно было сразу установить на телефон
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.prism
         }
+    }
+
+    packaging {
+        // MediaPipe и наш код могут принести по своей копии libc++_shared.so
+        jniLibs { pickFirsts += ['**/libc++_shared.so'] }
     }
 
     compileOptions {
@@ -43,3 +58,32 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // распознавание позы человека в видео (перенос движений на R6)
+    implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+}
+
+// Модель позы (около 6 МБ) скачивается при сборке и кладётся в assets. Если сети нет, сборка не падает:
+// приложение работает, а перенос движений сообщает, что модели нет.
+def poseModelFile = new File(projectDir, 'src/main/assets/pose_landmarker_lite.task')
+tasks.register('downloadPoseModel') {
+    outputs.file(poseModelFile)
+    doLast {
+        if (poseModelFile.exists() && poseModelFile.length() > 1000000) return
+        try {
+            poseModelFile.parentFile.mkdirs()
+            def tmp = new File(poseModelFile.parentFile, 'pose_landmarker_lite.task.part')
+            new URL('https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task').withInputStream { i ->
+                tmp.withOutputStream { o -> o << i }
+            }
+            if (tmp.length() < 1000000) throw new IOException("файл модели слишком мал: " + tmp.length())
+            tmp.renameTo(poseModelFile)
+            println "POSE MODEL: скачана, " + poseModelFile.length() + " байт"
+        } catch (Exception e) {
+            println "POSE MODEL WARNING: не удалось скачать модель позы: " + e
+            poseModelFile.delete()
+        }
+    }
+}
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn 'downloadPoseModel' }

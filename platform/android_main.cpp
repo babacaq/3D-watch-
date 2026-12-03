@@ -36,6 +36,7 @@ struct Host {
     jmethodID midOpen = nullptr, midTake = nullptr, midSavePng = nullptr, midSaveFile = nullptr, midToast = nullptr;
     jmethodID midVBegin = nullptr, midVFrame = nullptr, midVEnd = nullptr, midVCancel = nullptr;
     jmethodID midPickDir = nullptr, midResetDir = nullptr, midDirName = nullptr;
+    jmethodID midPickVideo = nullptr, midTakeVideo = nullptr;
     std::string dirName;       // кэш названия папки экспорта
     double dirNameAt = -10;    // когда обновляли кэш (сек)
 };
@@ -74,6 +75,8 @@ bool attachJni(Host& a) {
     a.midPickDir = a.env->GetMethodID(cls, "pickExportDir", "()V");
     a.midResetDir = a.env->GetMethodID(cls, "resetExportDir", "()V");
     a.midDirName = a.env->GetMethodID(cls, "exportDirName", "()Ljava/lang/String;");
+    a.midPickVideo = a.env->GetMethodID(cls, "pickVideo", "(I)V");
+    a.midTakeVideo = a.env->GetMethodID(cls, "takeVideoResult", "()Ljava/lang/String;");
     a.env->DeleteLocalRef(cls);
     if (clearExc(a.env)) return false;
     return true;
@@ -139,6 +142,19 @@ void setupPlatform(Host& a) {
             if (!clearExc(h->env)) { h->dirName = jstr(h->env, js); if (js) h->env->DeleteLocalRef(js); }
         }
         return h->dirName;
+    };
+    p.pickVideo = [h](int purpose) {
+        if (!h->env || !h->midPickVideo) return;
+        h->env->CallVoidMethod(h->app->activity->clazz, h->midPickVideo, (jint)purpose);
+        clearExc(h->env);
+    };
+    p.takeVideoResult = [h]() -> std::string {
+        if (!h->env || !h->midTakeVideo) return std::string();
+        jstring js = (jstring)h->env->CallObjectMethod(h->app->activity->clazz, h->midTakeVideo);
+        if (clearExc(h->env) || !js) return std::string();
+        std::string r = jstr(h->env, js);
+        h->env->DeleteLocalRef(js);
+        return r;
     };
     p.videoBegin = [h](int w, int hh, int fps, int mbps, const std::string& name) {
         if (!h->env || !h->midVBegin) return false;

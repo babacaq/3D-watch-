@@ -1,0 +1,5 @@
+android/app/src/main/assets/pose_landmarker_lite.task
+*.part
+android/.gradle/
+android/app/build/
+android/build/

@@ -29,13 +29,16 @@ void App::loadSettings() {
         else if (k == "doubleTapFocus") s.doubleTapFocus = d != 0;
         else if (k == "wallpaper") s.wallpaper = (int)d;
         else if (k == "boneLines") s.boneLines = d != 0;
+        else if (k == "shadowCascades") s.shadowCascades = (int)d;
     }
     s.theme = std::max(0, std::min(theme::kCount - 1, s.theme));
     s.wallpaper = std::max(0, std::min(5, s.wallpaper));
+    s.shadowCascades = s.shadowCascades <= 1 ? 1 : 3;
     s.uiScale = clampf(s.uiScale, 0.8f, 1.4f);
     s.orbitSens = clampf(s.orbitSens, 0.3f, 3.f);
     settings = s;
     theme::apply(settings.theme);
+    renderer.setShadowCascades(settings.shadowCascades);
 }
 
 void App::saveSettings() const {
@@ -44,7 +47,7 @@ void App::saveSettings() const {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "theme=" << settings.theme << "\nuiScale=" << settings.uiScale << "\norbitSens=" << settings.orbitSens << "\ninertia=" << (settings.inertia ? 1 : 0)
-      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines=" << (settings.boneLines ? 1 : 0) << "\n";
+      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\n";
 }
 
 // Полноэкранные настройки поверх главного экрана или редактора.
@@ -158,6 +161,15 @@ void App::drawSettings() {
         ui.label(hint, "Выключено: видны только точки суставов, они не закрывают модель. У выбранной кости линия к родителю есть всегда.", 11, theme::textDim, 0);
     }
 
+    sectionLabel("Качество теней");
+    {
+        int cur = settings.shadowCascades <= 1 ? 0 : 1;
+        int k = ui.segmented(row(40), {"Быстро (1 карта)", "Высокое (3 каскада)"}, cur);
+        if (k >= 0 && k != cur) { settings.shadowCascades = k == 0 ? 1 : 3; renderer.setShadowCascades(settings.shadowCascades); saveSettings(); }
+        Rect hint = row(44);
+        ui.label(hint, "Высокое: тени в нескольких слоях с картой 2048×2048 на каждый, вблизи резкие, вдали мягкие. На слабом телефоне выберите «Быстро».", 11, theme::textDim, 0);
+    }
+
     sectionLabel("Папка экспорта");
     {
         std::string cur = plat.exportDirName ? plat.exportDirName() : std::string();
@@ -198,6 +210,7 @@ void App::drawSettings() {
 void App::resetSettings() {
     settings = Settings();
     theme::apply(settings.theme);
+    renderer.setShadowCascades(settings.shadowCascades);
     if (plat.resetExportDir) plat.resetExportDir();
     saveSettings();
 }

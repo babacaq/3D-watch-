@@ -28,6 +28,8 @@ struct Platform {
     std::function<void()> pickExportDir;                  // выбрать папку для экспорта (необязательно)
     std::function<void()> resetExportDir;                 // вернуть папку по умолчанию
     std::function<std::string()> exportDirName;           // как называется выбранная папка (пусто: по умолчанию)
+    std::function<void(int purpose)> pickVideo;           // выбрать видеофайл: 0 - для экрана/ТВ, 1 - движения для R6
+    std::function<std::string()> takeVideoResult;         // строки "prog|ok|err" от Java (разбор видео идёт в фоне)
 };
 
 enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Render };
@@ -54,6 +56,7 @@ struct Settings {
     bool doubleTapFocus = true; // двойной тап по сцене: показать выбранный объект
     int wallpaper = 0;          // обои главного экрана и настроек: 0 тема, 1 призмы, 2 звёзды, 3 закат, 4 сетка, 5 однотонный
     bool boneLines = false;     // линии между костями (по умолчанию только точки)
+    int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
 };
 
 class App {
@@ -190,6 +193,10 @@ private:
     bool slide(const Rect& r, const std::string& label, float& v, float lo, float hi, const char* fmt, float perDp, std::function<void(float)> apply);
     void propF(Object& o, const std::string& label, std::function<float&(Object&)> ref, float lo, float hi, const char* fmt, float perDp);
     void transformRows(Object& o);
+    void videoSection(Object& o);                    // свойства видео у телевизора / экрана
+    void poseSection(Object& o);                     // перенос движений с видео на R6
+    void pollVideoJobs(double now);                  // результаты фоновой работы Java с видео
+    void applyPoseFile(int objId, const std::string& path, const std::string& label);
     int curFrame() const { return (int)std::lround(frameF_); }
     void editNumber(const std::string& title, float cur, std::function<void(float)> cb);
     void editText(const std::string& title, const std::string& cur, std::function<void(const std::string&)> cb);
@@ -302,6 +309,10 @@ private:
 
     // кости
     int selBone_ = -1;
+    int jobStart_ = 1;                               // с какого кадра ставить движения
+    int jobPurpose_ = -1, jobTarget_ = -1;           // что сейчас разбирает Java: 0 видео для экрана, 1 движения
+    float jobFrac_ = 0.f;
+    double jobPollAt_ = -10;
     bool boneDrag_ = false;
     Form form_;
 

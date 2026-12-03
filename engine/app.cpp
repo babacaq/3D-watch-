@@ -402,6 +402,7 @@ void App::frame(double now) {
     dt_ = lastTime_ < 0 ? 1.f / 60 : (float)std::min(0.1, std::max(0.0, now - lastTime_));
     lastTime_ = now;
     if (toastT_ > 0) toastT_ -= dt_;
+    pollVideoJobs(now);
 
     // события касаний: не больше одного фронта (нажатие/отпускание) за кадр
     while (!events_.empty()) {
@@ -843,6 +844,19 @@ void App::drawGizmo() {
     float L;
     gizmoGeometry(O, L, ax);
     LineBatch& lb = renderer.lines();
+    {   // пунктир от предмета к точке прицепления: сразу видно, куда он прицеплен
+        Vec3 ap;
+        if (scene.attachPointWorld(*o, ap)) {
+            Vec3 a = transformPoint(o->world, {0, 0, 0});
+            const float lc[4] = {0.35f, 0.85f, 1.f, 1.f};
+            const int n = 16;
+            for (int i = 0; i < n; i += 2) lb.add(a + (ap - a) * (i / (float)n), a + (ap - a) * ((i + 1) / (float)n), lc, ui.dp(2.4f));
+            float cs = std::max(0.02f, L * 0.07f);
+            Vec3 cx(view_.view.m[0], view_.view.m[4], view_.view.m[8]), cy(view_.view.m[1], view_.view.m[5], view_.view.m[9]);
+            lb.add(ap - cx * cs, ap + cx * cs, lc, ui.dp(3.f));
+            lb.add(ap - cy * cs, ap + cy * cs, lc, ui.dp(3.f));
+        }
+    }
     const float cols[3][4] = {{0.95f, 0.3f, 0.3f, 1.f}, {0.4f, 0.9f, 0.35f, 1.f}, {0.35f, 0.55f, 1.f, 1.f}};
     const float act[4] = {1.f, 0.9f, 0.2f, 1.f}, white[4] = {1, 1, 1, 0.95f};
     float w = ui.dp(3.2f);

@@ -55,6 +55,9 @@ public:
     void setPixelScale(float s) { pixelScale_ = s; }
     static View cameraView(const Object& cam, float aspect);
     static int maxExportSide();
+    // Каскадные карты теней (CSM): 1..3 каскада по 2048x2048
+    void setShadowCascades(int n) { casWanted_ = n < 1 ? 1 : (n > 3 ? 3 : n); }
+    int shadowCascades() const { return casWanted_; }
 
 private:
     struct Target {
@@ -73,9 +76,9 @@ private:
         GLint hasTex = -1, hasMR = -1, hasN = -1, hasE = -1, hasO = -1, alphaMode = -1, cutoff = -1;
         GLint metal = -1, rough = -1, nScale = -1, emis = -1, tint = -1, useVC = -1;
         GLint cam = -1, L = -1, sunCol = -1, lightVP = -1, texel = -1, shadowSoft = -1, shadowOn = -1, pass = -1;
-        GLint shadowRaw = -1, uvPerM = -1, shRange = -1, contact = -1;
+        GLint shadowRaw = -1, uvPerM = -1, shRange = -1, contact = -1, casFar = -1, casUv = -1, nCas = -1, camFwd = -1;
         GLint sp = -1, spIn = -1, glass = -1;
-        GLint skyTop = -1, skyHor = -1, skyGnd = -1, skyBright = -1, pl = -1, plc = -1, nPl = -1, outScale = -1, isFloor = -1, fogCol = -1;
+        GLint wet = -1, snow = -1, fogDen = -1, skyTop = -1, skyHor = -1, skyGnd = -1, skyBright = -1, pl = -1, plc = -1, nPl = -1, outScale = -1, isFloor = -1, fogCol = -1;
     };
     struct FrameLights {
         bool hasSun = false;
@@ -88,6 +91,10 @@ private:
         std::vector<Beam> beams;
         float skyTop[3] = {0.22f, 0.42f, 0.85f}, skyHor[3] = {0.78f, 0.84f, 0.92f}, skyGnd[3] = {0.2f, 0.19f, 0.18f};
         float skyBright = 0.6f, stars = 0.f, moon = 0.f;
+        float fogCol[3] = {0.7f, 0.75f, 0.8f}, fogDen = 0.f;  // туман: цвет и плотность
+        float wet = 0.f, snow = 0.f, flash = 0.f;               // мокрые поверхности, снег на верхних гранях, вспышка молнии
+        int weather = 0;
+        float weatherAmt = 0.f, wind = 0.f, litLevel = 1.f;
     };
 
     bool buildPrograms();
@@ -99,6 +106,8 @@ private:
     bool testFloatTargets();
 
     static void applyTimeOfDay(const RenderSettings& r, FrameLights& fl, bool sunObjExists);
+    static void applyWeather(const RenderSettings& r, FrameLights& fl, float seconds);
+    void drawWeather(const View& v, const FrameLights& fl, float seconds);
     void gatherLights(Scene& sc, FrameLights& fl);
     void shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& lightVP, float softness, const View* cam = nullptr);
     void scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lightVP, const FrameLights& fl, int pass, bool realtime, const Overlay* ov);
@@ -118,7 +127,12 @@ private:
     GLuint pbr_ = 0, depthP_ = 0, beam_ = 0, sky_ = 0, ssao_ = 0, blur_ = 0, down_ = 0, up_ = 0, tone_ = 0, fxaa_ = 0, acc_ = 0;
     Locs L_, dL_;
     GLuint emptyVao_ = 0;
-    GLuint shadowTex_ = 0, shadowFbo_ = 0, rawSampler_ = 0;
+    GLuint weatherP_ = 0;
+    GLuint shadowTex_ = 0, shadowFbo_ = 0, rawSampler_ = 0;  // shadowTex_ - массив глубины (слой на каскад)
+    GLuint shadowFboL_[3] = {0, 0, 0};
+    int casWanted_ = 3, nCas_ = 1;
+    Mat4 casVP_[3];
+    float casFar_[3] = {1e9f, 1e9f, 1e9f}, casUv_[3] = {0.1f, 0.1f, 0.1f};
     int shadowSize_ = 2048;
     GLuint whiteTex_ = 0;
     MeshData floorMesh_;

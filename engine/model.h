@@ -26,9 +26,12 @@ struct Texture {
     int w = 0, h = 0;
     std::vector<uint8_t> rgba;
     bool srgb = false;  // цветовая текстура (база/свечение) хранится в sRGB
+    bool video = false;  // кадр видео: без мип-уровней, содержимое меняется на лету
     GLuint id = 0;
     void upload();
+    void update();  // залить изменившиеся пиксели rgba (размер может измениться)
     void release();
+    int uploadedW_ = 0, uploadedH_ = 0;
 };
 
 struct MeshData {

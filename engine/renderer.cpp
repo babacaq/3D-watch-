@@ -37,15 +37,16 @@ void main(){
 )";
 
 static const char* kPbrFS = R"(#version 300 es
-precision highp float; precision highp sampler2D; precision highp sampler2DShadow;
+precision highp float; precision highp sampler2D; precision highp sampler2DArrayShadow; precision highp sampler2DArray;
 in vec3 v_n; in vec3 v_w; in vec4 v_c; in vec2 v_uv;
 uniform sampler2D u_tex; uniform sampler2D u_texMR; uniform sampler2D u_texN; uniform sampler2D u_texE; uniform sampler2D u_texO;
-uniform sampler2DShadow u_shadow; uniform sampler2D u_shadowRaw;
-uniform float u_uvPerM, u_shRange;
+uniform sampler2DArrayShadow u_shadow; uniform sampler2DArray u_shadowRaw;
+uniform float u_shRange; uniform vec3 u_casFar, u_casUv, u_camFwd; uniform int u_nCas;
+uniform float u_wet, u_snow, u_fogDen; uniform vec3 u_fogCol;
 uniform int u_hasTex, u_hasMR, u_hasN, u_hasE, u_hasO, u_alphaMode, u_shadowOn, u_useVC, u_nPl, u_isFloor;
 uniform float u_cutoff, u_metal, u_rough, u_nScale, u_texel, u_shadowSoft, u_pass, u_skyBright, u_outScale;
 uniform vec3 u_emis, u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd;
-uniform vec4 u_tint; uniform mat4 u_lightVP;
+uniform vec4 u_tint; uniform mat4 u_lightVP[3];
 uniform vec4 u_pl[8]; uniform vec3 u_plc[8]; uniform vec4 u_sp[8]; uniform float u_spIn[8]; uniform int u_glass;
 out vec4 o;
 const float PI = 3.14159265;
@@ -71,27 +72,52 @@ vec2 envBRDF(float r, float nv){
   float a004 = min(rr.x * rr.x, exp2(-9.28 * nv)) * rr.x + rr.y;
   return vec2(-1.04, 1.04) * a004 + rr.zw;
 }
-float shadowAt(vec3 wp, vec3 n, float ndl){
-  if (u_shadowOn == 0) return 1.0;
-  vec4 lp = u_lightVP * vec4(wp + n * (0.012 + 0.045 * (1.0 - ndl)), 1.0);
+// Одна карта-каскад: мягкая тень PCSS (поиск перекрывающих + PCF по повёрнутому диску Пуассона).
+// Смещение нормали и глубины считаются от размера текселя в метрах и от угла к свету - тень не отрывается от ног и нет полос.
+float cascadeShadow(int k, vec3 wp, vec3 n, float ndl, mat2 R){
+  float uvm = u_casUv[k];                       // uv на метр
+  float texM = u_texel / uvm;                   // размер текселя в метрах
+  float sinT = sqrt(max(1.0 - ndl * ndl, 0.0));
+  float slope = clamp(sinT / max(ndl, 0.1), 0.0, 6.0);
+  vec3 wo = wp + n * (texM * (0.8 + 1.8 * sinT));
+  vec4 lp = u_lightVP[k] * vec4(wo, 1.0);
   vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
-  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
-  float ang = hash(gl_FragCoord.xy + u_pass * 7.31) * 6.2831853;
-  mat2 R = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
-  // 1) поиск перекрывающих: насколько далеко от поверхности стоит предмет, отбрасывающий тень
-  float searchR = u_texel * (5.0 + 5.0 * u_shadowSoft);
+  if (c.x < 0.002 || c.x > 0.998 || c.y < 0.002 || c.y > 0.998 || c.z > 1.0) return -1.0;
+  float bias = texM * (0.5 + 0.7 * slope) / u_shRange;
+  float layer = float(k);
+  float searchR = u_texel * (4.0 + 5.0 * u_shadowSoft);
   float sum = 0.0, cnt = 0.0;
   for (int i = 0; i < 8; i++) {
-    float d = texture(u_shadowRaw, c.xy + R * POIS[i] * searchR).r;
-    if (d < c.z - 0.0008) { sum += d; cnt += 1.0; }
+    float d = texture(u_shadowRaw, vec3(c.xy + R * POIS[i] * searchR, layer)).r;
+    if (d < c.z - bias * 1.5) { sum += d; cnt += 1.0; }
   }
   if (cnt < 0.5) return 1.0;
-  float dist = (c.z - sum / cnt) * u_shRange;                     // метры между предметом и тенью
-  // 2) ширина полутени растёт с расстоянием: у ног тень резкая, дальше мягкая
-  float rad = clamp(dist * 0.045 * u_shadowSoft * u_uvPerM, u_texel * 1.3, u_texel * 26.0);
+  float dist = (c.z - sum / cnt) * u_shRange;   // метры между предметом и тенью
+  float rad = clamp(dist * 0.045 * u_shadowSoft * uvm, u_texel * 1.3, u_texel * 26.0);
   float s = 0.0;
-  for (int i = 0; i < 16; i++) s += texture(u_shadow, vec3(c.xy + R * POIS[i] * rad, c.z - 0.0005));
+  for (int i = 0; i < 16; i++) s += texture(u_shadow, vec4(c.xy + R * POIS[i] * rad, layer, c.z - bias));
   return s / 16.0;
+}
+float shadowAt(vec3 wp, vec3 n, float ndl){
+  if (u_shadowOn == 0) return 1.0;
+  float depth = dot(wp - u_cam, u_camFwd);
+  int k = 0;
+  if (u_nCas > 1 && depth > u_casFar.x) k = 1;
+  if (u_nCas > 2 && depth > u_casFar.y) k = 2;
+  float ang = hash(gl_FragCoord.xy + u_pass * 7.31) * 6.2831853;
+  mat2 R = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
+  float s = cascadeShadow(k, wp, n, ndl, R);
+  if (s < 0.0 && k + 1 < u_nCas) { k++; s = cascadeShadow(k, wp, n, ndl, R); }
+  if (s < 0.0) return 1.0;
+  float farK = k == 0 ? u_casFar.x : (k == 1 ? u_casFar.y : u_casFar.z);
+  float fade = clamp((farK - depth) / (0.14 * farK), 0.0, 1.0);
+  if (fade < 1.0) {
+    if (k + 1 < u_nCas) {   // плавный переход в следующий каскад
+      float s2 = cascadeShadow(k + 1, wp, n, ndl, R);
+      s = s2 >= 0.0 ? mix(s2, s, fade) : mix(1.0, s, fade);
+    } else s = mix(1.0, s, fade);   // за последним каскадом тень растворяется
+  }
+  return s;
 }
 mat3 cotangentFrame(vec3 N, vec3 p, vec2 uv){
   vec3 dp1 = dFdx(p), dp2 = dFdy(p); vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
@@ -125,9 +151,19 @@ void main(){
   float NoV = max(dot(N, V), 1e-3);
   float rough = u_rough, metal = u_metal;
   if (u_hasMR != 0) { vec3 mr = texture(u_texMR, v_uv).rgb; rough *= mr.g; metal *= mr.b; }
+  vec3 albedo = col.rgb;
+  if (u_glass == 0) {   // погода: снег ложится на верхние грани, мокрое темнее и глянцевее
+    float upF = smoothstep(0.55, 0.92, Ng.y);
+    float sn = u_snow * upF;
+    albedo = mix(albedo, vec3(0.93, 0.95, 1.0), sn);
+    rough = mix(rough, 0.85, sn);
+    metal *= 1.0 - sn;
+    float wet = u_wet * (u_isFloor != 0 ? 1.0 : 0.65);
+    albedo *= 1.0 - 0.3 * wet;
+    rough = mix(rough, max(0.06, rough * 0.3), wet);
+  }
   rough = clamp(rough, 0.045, 1.0);
   float a = rough * rough, a2 = a * a;
-  vec3 albedo = col.rgb;
   vec3 F0 = mix(vec3(0.04), albedo, metal);
   vec3 diff = albedo * (1.0 - metal);
   float ao = u_hasO != 0 ? texture(u_texO, v_uv).r : 1.0;
@@ -163,6 +199,7 @@ void main(){
     vec3 dir = normalize(v_w - u_cam);
     lit = mix(lit, skyAt(vec3(dir.x, 0.0, dir.z)), smoothstep(14.0, 36.0, dist));
   }
+  float fogF = 1.0 - exp(-u_fogDen * length(v_w - u_cam));
   if (u_glass != 0) {
     // стекло: отражение неба и бликов поверх, прозрачность растёт на скользящем угле (Френель)
     float fr = pow(1.0 - NoV, 4.0);
@@ -188,9 +225,10 @@ void main(){
     }
     float a = clamp(col.a + F * (1.0 - col.a), 0.0, 1.0);
     vec3 tintc = col.rgb * irr * col.a * 0.8;
-    o = vec4((spec + tintc) * u_outScale, a);
+    o = vec4((spec + tintc) * (1.0 - fogF) * u_outScale + u_fogCol * fogF * a * u_outScale, a);
     return;
   }
+  lit = mix(lit, u_fogCol, fogF);
   o = vec4(lit * u_outScale, u_alphaMode == 2 ? col.a : 1.0);
 }
 )";
@@ -222,10 +260,68 @@ void main(){
 }
 )";
 
+
+static const char* kWeatherVS = R"(#version 300 es
+precision highp float;
+uniform mat4 u_vp; uniform vec3 u_cam, u_right, u_up; uniform float u_time, u_wind; uniform int u_kind;
+out vec2 v_uv; out float v_a; out float v_t;
+vec3 hash3(float n){ return fract(sin(vec3(n * 12.9898, n * 78.233 + 1.7, n * 37.719 + 4.1)) * 43758.5453); }
+void main(){
+  int id = gl_VertexID / 6, c = gl_VertexID - id * 6;
+  int idx = c == 0 ? 0 : (c == 1 ? 1 : (c == 2 ? 2 : (c == 3 ? 2 : (c == 4 ? 1 : 3))));
+  float sx = float(idx & 1) * 2.0 - 1.0, ey = float(idx >> 1);
+  vec3 h = hash3(float(id) + 0.5);
+  vec3 box = vec3(26.0, 14.0, 26.0);
+  vec3 vel; float len; float w;
+  if (u_kind == 2) {          // снег: медленно падает и покачивается
+    vel = vec3(u_wind * 0.35 + sin(u_time * 0.9 + h.x * 40.0) * 0.45, -(0.9 + h.z * 0.9), cos(u_time * 0.8 + h.y * 40.0) * 0.4);
+    len = 0.0; w = 0.014 + 0.028 * h.z;
+  } else if (u_kind == 5) {   // песок: летит почти горизонтально
+    vel = vec3(u_wind * 2.2 + 3.0, -0.35 - h.z * 0.4, sin(u_time * 2.0 + h.x * 30.0) * 0.8);
+    len = 0.055; w = 0.006 + 0.006 * h.z;
+  } else {                    // дождь, гроза
+    float sp = (u_kind == 4 ? 13.0 : 9.5) + h.z * 2.5;
+    vel = vec3(u_wind * 0.55, -sp, u_wind * 0.08);
+    len = 0.05; w = 0.0055 + 0.003 * h.z;
+  }
+  vec3 p0 = h * box;
+  vec3 camq = u_cam + vec3(0.0, 2.0, 0.0);
+  vec3 m = mod(p0 + vel * u_time - camq, box);
+  vec3 wp = camq + m - box * 0.5;
+  vec3 pos; v_t = ey;
+  if (u_kind == 2) {
+    pos = wp + (u_right * sx + u_up * (ey * 2.0 - 1.0)) * w;
+    v_uv = vec2(sx, ey * 2.0 - 1.0);
+  } else {
+    vec3 dir = normalize(vel);
+    vec3 view = normalize(u_cam - wp);
+    vec3 perp = normalize(cross(dir, view));
+    pos = wp - vel * len * ey + perp * sx * w;
+    v_uv = vec2(sx, ey);
+  }
+  float dcam = length(wp - u_cam);
+  v_a = smoothstep(0.35, 1.6, dcam) * (1.0 - smoothstep(14.0, 22.0, dcam));
+  gl_Position = u_vp * vec4(pos, 1.0);
+}
+)";
+static const char* kWeatherFS = R"(#version 300 es
+precision highp float; precision highp int;
+in vec2 v_uv; in float v_a; in float v_t;
+uniform vec3 u_col; uniform float u_alpha, u_outScale; uniform int u_kind;
+out vec4 o;
+void main(){
+  float a;
+  if (u_kind == 2) { float r = length(v_uv); a = smoothstep(1.0, 0.35, r) * 0.9; }
+  else { a = (1.0 - abs(v_uv.x)) * (0.35 + 0.65 * (1.0 - v_t)) * u_alpha; }
+  a *= v_a;
+  o = vec4(u_col * u_outScale, a);
+}
+)";
+
 static const char* kSkyFS = R"(#version 300 es
 precision highp float; precision highp sampler2D;
 in vec2 v_uv; out vec4 o;
-uniform mat4 u_invVP; uniform vec3 u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd; uniform float u_skyBright, u_outScale, u_stars, u_moon;
+uniform mat4 u_invVP; uniform vec3 u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd; uniform float u_skyBright, u_outScale, u_stars, u_moon, u_fogDen; uniform vec3 u_fogCol;
 float h3(vec3 p){ return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
 void main(){
   vec2 ndc = v_uv * 2.0 - 1.0;
@@ -248,6 +344,8 @@ void main(){
     vec3 sc = mix(vec3(1.0, 0.85, 0.7), vec3(0.7, 0.8, 1.0), h3(id + 3.0));
     c += sc * st * u_stars * 3.0 * smoothstep(-0.02, 0.15, h);
   }
+  float fogAmt = clamp(u_fogDen * 40.0, 0.0, 1.0);
+  c = mix(c, u_fogCol, fogAmt * (1.0 - smoothstep(0.0, 0.35 + 0.65 * fogAmt, h)));
   o = vec4(c * u_outScale, 1.0);
 }
 )";
@@ -588,6 +686,7 @@ bool Renderer::buildPrograms() {
     depthP_ = compile(kDepthVS, kDepthFS, "depth");
     sky_ = compile(kSkyVS, kSkyFS, "sky");
     beam_ = compile(kBeamVS, kBeamFS, "beam");
+    weatherP_ = compile(kWeatherVS, kWeatherFS, "weather");
     ssao_ = compile(kFullVS, kSsaoFS, "ssao");
     blur_ = compile(kFullVS, kBlurFS, "blur");
     down_ = compile(kFullVS, kDownFS, "down");
@@ -600,14 +699,14 @@ bool Renderer::buildPrograms() {
         Locs L;
         auto u = [&](const char* n) { return glGetUniformLocation(p, n); };
         L.vp = u("u_vp"); L.model = u("u_model"); L.nrm = u("u_nrm"); L.joints = u("u_joints"); L.skinned = u("u_skinned");
-        L.tex = u("u_tex"); L.texMR = u("u_texMR"); L.texN = u("u_texN"); L.texE = u("u_texE"); L.texO = u("u_texO"); L.shadow = u("u_shadow"); L.shadowRaw = u("u_shadowRaw"); L.uvPerM = u("u_uvPerM"); L.shRange = u("u_shRange");
+        L.tex = u("u_tex"); L.texMR = u("u_texMR"); L.texN = u("u_texN"); L.texE = u("u_texE"); L.texO = u("u_texO"); L.shadow = u("u_shadow"); L.shadowRaw = u("u_shadowRaw"); L.casFar = u("u_casFar"); L.casUv = u("u_casUv"); L.nCas = u("u_nCas"); L.camFwd = u("u_camFwd"); L.shRange = u("u_shRange");
         L.hasTex = u("u_hasTex"); L.hasMR = u("u_hasMR"); L.hasN = u("u_hasN"); L.hasE = u("u_hasE"); L.hasO = u("u_hasO");
         L.alphaMode = u("u_alphaMode"); L.cutoff = u("u_cutoff"); L.metal = u("u_metal"); L.rough = u("u_rough"); L.nScale = u("u_nScale");
         L.emis = u("u_emis"); L.tint = u("u_tint"); L.useVC = u("u_useVC");
-        L.cam = u("u_cam"); L.L = u("u_L"); L.sunCol = u("u_sunCol"); L.lightVP = u("u_lightVP"); L.texel = u("u_texel");
+        L.cam = u("u_cam"); L.L = u("u_L"); L.sunCol = u("u_sunCol"); L.lightVP = u("u_lightVP[0]"); L.texel = u("u_texel");
         L.shadowSoft = u("u_shadowSoft"); L.shadowOn = u("u_shadowOn"); L.pass = u("u_pass");
         L.skyTop = u("u_skyTop"); L.skyHor = u("u_skyHor"); L.skyGnd = u("u_skyGnd"); L.skyBright = u("u_skyBright");
-        L.sp = u("u_sp"); L.spIn = u("u_spIn"); L.glass = u("u_glass"); L.pl = u("u_pl"); L.plc = u("u_plc"); L.nPl = u("u_nPl"); L.outScale = u("u_outScale"); L.isFloor = u("u_isFloor");
+        L.sp = u("u_sp"); L.spIn = u("u_spIn"); L.glass = u("u_glass"); L.pl = u("u_pl"); L.plc = u("u_plc"); L.nPl = u("u_nPl"); L.outScale = u("u_outScale"); L.isFloor = u("u_isFloor"); L.wet = u("u_wet"); L.snow = u("u_snow"); L.fogDen = u("u_fogDen"); L.fogCol = u("u_fogCol");
         return L;
     };
     L_ = locs(pbr_);
@@ -696,27 +795,31 @@ bool Renderer::init() {
     inScale_ = 1.f / outScale_;
     if (!hdrFloat_) ENG_LOG("RGBA16F render targets unavailable: using RGBA8 fallback");
     glGenVertexArrays(1, &emptyVao_);
-    // карта теней
+    // карты теней: массив глубины, по слою на каскад
     for (GLenum fmt : {(GLenum)GL_DEPTH_COMPONENT24, (GLenum)GL_DEPTH_COMPONENT16}) {
         glGenTextures(1, &shadowTex_);
-        glBindTexture(GL_TEXTURE_2D, shadowTex_);
-        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, shadowSize_, shadowSize_, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-        glGenFramebuffers(1, &shadowFbo_);
-        glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowTex_, 0);
-        const GLenum none = GL_NONE;
-        glDrawBuffers(1, &none);
-        glReadBuffer(GL_NONE);
-        bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, (GLint)fmt, shadowSize_, shadowSize_, 3, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        bool ok = true;
+        for (int k = 0; k < 3; k++) {
+            glGenFramebuffers(1, &shadowFboL_[k]);
+            glBindFramebuffer(GL_FRAMEBUFFER, shadowFboL_[k]);
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, shadowTex_, 0, k);
+            const GLenum none = GL_NONE;
+            glDrawBuffers(1, &none);
+            glReadBuffer(GL_NONE);
+            ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (ok) break;
-        glDeleteFramebuffers(1, &shadowFbo_); glDeleteTextures(1, &shadowTex_);
+        if (ok) { shadowFbo_ = shadowFboL_[0]; break; }
+        for (int k = 0; k < 3; k++) { if (shadowFboL_[k]) glDeleteFramebuffers(1, &shadowFboL_[k]); shadowFboL_[k] = 0; }
+        glDeleteTextures(1, &shadowTex_);
         shadowFbo_ = shadowTex_ = 0;
     }
     if (shadowTex_) {  // тот же буфер глубины без сравнения: для поиска перекрывающих
@@ -750,12 +853,12 @@ void Renderer::release() {
     freeSet(rt_); freeSet(st_);
     floorMesh_.release();
     lines_.release();
-    GLuint progs[] = {pbr_, depthP_, beam_, sky_, ssao_, blur_, down_, up_, tone_, fxaa_, acc_};
+    GLuint progs[] = {pbr_, depthP_, beam_, weatherP_, sky_, ssao_, blur_, down_, up_, tone_, fxaa_, acc_};
     for (GLuint p : progs) if (p) glDeleteProgram(p);
-    pbr_ = depthP_ = beam_ = sky_ = ssao_ = blur_ = down_ = up_ = tone_ = fxaa_ = acc_ = 0;
+    pbr_ = depthP_ = beam_ = weatherP_ = sky_ = ssao_ = blur_ = down_ = up_ = tone_ = fxaa_ = acc_ = 0;
     if (rawSampler_) glDeleteSamplers(1, &rawSampler_);
     rawSampler_ = 0;
-    if (shadowFbo_) glDeleteFramebuffers(1, &shadowFbo_);
+    for (int k = 0; k < 3; k++) { if (shadowFboL_[k]) glDeleteFramebuffers(1, &shadowFboL_[k]); shadowFboL_[k] = 0; }
     if (shadowTex_) glDeleteTextures(1, &shadowTex_);
     if (whiteTex_) glDeleteTextures(1, &whiteTex_);
     if (emptyVao_) glDeleteVertexArrays(1, &emptyVao_);
@@ -789,7 +892,7 @@ View Renderer::cameraView(const Object& cam, float aspect) {
 
 // Небо и солнце по времени суток: полдень, закат и ночь с луной и звёздами.
 void Renderer::applyTimeOfDay(const RenderSettings& r, FrameLights& fl, bool sunObjExists) {
-    float t = std::fmod(std::max(0.f, r.tod), 24.f);
+    float t = std::fmod(std::max(0.f, r.todNow), 24.f);
     float s = std::sin(3.14159265f * (t - 6.f) / 12.f);  // -1 ночь, 0 горизонт, 1 полдень
     struct K { float s; float top[3], hor[3], gnd[3], br; float sun[3]; float sunK; };
     static const K ks[] = {
@@ -833,6 +936,101 @@ void Renderer::applyTimeOfDay(const RenderSettings& r, FrameLights& fl, bool sun
     fl.sunDir = normalize(Vec3(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az)));
 }
 
+// Погода: тон неба, туман, мокрые поверхности, снег, молнии. Всё считается по времени кадра (одинаково в просмотре и в экспорте).
+void Renderer::applyWeather(const RenderSettings& r, FrameLights& fl, float sec) {
+    fl.weather = r.weather;
+    fl.weatherAmt = r.weather ? clampf(r.weatherNow, 0.f, 1.f) : 0.f;
+    fl.wind = r.weatherWind;
+    const float a = fl.weatherAmt;
+    if (r.weather == 0 || a <= 0.001f) return;
+    auto toward = [&](float* c, float tr, float tg, float tb, float k) { c[0] += (tr - c[0]) * k; c[1] += (tg - c[1]) * k; c[2] += (tb - c[2]) * k; };
+    float lum = clampf(fl.skyBright / 0.6f, 0.15f, 1.4f);  // ночью облака темнее
+    float sunMul = 1.f, fog = 0.f, wetK = 0.f, snowK = 0.f;
+    switch ((Weather)r.weather) {
+        case Weather::Rain:
+            toward(fl.skyTop, 0.36f * lum, 0.39f * lum, 0.44f * lum, 0.7f * a); toward(fl.skyHor, 0.52f * lum, 0.55f * lum, 0.6f * lum, 0.7f * a);
+            toward(fl.skyGnd, 0.14f * lum, 0.15f * lum, 0.17f * lum, 0.5f * a);
+            sunMul = 1.f - 0.7f * a; fog = 0.006f + 0.014f * a; wetK = a; fl.skyBright *= 1.f - 0.2f * a; break;
+        case Weather::Storm: {
+            toward(fl.skyTop, 0.10f * lum, 0.11f * lum, 0.14f * lum, 0.85f * a); toward(fl.skyHor, 0.22f * lum, 0.24f * lum, 0.28f * lum, 0.85f * a);
+            toward(fl.skyGnd, 0.07f * lum, 0.075f * lum, 0.09f * lum, 0.6f * a);
+            sunMul = 1.f - 0.9f * a; fog = 0.008f + 0.02f * a; wetK = a; fl.skyBright *= 1.f - 0.35f * a;
+            // молнии: в каждом 4.5-секундном окне с вероятностью 70% двойная вспышка в случайный момент
+            float cyc = std::floor(sec / 4.5f), within = sec - cyc * 4.5f;
+            auto h1 = [](float x) { float v = std::sin(x * 12.9898f + 3.1f) * 43758.5453f; return v - std::floor(v); };
+            if (h1(cyc) < 0.7f) {
+                float st = 0.4f + h1(cyc + 17.f) * 3.2f, dt = within - st;
+                float f = 0.f;
+                if (dt > 0.f) f = std::max(std::exp(-dt * 16.f), 0.75f * std::exp(-std::max(0.f, dt - 0.22f) * 12.f) * (dt > 0.22f ? 1.f : 0.f));
+                fl.flash = f * a;
+            }
+            break;
+        }
+        case Weather::Snow:
+            toward(fl.skyTop, 0.62f * lum, 0.66f * lum, 0.72f * lum, 0.65f * a); toward(fl.skyHor, 0.78f * lum, 0.80f * lum, 0.84f * lum, 0.75f * a);
+            toward(fl.skyGnd, 0.5f * lum, 0.52f * lum, 0.56f * lum, 0.6f * a);
+            sunMul = 1.f - 0.45f * a; fog = 0.008f + 0.02f * a; snowK = a; break;
+        case Weather::Fog:
+            toward(fl.skyTop, 0.62f * lum, 0.66f * lum, 0.70f * lum, 0.6f * a); toward(fl.skyHor, 0.72f * lum, 0.75f * lum, 0.78f * lum, 0.9f * a);
+            toward(fl.skyGnd, 0.45f * lum, 0.47f * lum, 0.50f * lum, 0.7f * a);
+            sunMul = 1.f - 0.5f * a; fog = 0.012f + 0.085f * a; break;
+        case Weather::Sand:
+            toward(fl.skyTop, 0.62f * lum, 0.44f * lum, 0.26f * lum, 0.7f * a); toward(fl.skyHor, 0.78f * lum, 0.58f * lum, 0.34f * lum, 0.85f * a);
+            toward(fl.skyGnd, 0.4f * lum, 0.3f * lum, 0.18f * lum, 0.6f * a);
+            sunMul = 1.f - 0.45f * a; fog = 0.01f + 0.05f * a; break;
+        default: break;
+    }
+    fl.sunCol = fl.sunCol * sunMul;
+    fl.wet = wetK;
+    fl.snow = snowK;
+    fl.fogDen = fog;
+    for (int c = 0; c < 3; c++) fl.fogCol[c] = fl.skyHor[c] * fl.skyBright;
+    if (fl.flash > 0.001f) {  // вспышка молнии: небо и окружающий свет вспыхивают
+        float f = fl.flash;
+        toward(fl.skyTop, 0.85f, 0.9f, 1.f, 0.6f * f); toward(fl.skyHor, 0.9f, 0.93f, 1.f, 0.7f * f);
+        fl.skyBright += 1.6f * f;
+        for (int c = 0; c < 3; c++) fl.fogCol[c] = fl.skyHor[c] * fl.skyBright;
+    }
+    fl.litLevel = clampf(0.25f + 0.6f * fl.skyBright + 0.12f * (fl.sunCol.x + fl.sunCol.y + fl.sunCol.z), 0.15f, 1.6f);
+}
+
+void Renderer::drawWeather(const View& v, const FrameLights& fl, float sec) {
+    if (!weatherP_ || fl.weather == 0 || fl.weatherAmt <= 0.01f || fl.weather == (int)Weather::Fog) return;
+    int kind = fl.weather;  // 1 дождь, 2 снег, 4 гроза, 5 песок
+    int count = 0;
+    Vec3 col(0.78f, 0.84f, 0.95f);
+    float alpha = 0.32f;
+    switch (kind) {
+        case 1: count = (int)(11000 * fl.weatherAmt); break;
+        case 4: count = (int)(16000 * fl.weatherAmt); alpha = 0.4f; break;
+        case 2: count = (int)(16000 * fl.weatherAmt); col = Vec3(0.95f, 0.97f, 1.f); break;
+        case 5: count = (int)(9000 * fl.weatherAmt); col = Vec3(0.86f, 0.68f, 0.42f); alpha = 0.3f; break;
+        default: return;
+    }
+    if (count <= 0) return;
+    glUseProgram(weatherP_);
+    Mat4 vp = v.proj * v.view;
+    glUniformMatrix4fv(glGetUniformLocation(weatherP_, "u_vp"), 1, GL_FALSE, vp.m);
+    glUniform3f(glGetUniformLocation(weatherP_, "u_cam"), v.eye.x, v.eye.y, v.eye.z);
+    glUniform3f(glGetUniformLocation(weatherP_, "u_right"), v.view.m[0], v.view.m[4], v.view.m[8]);
+    glUniform3f(glGetUniformLocation(weatherP_, "u_up"), v.view.m[1], v.view.m[5], v.view.m[9]);
+    glUniform1f(glGetUniformLocation(weatherP_, "u_time"), sec);
+    glUniform1f(glGetUniformLocation(weatherP_, "u_wind"), fl.wind);
+    glUniform1i(glGetUniformLocation(weatherP_, "u_kind"), kind);
+    glUniform3f(glGetUniformLocation(weatherP_, "u_col"), col.x * fl.litLevel, col.y * fl.litLevel, col.z * fl.litLevel);
+    glUniform1f(glGetUniformLocation(weatherP_, "u_alpha"), alpha);
+    glUniform1f(glGetUniformLocation(weatherP_, "u_outScale"), outScale_);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glBindVertexArray(emptyVao_ ? emptyVao_ : 0);
+    glDrawArrays(GL_TRIANGLES, 0, count * 6);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glBindVertexArray(0);
+}
+
 void Renderer::gatherLights(Scene& sc, FrameLights& fl) {
     fl = FrameLights();
     const RenderSettings& rs = sc.render;
@@ -866,6 +1064,23 @@ void Renderer::gatherLights(Scene& sc, FrameLights& fl) {
         }
     }
     if (rs.todOn) applyTimeOfDay(rs, fl, fl.sunBase > 0.f);
+    applyWeather(rs, fl, sc.frame() / (float)std::max(1, sc.proj.fps));
+    // экран телевизора подсвечивает комнату цветом картинки
+    for (auto& op : sc.objects) {
+        const Object& o = *op;
+        if (fl.n >= 6) break;
+        if (o.type != ObjType::Model || !o.visibleNow || o.videoOn < 0.5f || !o.video.spill) continue;
+        Vec3 bl, bh;
+        if (!sc.localBox(o, bl, bh)) continue;
+        Mat4 M = o.world * o.fit;
+        Vec3 c = transformPoint(M, {(bl.x + bh.x) * 0.5f, (bl.y + bh.y) * 0.5f, bh.z});
+        Vec3 n = normalize(transformDir(M, {0, 0, 1}));
+        Vec3 p = c + n * 0.35f;
+        float k = 1.4f * o.video.glow / 1.6f;
+        fl.pl[fl.n * 4] = p.x; fl.pl[fl.n * 4 + 1] = p.y; fl.pl[fl.n * 4 + 2] = p.z; fl.pl[fl.n * 4 + 3] = 3.2f;
+        fl.plc[fl.n * 3] = o.videoAvg[0] * k; fl.plc[fl.n * 3 + 1] = o.videoAvg[1] * k; fl.plc[fl.n * 3 + 2] = o.videoAvg[2] * k;
+        fl.n++;
+    }
     PointLight fx[8];
     int nf = sc.particles().lights(fx, 8 - fl.n);
     for (int i = 0; i < nf && fl.n < 8; i++) {
@@ -904,73 +1119,107 @@ void Renderer::shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& ligh
         Vec3 t = normalize(cross(up, L)), b = cross(L, t);
         L = normalize(L + (t * std::cos(a) + b * std::sin(a)) * rr);
     }
-    float R = sceneRadius_;
+    const float R = sceneRadius_;
     Vec3 up = std::fabs(L.y) > 0.95f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
-    // Карта теней «по камере»: ортографический ящик обнимает только ту часть сцены, которую видно, поэтому
-    // вблизи текселей хватает на мелкие детали (раньше карта растягивалась на всю сцену и давала полосы и ступеньки).
-    float half = R, cx = 0.f, cy = 0.f;
-    float D = R * 3.f;
-    Mat4 lv = lookAt(sceneCenter_ + L * D, sceneCenter_, up);
+    const float D = R * 3.f;
+    const Mat4 lv = lookAt(sceneCenter_ + L * D, sceneCenter_, up);
+    const float zn = D - R - 0.1f, zf = D + R + 0.1f;
+    shDepth_ = zf - zn;
+
+    // Каскады (CSM): кадр камеры режется по глубине на части; для каждой строится своя ортографическая карта по описанному шару,
+    // поэтому ближе к камере тексель мельче, а переход между каскадами не мерцает при повороте камеры.
+    nCas_ = 1;
+    float half[3] = {R, R, R}, cx[3] = {0, 0, 0}, cy[3] = {0, 0, 0};
+    bool fitted = false;
     if (cam) {
         Mat4 inv = inverse(cam->proj * cam->view);
-        float maxDist = length(cam->eye - sceneCenter_) + R;
-        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+        auto unproject = [&](float x, float y, float z, Vec3& out) {
+            const float q[4] = {x, y, z, 1.f};
+            float w = inv.m[3] * q[0] + inv.m[7] * q[1] + inv.m[11] * q[2] + inv.m[15] * q[3];
+            if (std::fabs(w) < 1e-12f) return false;
+            out = Vec3((inv.m[0] * q[0] + inv.m[4] * q[1] + inv.m[8] * q[2] + inv.m[12] * q[3]) / w,
+                       (inv.m[1] * q[0] + inv.m[5] * q[1] + inv.m[9] * q[2] + inv.m[13] * q[3]) / w,
+                       (inv.m[2] * q[0] + inv.m[6] * q[1] + inv.m[10] * q[2] + inv.m[14] * q[3]) / w);
+            return true;
+        };
+        Vec3 fwd = normalize(-Vec3(cam->view.m[2], cam->view.m[6], cam->view.m[10]));
+        Vec3 na[4], fa[4];
         bool ok = true;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4 && ok; i++) {
             float x = (i & 1) ? 1.f : -1.f, y = (i & 2) ? 1.f : -1.f;
-            float pn[4] = {x, y, -1.f, 1.f}, pf[4] = {x, y, 1.f, 1.f};
-            auto unproject = [&](const float* q, Vec3& out) {
-                float w = inv.m[3] * q[0] + inv.m[7] * q[1] + inv.m[11] * q[2] + inv.m[15] * q[3];
-                if (std::fabs(w) < 1e-12f) return false;
-                out = Vec3((inv.m[0] * q[0] + inv.m[4] * q[1] + inv.m[8] * q[2] + inv.m[12] * q[3]) / w,
-                           (inv.m[1] * q[0] + inv.m[5] * q[1] + inv.m[9] * q[2] + inv.m[13] * q[3]) / w,
-                           (inv.m[2] * q[0] + inv.m[6] * q[1] + inv.m[10] * q[2] + inv.m[14] * q[3]) / w);
-                return true;
-            };
-            Vec3 a, b;
-            if (!unproject(pn, a) || !unproject(pf, b)) { ok = false; break; }
-            float len = length(b - a);
-            if (len > maxDist) b = a + (b - a) * (maxDist / len);
-            for (const Vec3& q : {a, b}) {
-                Vec3 l = transformPoint(lv, q);
-                lo[0] = std::min(lo[0], l.x); hi[0] = std::max(hi[0], l.x);
-                lo[1] = std::min(lo[1], l.y); hi[1] = std::max(hi[1], l.y);
-            }
+            ok = unproject(x, y, -1.f, na[i]) && unproject(x, y, 1.f, fa[i]);
         }
         if (ok) {
-            // не выходим за шар сцены (центр шара в координатах света это (0,0,-D))
-            lo[0] = std::max(lo[0], -R); hi[0] = std::min(hi[0], R);
-            lo[1] = std::max(lo[1], -R); hi[1] = std::min(hi[1], R);
-            if (hi[0] - lo[0] > 0.05f && hi[1] - lo[1] > 0.05f) {
-                float w = std::max(hi[0] - lo[0], hi[1] - lo[1]) * 0.5f * 1.06f;
-                w = std::max(w, 0.4f);
-                // ступенчатый размер: при плавном зуме тени не «плывут»
-                float stepLog = std::ceil(std::log(w) / std::log(1.15f));
-                w = std::min(R, std::pow(1.15f, stepLog));
-                float texel = 2.f * w / (float)shadowSize_;
-                cx = std::floor((lo[0] + hi[0]) * 0.5f / texel + 0.5f) * texel;
-                cy = std::floor((lo[1] + hi[1]) * 0.5f / texel + 0.5f) * texel;
-                half = w;
+            const float maxDist = length(cam->eye - sceneCenter_) + R;
+            float dn = dot(na[0] - cam->eye, fwd);
+            float dfFull = dot(fa[0] - cam->eye, fwd);
+            float dFar = std::min(dfFull, maxDist);
+            float dNear = std::max(0.05f, dn);
+            if (dFar > dNear + 0.05f) {
+                const int C = casWanted_;
+                float splits[4];
+                splits[0] = dNear;
+                for (int i = 1; i <= C; i++) {
+                    float u = (float)i / (float)C;
+                    float logD = dNear * std::pow(dFar / dNear, u), linD = dNear + (dFar - dNear) * u;
+                    splits[i] = 0.6f * logD + 0.4f * linD;
+                }
+                splits[C] = dFar;
+                auto pointAt = [&](int i, float d) {  // точка на ребре усечённой пирамиды на планарной глубине d
+                    float d0 = dot(na[i] - cam->eye, fwd), d1 = dot(fa[i] - cam->eye, fwd);
+                    float t = std::fabs(d1 - d0) < 1e-6f ? 0.f : (d - d0) / (d1 - d0);
+                    return na[i] + (fa[i] - na[i]) * t;
+                };
+                for (int k = 0; k < C; k++) {
+                    Vec3 pts[8];
+                    Vec3 c(0, 0, 0);
+                    for (int i = 0; i < 4; i++) { pts[i] = pointAt(i, splits[k]); pts[4 + i] = pointAt(i, splits[k + 1]); }
+                    for (int i = 0; i < 8; i++) c = c + pts[i] * 0.125f;
+                    float rad = 0.f;
+                    for (int i = 0; i < 8; i++) rad = std::max(rad, length(pts[i] - c));
+                    // ступенчатый радиус: при плавном зуме тени не «плывут»
+                    float w = std::max(rad * 1.03f, 0.15f);
+                    w = std::pow(1.12f, std::ceil(std::log(w) / std::log(1.12f)));
+                    Vec3 lc = transformPoint(lv, c);
+                    if (w >= R) { half[k] = R; cx[k] = cy[k] = 0.f; }
+                    else {
+                        float texel = 2.f * w / (float)shadowSize_;
+                        half[k] = w;
+                        cx[k] = std::floor(lc.x / texel + 0.5f) * texel;  // привязка к текселям: нет мерцания краёв
+                        cy[k] = std::floor(lc.y / texel + 0.5f) * texel;
+                    }
+                    casFar_[k] = splits[k + 1];
+                }
+                for (int k = C; k < 3; k++) casFar_[k] = splits[C];
+                nCas_ = C;
+                fitted = true;
             }
         }
     }
-    shHalf_ = half;
-    shDepth_ = 2.f * R + 0.2f;
-    lightVP = ortho(cx - half, cx + half, cy - half, cy + half, D - R - 0.1f, D + R + 0.1f) * lv;
+    if (!fitted) { half[0] = R; cx[0] = cy[0] = 0.f; casFar_[0] = casFar_[1] = casFar_[2] = 1e9f; }
+    for (int k = 0; k < 3; k++) {
+        int kk = std::min(k, nCas_ - 1);
+        casUv_[k] = 1.f / (2.f * std::max(0.1f, half[kk]));
+        casVP_[k] = ortho(cx[kk] - half[kk], cx[kk] + half[kk], cy[kk] - half[kk], cy[kk] + half[kk], zn, zf) * lv;
+    }
+    lightVP = casVP_[0];
     lastLightVP_ = lightVP;
-    glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
+
     glViewport(0, 0, shadowSize_, shadowSize_);
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
-    glClear(GL_DEPTH_BUFFER_BIT);
     glDisable(GL_CULL_FACE);
     glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(2.f, 4.f);
+    glPolygonOffset(1.5f, 2.f);  // основное смещение делает шейдер (по текселю и углу); здесь только небольшая страховка
     glUseProgram(depthP_);
-    glUniformMatrix4fv(dL_.vp, 1, GL_FALSE, lightVP.m);
     glUniform1i(dL_.tex, 0);
-    drawModels(sc, 0, dL_, sceneCenter_);
+    for (int k = 0; k < nCas_; k++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFboL_[k]);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glUniformMatrix4fv(dL_.vp, 1, GL_FALSE, casVP_[k].m);
+        drawModels(sc, 0, dL_, sceneCenter_);
+    }
     glDisable(GL_POLYGON_OFFSET_FILL);
 }
 
@@ -1095,6 +1344,8 @@ void Renderer::drawSky(Scene& sc, const View& v, const FrameLights& fl) {
     glUniform1f(glGetUniformLocation(sky_, "u_skyBright"), fl.skyBright);
     glUniform1f(glGetUniformLocation(sky_, "u_stars"), fl.stars);
     glUniform1f(glGetUniformLocation(sky_, "u_moon"), fl.moon);
+    glUniform1f(glGetUniformLocation(sky_, "u_fogDen"), fl.fogDen);
+    glUniform3f(glGetUniformLocation(sky_, "u_fogCol"), fl.fogCol[0], fl.fogCol[1], fl.fogCol[2]);
     glUniform1f(glGetUniformLocation(sky_, "u_outScale"), outScale_);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -1151,7 +1402,17 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     Mat4 vp = v.proj * v.view;
     glUseProgram(pbr_);
     glUniformMatrix4fv(L_.vp, 1, GL_FALSE, vp.m);
-    glUniformMatrix4fv(L_.lightVP, 1, GL_FALSE, lightVP.m);
+    (void)lightVP;
+    {
+        float vps[48];
+        for (int k = 0; k < 3; k++) std::memcpy(vps + 16 * k, casVP_[k].m, sizeof(float) * 16);
+        glUniformMatrix4fv(L_.lightVP, 3, GL_FALSE, vps);
+        Vec3 cf = normalize(-Vec3(v.view.m[2], v.view.m[6], v.view.m[10]));
+        glUniform3f(L_.camFwd, cf.x, cf.y, cf.z);
+        glUniform3f(L_.casFar, casFar_[0], casFar_[1], casFar_[2]);
+        glUniform3f(L_.casUv, casUv_[0], casUv_[1], casUv_[2]);
+        glUniform1i(L_.nCas, nCas_);
+    }
     glUniform3f(L_.cam, v.eye.x, v.eye.y, v.eye.z);
     glUniform3f(L_.L, fl.sunDir.x, fl.sunDir.y, fl.sunDir.z);
     glUniform3f(L_.sunCol, fl.sunCol.x, fl.sunCol.y, fl.sunCol.z);
@@ -1159,6 +1420,10 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glUniform3f(L_.skyHor, fl.skyHor[0], fl.skyHor[1], fl.skyHor[2]);
     glUniform3f(L_.skyGnd, fl.skyGnd[0], fl.skyGnd[1], fl.skyGnd[2]);
     glUniform1f(L_.skyBright, fl.skyBright);
+    glUniform1f(L_.wet, fl.wet);
+    glUniform1f(L_.snow, fl.snow);
+    glUniform1f(L_.fogDen, fl.fogDen);
+    glUniform3f(L_.fogCol, fl.fogCol[0], fl.fogCol[1], fl.fogCol[2]);
     glUniform1i(L_.glass, 0);
     glUniform1i(L_.shadowOn, (r.shadows && fl.hasSun && shadowFbo_) ? 1 : 0);
     glUniform1f(L_.texel, 1.f / shadowSize_);
@@ -1167,12 +1432,11 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glUniform1f(L_.outScale, outScale_);
     glUniform1i(L_.tex, 0); glUniform1i(L_.texMR, 1); glUniform1i(L_.texN, 2); glUniform1i(L_.texE, 3); glUniform1i(L_.texO, 4); glUniform1i(L_.shadow, 5);
     glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_2D, shadowTex_ ? shadowTex_ : whiteTex_);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
     glActiveTexture(GL_TEXTURE6);
-    glBindTexture(GL_TEXTURE_2D, shadowTex_ ? shadowTex_ : whiteTex_);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
     if (rawSampler_) glBindSampler(6, rawSampler_);
     glUniform1i(L_.shadowRaw, 6);
-    glUniform1f(L_.uvPerM, 1.f / (2.f * std::max(0.2f, shHalf_)));
     glUniform1f(L_.shRange, std::max(1.f, shDepth_));
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(L_.nPl, fl.n);
@@ -1203,6 +1467,7 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glBindVertexArray(0);
 
     drawBeams(fl, v);
+    drawWeather(v, fl, sc.frame() / (float)std::max(1, sc.proj.fps));
 
     // эффекты
     Vec3 right(v.view.m[0], v.view.m[4], v.view.m[8]), up(v.view.m[1], v.view.m[5], v.view.m[9]);

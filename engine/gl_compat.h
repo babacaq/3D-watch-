@@ -66,6 +66,7 @@ typedef ptrdiff_t GLintptr;
 #define GL_FUNC_ADD 0x8006
 #define GL_RGB 0x1907
 #define GL_TEXTURE_CUBE_MAP 0x8513
+#define GL_TEXTURE_2D_ARRAY 0x8C1A
 #define GL_VERTEX_PROGRAM_POINT_SIZE 0x8642
 #define GL_CLAMP_TO_EDGE 0x812F
 #define GL_RGBA 0x1908
@@ -172,6 +173,10 @@ void glBindTexture(GLenum target, GLuint t);
 void glActiveTexture(GLenum unit);
 void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt,
                   GLenum type, const void* data);
+void glTexImage3D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLsizei depth, GLint border, GLenum fmt,
+                  GLenum type, const void* data);
+void glFramebufferTextureLayer(GLenum target, GLenum att, GLuint tex, GLint level, GLint layer);
+void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei w, GLsizei h, GLenum fmt, GLenum type, const void* data);
 void glGenerateMipmap(GLenum target);
 void glGenSamplers(GLsizei n, GLuint* samplers);
 void glDeleteSamplers(GLsizei n, const GLuint* samplers);

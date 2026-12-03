@@ -31,6 +31,10 @@ import java.util.List;
 public class MainActivity extends NativeActivity {
     private static final int REQ_PICK = 1001;
     private static final int REQ_DIR = 1002;
+    private static final int REQ_VIDEO = 1003;
+    private int videoPurpose = 0;
+    private volatile boolean videoBusy = false;
+    private final List<String> videoResults = new ArrayList<>();
     ExportDir exportDir;
     private final List<String> pending = new ArrayList<>();
     private VideoExporter video;
@@ -169,6 +173,55 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** Из C++: выбрать видеофайл. purpose: 0 - для экрана/телевизора, 1 - движения для R6. */
+    public void pickVideo(final int purpose) {
+        runOnUiThread(() -> {
+            if (videoBusy) { Toast.makeText(this, "Предыдущее видео ещё разбирается", Toast.LENGTH_SHORT).show(); return; }
+            try {
+                videoPurpose = purpose;
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("video/*");
+                startActivityForResult(i, REQ_VIDEO);
+            } catch (Exception e) {
+                Toast.makeText(this, "Не удалось открыть выбор видео", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /** Из C++: строки о ходе и итоге разбора видео (см. VideoJobs) или null. */
+    public synchronized String takeVideoResult() {
+        if (videoResults.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (String p : videoResults) sb.append(p).append('\n');
+        videoResults.clear();
+        return sb.toString();
+    }
+
+    private synchronized void postVideoLine(String line) {
+        // ход работы: храним только последнюю строку prog, чтобы очередь не росла
+        if (line.startsWith("prog") && !videoResults.isEmpty() && videoResults.get(videoResults.size() - 1).startsWith("prog")) videoResults.remove(videoResults.size() - 1);
+        videoResults.add(line);
+        if (!line.startsWith("prog")) videoBusy = false;
+    }
+
+    private void startVideoJob(final Uri uri, final int purpose) {
+        videoBusy = true;
+        final String label = displayName(uri);
+        new Thread(() -> {
+            File base = getExternalFilesDir(null);
+            if (base == null) base = getFilesDir();
+            File dir = new File(base, purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : "poses");
+            if (!dir.mkdirs() && !dir.isDirectory()) { postVideoLine("err\t" + purpose + "\tНет места для файлов"); return; }
+            String stem = label.replaceAll("[^A-Za-z0-9._-]", "_");
+            if (stem.length() > 40) stem = stem.substring(0, 40);
+            File out = new File(dir, System.currentTimeMillis() + "_" + stem + (purpose == VideoJobs.PURPOSE_SCREEN ? ".pvid" : ".ppse"));
+            postVideoLine("prog\t" + purpose + "\t0\tЧитаю видео…");
+            if (purpose == VideoJobs.PURPOSE_SCREEN) VideoJobs.packVideo(this, uri, label, out, this::postVideoLine);
+            else VideoJobs.extractPoseFromVideo(this, uri, label, out, this::postVideoLine);
+        }, "video-job").start();
+    }
+
     /** Вызывается из C++ несколько раз в секунду. Возвращает пути скопированных файлов через \n или null. */
     public synchronized String takePending() {
         if (pending.isEmpty()) return null;
@@ -186,6 +239,10 @@ public class MainActivity extends NativeActivity {
                 exportDir.onPicked(data);
                 Toast.makeText(this, "Папка экспорта: " + exportDir.label(), Toast.LENGTH_SHORT).show();
             }
+            return;
+        }
+        if (req == REQ_VIDEO) {
+            if (res == RESULT_OK && data != null && data.getData() != null) startVideoJob(data.getData(), videoPurpose);
             return;
         }
         if (req != REQ_PICK || res != RESULT_OK || data == null) return;

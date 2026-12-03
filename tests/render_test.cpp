@@ -139,6 +139,67 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
     if (!rd.renderStill(sc, v, 540, 960, 16, still)) { fprintf(stderr, "still failed\n"); return 1; }
     savePPM(out + "/still.ppm", still, 540, 960, false);
     er = glGetError(); if (er) fprintf(stderr, "GL error 0x%x after still\n", er);
+    if (getenv("WEATHER")) {  // погода: по кадру на каждый вид
+        const char* wn[] = {"none", "rain", "snow", "fog", "storm", "sand"};
+        for (int w = 0; w < 6; w++) {
+            sc.render.weather = w; sc.render.weatherAmount = 0.85f; sc.render.weatherWind = 4.f;
+            sc.render.todOn = true; sc.render.tod = (w == 4 ? 17.5f : 12.f);
+            sc.evaluate(w == 4 ? 20.f : 12.f);
+            std::vector<uint8_t> wp;
+            if (!rd.renderStill(sc, v, 540, 960, 4, wp)) { fprintf(stderr, "weather still failed\n"); continue; }
+            savePPM(out + "/wx_" + wn[w] + ".ppm", wp, 540, 960, false);
+        }
+        sc.render.weather = 0; sc.render.todOn = false;
+        er = glGetError(); if (er) fprintf(stderr, "GL error 0x%x after weather\n", er);
+    }
+    if (getenv("VIDEO")) {  // телевизор: по кадру на каждый экранный эффект
+        std::vector<Image> frs;
+        for (int i = 0; i < 12; i++) {
+            Image im; im.w = 320; im.h = 180; im.rgba.assign((size_t)320 * 180 * 4, 255);
+            for (int y = 0; y < 180; y++) for (int x = 0; x < 320; x++) {
+                uint8_t* p = &im.rgba[((size_t)y * 320 + x) * 4];
+                int bar = ((x + i * 12) / 40) % 8;
+                static const uint8_t cols[8][3] = {{235, 235, 235}, {235, 235, 20}, {20, 235, 235}, {20, 235, 20}, {235, 20, 235}, {235, 20, 20}, {20, 20, 235}, {20, 20, 20}};
+                for (int c = 0; c < 3; c++) p[c] = y < 130 ? cols[bar][c] : (uint8_t)(x * 255 / 320);
+                if (std::abs(y - 40 - (i * 9) % 90) < 6) p[0] = p[1] = p[2] = 255;
+            }
+            frs.push_back(im);
+        }
+        writeVideoPackRaw(out + "/v.pvid", frs, 12.f);
+        int tv = sc.addVideoScreen(true);
+        for (auto& m : sc.models) if (m.model && !m.model->uploaded) m.model->upload();
+        Object* to = sc.find(tv);
+        to->t = {1.2f, 0.f, 2.6f}; to->r = {0, -0.35f, 0};
+        std::string err;
+        if (!sc.setVideo(tv, out + "/v.pvid", "test", &err)) fprintf(stderr, "setVideo: %s\n", err.c_str());
+        to->video.start = 1;
+        const char* fn[] = {"none", "crt", "lcd", "vhs", "cctv"};
+        for (int f = 0; f < 5; f++) {
+            to->video.fx = f;
+            sc.evaluate(30.f);
+            std::vector<uint8_t> vp;
+            if (!rd.renderStill(sc, v, 540, 960, 4, vp)) { fprintf(stderr, "video still failed\n"); continue; }
+            savePPM(out + "/tv_" + fn[f] + ".ppm", vp, 540, 960, false);
+        }
+        er = glGetError(); if (er) fprintf(stderr, "GL error 0x%x after video\n", er);
+    }
+    if (getenv("R6")) {  // персонаж R6: покой и поза с поднятой рукой
+        int ch = sc.addPrimitive("r6");
+        for (auto& m : sc.models) if (m.model && !m.model->uploaded) m.model->upload();
+        sc.find(ch)->t = {1.0f, 0.f, 1.8f};
+        PoseFrame f; f.valid = true;
+        auto P = [&](int i, float x, float y, float z) { f.lm[i].x = x; f.lm[i].y = y; f.lm[i].z = z; f.lm[i].vis = 1.f; };
+        P(P_HIP_L, 0.1f, 0, 0); P(P_HIP_R, -0.1f, 0, 0); P(P_SH_L, 0.18f, -0.5f, 0); P(P_SH_R, -0.18f, -0.5f, 0);
+        P(P_KN_L, 0.15f, 0.45f, 0); P(P_KN_R, -0.2f, 0.45f, 0); P(P_AN_L, 0.15f, 0.9f, 0); P(P_AN_R, -0.3f, 0.9f, 0);
+        P(P_EL_L, 0.18f, -0.75f, 0); P(P_WR_L, 0.18f, -1.0f, 0); P(P_EL_R, -0.43f, -0.5f, 0); P(P_WR_R, -0.68f, -0.5f, 0);
+        P(P_EAR_L, 0.08f, -0.68f, 0); P(P_EAR_R, -0.08f, -0.68f, 0); P(P_NOSE, 0.03f, -0.67f, -0.1f);
+        PoseClip pc; pc.fps = 30; pc.frames.push_back(f);
+        std::string err;
+        if (!sc.applyPoseToR6(ch, pc, 1, &err)) fprintf(stderr, "R6: %s\n", err.c_str());
+        sc.evaluate(1.f);
+        std::vector<uint8_t> rp;
+        if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/r6.ppm", rp, 540, 960, false);
+    }
     if (getenv("FX")) {
         // кадры эффектов: вспышки, взрывы разной силы, кровь
         struct Shot { const char* name; FxKind k; int variant; float power; int frame; float rate; };

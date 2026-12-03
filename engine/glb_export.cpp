@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 #include "png_writer.h"
 
@@ -77,6 +78,24 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
 
     // ---- запекание поз ----
     const float keepFrame = sc.frame();
+    // предметы, прицепленные к этой модели (оружие, сумка): уходят в файл вместе с ней
+    struct ItemBake {
+        int id = -1;
+        std::vector<Mat4> rel;  // положение предмета относительно модели по кадрам
+        bool constBone = true;  // всё время прицеплен к одной кости с неизменным смещением
+        int node = -2;
+        Mat4 off;
+    };
+    std::vector<ItemBake> items;
+    if (opt.mesh) {
+        for (auto& op : sc.objects) {
+            const Object* it = op.get();
+            if (it->id == objectId || it->type != ObjType::Model || it->model < 0 || it->model >= (int)sc.models.size() || !sc.models[it->model].model) continue;
+            bool att = false;
+            for (auto& pk : it->parents) if (pk.parent == objectId && pk.frame <= f1) att = true;
+            if (att) { ItemBake b; b.id = it->id; b.rel.resize((size_t)F); items.push_back(std::move(b)); }
+        }
+    }
     std::vector<std::vector<Vec3>> T(N, std::vector<Vec3>((size_t)F)), S(N, std::vector<Vec3>((size_t)F));
     std::vector<std::vector<Quat>> R(N, std::vector<Quat>((size_t)F));
     std::vector<Vec3> rT((size_t)F), rS((size_t)F);
@@ -96,6 +115,20 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             if (k > 0 && dot(q, R[i][(size_t)k - 1]) < 0) q = Quat(-q.x, -q.y, -q.z, -q.w);  // без «прокрутки» на стыках
             T[i][(size_t)k] = t; R[i][(size_t)k] = q; S[i][(size_t)k] = s;
         }
+        {
+            const Mat4 invRoot = inverse(o->world * o->fit);
+            for (ItemBake& b : items) {
+                const Object* it = sc.find(b.id);
+                if (!it) { b.constBone = false; b.rel[(size_t)k] = Mat4(); continue; }
+                b.rel[(size_t)k] = invRoot * it->world;
+                const ParentKey* pk = sc.activeParent(*it, (float)(f0 + k));
+                if (!pk || pk->parent != objectId || pk->node < 0) b.constBone = false;
+                else if (k == 0 || b.node == -2) { b.node = pk->node; b.off = pk->offset; }
+                else if (pk->node != b.node) b.constBone = false;
+                else { float d = 0; for (int c = 0; c < 16; c++) d += std::fabs(pk->offset.m[c] - b.off.m[c]); if (d > 1e-4f) b.constBone = false; }
+                if (k > 0 && (!pk || pk->parent != objectId)) b.constBone = false;
+            }
+        }
         if (opt.rootMotion) {
             Vec3 t, s;
             Quat q;
@@ -110,16 +143,19 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     std::string jMeshes, jMaterials, jTextures, jImages, jSkins, jNodes, jAnims;
     int nMeshes = 0, nMaterials = 0;
 
-    // ---- текстуры и материалы ----
-    std::vector<int> texOk(m.textures.size(), 0);
+    // ---- геометрия: текстуры, материалы, меши, скины ----
+    struct Attach { int node, mesh, skin; };
     int nTex = 0;
+    auto addGeometry = [&](const Model& mm, bool withSkin, std::vector<Attach>& attach) {
+    const int texBase = nTex;
+    const int texCount = (int)mm.textures.size();
     if (opt.mesh) {
-        for (size_t i = 0; i < m.textures.size(); i++) {
-            const Texture& t = m.textures[i];
+        for (size_t i = 0; i < mm.textures.size(); i++) {
+            const Texture& t = mm.textures[i];
             std::vector<uint8_t> png;
-            if (t.w > 0 && t.h > 0 && t.rgba.size() >= (size_t)t.w * t.h * 4 && encodePNG(t.rgba.data(), t.w, t.h, png, false)) texOk[i] = 1;
+            if (!(t.w > 0 && t.h > 0 && t.rgba.size() >= (size_t)t.w * t.h * 4 && encodePNG(t.rgba.data(), t.w, t.h, png, false))) png.clear();
             if (jImages.size()) jImages += ",";
-            if (texOk[i]) {
+            if (png.size()) {
                 int bv = w.view(png.data(), png.size());
                 jImages += "{\"bufferView\":" + std::to_string(bv) + ",\"mimeType\":\"image/png\"}";
             } else {
@@ -130,20 +166,18 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 jImages += "{\"bufferView\":" + std::to_string(bv) + ",\"mimeType\":\"image/png\"}";
             }
             if (jTextures.size()) jTextures += ",";
-            jTextures += "{\"sampler\":0,\"source\":" + std::to_string(i) + "}";
+            jTextures += "{\"sampler\":0,\"source\":" + std::to_string(texBase + (int)i) + "}";
             nTex++;
         }
     }
-    auto texRef = [&](int idx) { return idx >= 0 && idx < nTex; };
+    auto texRef = [&](int idx) { return idx >= 0 && idx < texCount; };
+    auto ti = [&](int idx) { return std::to_string(texBase + idx); };
 
-    // ---- меши ----
-    struct Attach { int node, mesh, skin; };
-    std::vector<Attach> attach;  // (узел модели, glTF-меш, скин)
     if (opt.mesh) {
-        for (int ni = 0; ni < N; ni++)
-            for (int mi : m.nodes[(size_t)ni].meshes) {
-                if (mi < 0 || mi >= (int)m.meshes.size()) continue;
-                const MeshData& md = m.meshes[(size_t)mi];
+        for (int ni = 0; ni < (int)mm.nodes.size(); ni++)
+            for (int mi : mm.nodes[(size_t)ni].meshes) {
+                if (mi < 0 || mi >= (int)mm.meshes.size()) continue;
+                const MeshData& md = mm.meshes[(size_t)mi];
                 if (md.verts.empty() || md.indices.empty()) continue;
                 const size_t V = md.verts.size();
                 std::vector<float> pos(V * 3), nrm(V * 3), uv(V * 2), wt(V * 4);
@@ -158,7 +192,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                     lo = {std::min(lo.x, x.p[0]), std::min(lo.y, x.p[1]), std::min(lo.z, x.p[2])};
                     hi = {std::max(hi.x, x.p[0]), std::max(hi.y, x.p[1]), std::max(hi.z, x.p[2])};
                 }
-                const bool skinned = md.skin >= 0 && md.skin < (int)m.skins.size();
+                const bool skinned = withSkin && md.skin >= 0 && md.skin < (int)mm.skins.size();
                 std::string attrs = "\"POSITION\":" + std::to_string(w.acc(w.view(pos.data(), pos.size() * 4, 34962), kFloat, V, "VEC3", false,
                                                                            vec3s(lo), vec3s(hi)));
                 attrs += ",\"NORMAL\":" + std::to_string(w.acc(w.view(nrm.data(), nrm.size() * 4, 34962), kFloat, V, "VEC3"));
@@ -173,15 +207,15 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 // материал
                 std::string mat = "{\"name\":\"" + esc(md.name.empty() ? "mat" + std::to_string(mi) : md.name) + "\",\"pbrMetallicRoughness\":{";
                 mat += "\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":" + num(md.metallic) + ",\"roughnessFactor\":" + num(md.roughness);
-                if (texRef(md.texture)) mat += ",\"baseColorTexture\":{\"index\":" + std::to_string(md.texture) + "}";
-                if (texRef(md.texMR)) mat += ",\"metallicRoughnessTexture\":{\"index\":" + std::to_string(md.texMR) + "}";
+                if (texRef(md.texture)) mat += ",\"baseColorTexture\":{\"index\":" + ti(md.texture) + "}";
+                if (texRef(md.texMR)) mat += ",\"metallicRoughnessTexture\":{\"index\":" + ti(md.texMR) + "}";
                 mat += "}";
-                if (texRef(md.texNormal)) mat += ",\"normalTexture\":{\"index\":" + std::to_string(md.texNormal) + ",\"scale\":" + num(md.normalScale) + "}";
-                if (texRef(md.texOcclusion)) mat += ",\"occlusionTexture\":{\"index\":" + std::to_string(md.texOcclusion) + "}";
+                if (texRef(md.texNormal)) mat += ",\"normalTexture\":{\"index\":" + ti(md.texNormal) + ",\"scale\":" + num(md.normalScale) + "}";
+                if (texRef(md.texOcclusion)) mat += ",\"occlusionTexture\":{\"index\":" + ti(md.texOcclusion) + "}";
                 if (texRef(md.texEmissive) || md.emissive[0] + md.emissive[1] + md.emissive[2] > 0)
                     mat += ",\"emissiveFactor\":[" + num(texRef(md.texEmissive) ? 1.0 : md.emissive[0]) + "," + num(texRef(md.texEmissive) ? 1.0 : md.emissive[1]) + "," +
                            num(texRef(md.texEmissive) ? 1.0 : md.emissive[2]) + "]";
-                if (texRef(md.texEmissive)) mat += ",\"emissiveTexture\":{\"index\":" + std::to_string(md.texEmissive) + "}";
+                if (texRef(md.texEmissive)) mat += ",\"emissiveTexture\":{\"index\":" + ti(md.texEmissive) + "}";
                 mat += std::string(",\"alphaMode\":\"") + (md.alphaMode == 1 ? "MASK" : md.alphaMode == 2 ? "BLEND" : "OPAQUE") + "\"";
                 if (md.alphaMode == 1) mat += ",\"alphaCutoff\":" + num(md.alphaCutoff);
                 if (md.doubleSided) mat += ",\"doubleSided\":true";
@@ -196,8 +230,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 attach.push_back({ni, nMeshes++, skinned ? md.skin : -1});
             }
         // скины
-        for (size_t si = 0; si < m.skins.size(); si++) {
-            const Skin& sk = m.skins[si];
+        if (withSkin) for (size_t si = 0; si < mm.skins.size(); si++) {
+            const Skin& sk = mm.skins[si];
             std::vector<float> ib(sk.joints.size() * 16);
             for (size_t j = 0; j < sk.joints.size(); j++) {
                 Mat4 b = j < sk.invBind.size() ? sk.invBind[j] : Mat4();
@@ -209,6 +243,9 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             jSkins += "{\"inverseBindMatrices\":" + std::to_string(w.acc(w.view(ib.data(), ib.size() * 4), kFloat, sk.joints.size(), "MAT4")) + ",\"joints\":[" + js + "]}";
         }
     }
+    };
+    std::vector<Attach> attach;  // (узел модели, glTF-меш, скин)
+    addGeometry(m, true, attach);
 
     // ---- узлы ----
     const int rootIdx = opt.rootMotion ? N : -1;
@@ -237,6 +274,52 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             extraNodes.push_back(e);
             kids[(size_t)a.node].push_back(idx);
         }
+    }
+    // ---- прицепленные предметы ----
+    struct ItemOut { int cont; size_t bi; };
+    std::vector<ItemOut> itemOut;
+    for (size_t bi = 0; bi < items.size(); bi++) {
+        const ItemBake& b = items[bi];
+        const Object* it = sc.find(b.id);
+        if (!it) continue;
+        const Model& im = *sc.models[it->model].model;
+        std::vector<Attach> ia;
+        const int meshBefore = nMeshes;
+        addGeometry(im, false, ia);
+        if (nMeshes == meshBefore) continue;
+        // мировые матрицы узлов предмета в покое
+        const int IN = (int)im.nodes.size();
+        std::vector<Mat4> rest((size_t)IN);
+        std::vector<char> done((size_t)IN, 0);
+        std::function<void(int, int)> calc = [&](int i, int depth) {
+            if (done[(size_t)i] || depth > IN) return;
+            const Node& nd = im.nodes[(size_t)i];
+            Mat4 L = trs(nd.t, normalize(nd.r), nd.s);
+            if (nd.parent >= 0 && nd.parent < IN) { calc(nd.parent, depth + 1); L = rest[(size_t)nd.parent] * L; }
+            rest[(size_t)i] = L;
+            done[(size_t)i] = 1;
+        };
+        for (int i = 0; i < IN; i++) calc(i, 0);
+        const int cont = nextIdx++;
+        std::string kidsIdx;
+        for (const Attach& a : ia) {
+            const int idx = nextIdx++;
+            Vec3 t, sv;
+            Quat q;
+            decompose(it->fit * rest[(size_t)a.node], t, q, sv);
+            extraNodes.push_back("{\"name\":\"" + esc(it->name + "_m" + std::to_string(a.mesh)) + "\",\"mesh\":" + std::to_string(a.mesh) + ",\"translation\":" + vec3s(t) +
+                                 ",\"rotation\":" + quats(normalize(q)) + ",\"scale\":" + vec3s(sv) + "}");
+            kidsIdx += (kidsIdx.empty() ? "" : ",") + std::to_string(idx);
+        }
+        Vec3 bt, bs;
+        Quat bq;
+        decompose(b.constBone ? b.off : b.rel[0], bt, bq, bs);
+        extraNodes.insert(extraNodes.begin() + (long)(cont - (N + (opt.rootMotion ? 1 : 0))),
+                          "{\"name\":\"" + esc(it->name) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(bt) + ",\"rotation\":" + quats(normalize(bq)) + ",\"scale\":" + vec3s(bs) + "}");
+        if (b.constBone && b.node >= 0 && b.node < N) kids[(size_t)b.node].push_back(cont);
+        else if (opt.rootMotion) kids[(size_t)N].push_back(cont);
+        else topNodes.push_back(cont);
+        itemOut.push_back({cont, bi});
     }
     auto childList = [&](const std::vector<int>& k) {
         std::string s;
@@ -290,6 +373,17 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             genChans(i, nd.t, normalize(nd.r), nd.s, T[(size_t)i], R[(size_t)i], S[(size_t)i], false);
         }
         if (opt.rootMotion) genChans(rootIdx, rT[0], rR[0], rS[0], rT, rR, rS, false);
+        for (const ItemOut& io : itemOut) {
+            const ItemBake& b = items[io.bi];
+            if (b.constBone) continue;  // прицеплен к кости: двигается вместе с ней
+            std::vector<Vec3> it((size_t)F), is((size_t)F);
+            std::vector<Quat> iq((size_t)F);
+            for (int k = 0; k < F; k++) {
+                decompose(b.rel[(size_t)k], it[(size_t)k], iq[(size_t)k], is[(size_t)k]);
+                if (k > 0 && dot(iq[(size_t)k], iq[(size_t)k - 1]) < 0) iq[(size_t)k] = Quat(-iq[(size_t)k].x, -iq[(size_t)k].y, -iq[(size_t)k].z, -iq[(size_t)k].w);
+            }
+            genChans(io.cont, it[0], iq[0], is[0], it, iq, is, true);
+        }
         if (nS == 0) {  // нечего анимировать: всё равно пишем один канал, чтобы клип существовал
             std::vector<float> d;
             for (int k = 0; k < F; k++) { d.push_back(T[0][(size_t)k].x); d.push_back(T[0][(size_t)k].y); d.push_back(T[0][(size_t)k].z); }

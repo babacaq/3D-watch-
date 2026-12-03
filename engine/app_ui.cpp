@@ -204,6 +204,9 @@ void App::addItem(int i) {
         case 18: id = scene.addEffect(FxKind::Glass); break;
         case 19: id = scene.addLight(LightKind::Spot); break;
         case 20: id = scene.addGlass(); break;
+        case 21: id = scene.addVideoScreen(true); break;
+        case 22: id = scene.addVideoScreen(false); break;
+        case 23: id = scene.addPrimitive("r6"); break;
     }
     uploadPending();
     if (id >= 0) {
@@ -860,6 +863,16 @@ void App::drawTimeline() {
         }
         if (sel->type == ObjType::Effect) { TLRow fr; fr.kind = 3; fr.name = "Эффект"; rows.push_back(fr); }
     }
+    if (scene.render.todOn && !scene.render.todKeys.empty()) {
+        TLRow tr; tr.kind = 5; tr.name = "Время суток";
+        for (auto& k : scene.render.todKeys) tr.fr.push_back(k.frame);
+        rows.push_back(tr);
+    }
+    if (scene.render.weather != 0 && !scene.render.weatherKeys.empty()) {
+        TLRow wr; wr.kind = 6; wr.name = "Погода";
+        for (auto& k : scene.render.weatherKeys) wr.fr.push_back(k.frame);
+        rows.push_back(wr);
+    }
     float contentH = rows.size() * rowH;
     g.rect(rowsView, theme::widget.alpha(0.45f), 6 * S);
     ui.beginScroll(rowsView, scrollTL_, contentH);
@@ -870,7 +883,7 @@ void App::drawTimeline() {
         g.tri(xx, yy - k, xx + k, yy, xx, yy + k, c);
         g.tri(xx, yy - k, xx, yy + k, xx - k, yy, c);
     };
-    if (!sel) g.textIn(rowsView, "Выберите объект, чтобы увидеть его ключи", 12 * S, theme::textDim, 1);
+    if (rows.empty()) g.textIn(rowsView, "Выберите объект, чтобы увидеть его ключи", 12 * S, theme::textDim, 1);
     Rect barR, handleL, handleR;
     bool haveBar = false;
     Rect keysClip(track.x, rowsView.y, track.w, rowsView.h);
@@ -915,7 +928,7 @@ void App::drawTimeline() {
                 float xa = fxp((float)s[q]), xb = fxp((float)s[q + 1]);
                 g.rect(Rect(xa, cy - 2 * S, std::max(0.f, xb - xa), 4 * S), (r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : theme::keyCol).alpha(r.dim ? 0.1f : 0.22f), 2 * S);
             }
-            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : theme::keyCol);
+            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : (r.kind == 5 ? Col(0.55f, 0.75f, 1.f, 1.f) : (r.kind == 6 ? Col(0.5f, 0.9f, 0.7f, 1.f) : theme::keyCol)));
             if (r.dim) base = base.alpha(0.45f);
             for (int f : r.fr) {
                 float xx = fxp((float)f);
@@ -1284,6 +1297,8 @@ void App::panelObject(const Rect& r) {
                 propF(*o, "Шероховатость", [](Object& x) -> float& { return x.roughness; }, 0, 1, "%.2f", 0);
                 propF(*o, "Свечение", [](Object& x) -> float& { return x.emission; }, 0, 10, "%.1f", 0);
             }
+            videoSection(*o);
+            poseSection(*o);
             Rect t2 = row(38);
             bool cs = o->castShadow;
             if (ui.toggle(t2, "Отбрасывает тень", cs)) { beginEdit(); o->castShadow = cs; }
@@ -1348,8 +1363,17 @@ void App::panelObject(const Rect& r) {
                 toast("Предмет перенесён в точку кости");
             }
         } else {
+            if (!o->parents.empty()) {
+                int first = 1 << 30;
+                for (auto& k : o->parents) if (k.parent >= 0) first = std::min(first, k.frame);
+                Rect l = row(34);
+                if (first < (1 << 30) && cf < first)
+                    ui.label(l, "Сейчас кадр " + std::to_string(cf) + ": предмет ещё не прицеплен (прицеп с кадра " + std::to_string(first) + "). Перейдите дальше по шкале или прицепите заново «с начала».", 11.5f, theme::orange, 0);
+                else
+                    ui.label(l, "На этом кадре предмет отцеплен (см. события ниже).", 11.5f, theme::orange, 0);
+            }
             Rect b = row(42);
-            if (ui.button(b, "Прицепить к…", 1, 14)) attachFlow(id);
+            if (ui.button(b, "Прицепить к кости…", 1, 14)) attachFlow(id);
         }
         if (!o->parents.empty()) {
             Rect l = row(20);
@@ -1391,26 +1415,36 @@ void App::attachFlow(int id) {
         int pid = ids[k];
         Object* p = scene.find(pid);
         std::vector<int> nodes;
-        std::vector<std::string> nn{"Объект целиком"};
+        std::vector<std::string> nn;
         if (p && p->type == ObjType::Model && p->model >= 0 && p->model < (int)scene.models.size() && scene.models[p->model].model) {
             const Model& m = *scene.models[p->model].model;
             nodes = scene.boneNodes(*p);  // только настоящие суставы
-            for (int j : nodes) nn.push_back("кость: " + (m.nodes[j].name.empty() ? std::to_string(j) : m.nodes[j].name));
+            for (int j : nodes) nn.push_back("Кость: " + (m.nodes[j].name.empty() ? std::to_string(j) : m.nodes[j].name));
         }
-        auto doAttach = [this, id, pid](int node, bool snap) {
+        nn.push_back(nodes.empty() ? "Объект целиком" : "Весь объект (предмет не будет следовать за рукой)");
+        const int bodyIdx = (int)nodes.size();
+        auto doAttach = [this, id, pid](int node, bool snap, int from) {
             scene.pushUndo();
             int f = curFrame();
-            if (scene.attach(id, pid, node, f, snap)) {
-                toast("Прицеплено на кадре " + std::to_string(f) + ". Чтобы отцепить, выберите кадр и нажмите «Отцепить»");
+            if (scene.attach(id, pid, node, f, snap, from)) {
+                int af = from >= 0 && from < f ? from : f;
+                toast("Прицеплено с кадра " + std::to_string(af) + ". Двигайте кость — предмет следует за ней");
             } else toast("Нельзя прицепить: получится замкнутая цепочка");
             scene.resetEffects(); scene.simulateTo(f);
         };
-        auto askSnap = [this, doAttach](int node) {
-            pickList("Как прицепить", {"Оставить на месте (как сейчас)", "Поставить в точку кости / объекта"},
-                     [doAttach, node](int q) { doAttach(node, q == 1); }, {Icon::Link, Icon::Bone});
+        auto askWhen = [this, doAttach](int node, bool snap) {
+            int f = curFrame(), f0 = scene.proj.frameStart;
+            if (f <= f0) { doAttach(node, snap, -1); return; }
+            pickList("С какого кадра предмет в руке",
+                     {"С начала анимации (кадр " + std::to_string(f0) + ") — рекомендуется", "Только с текущего кадра (" + std::to_string(f) + ")"},
+                     [doAttach, node, snap, f0](int q) { doAttach(node, snap, q == 0 ? f0 : -1); }, {Icon::Link, Icon::Snap});
+        };
+        auto askSnap = [this, askWhen](int node) {
+            pickList("Где будет предмет", {"Оставить как сейчас (смещение сохранится)", "Поставить точно в точку кости"},
+                     [askWhen, node](int q) { askWhen(node, q == 1); }, {Icon::Link, Icon::Bone});
         };
         if (nodes.empty()) askSnap(-1);
-        else pickList("Куда прицепить", nn, [askSnap, nodes](int q) { askSnap(q == 0 ? -1 : nodes[q - 1]); });
+        else pickList("К какой кости прицепить", nn, [askSnap, nodes, bodyIdx](int q) { askSnap(q == bodyIdx ? -1 : nodes[q]); });
     }, icons);
 }
 
@@ -1623,18 +1657,120 @@ void App::panelRender(const Rect& r) {
                 bool on = std::fabs(rs.tod - hrs[i]) < 0.75f;
                 if (ui.button(cell(pr, i, 4, 4), nm[i], on ? 1 : 0, 12.5f)) { scene.pushUndo(); rs.tod = hrs[i]; autoSaveDirty_ = true; }
             }
-            float hh = rs.tod;
+            const bool keyed = !rs.todKeys.empty();
+            float hh = keyed ? rs.todNow : rs.tod;
             Rect sr = row(38);
-            char lab[48];
+            char lab[64];
             int hi = (int)hh % 24, mi = (int)((hh - std::floor(hh)) * 60.f);
-            std::snprintf(lab, sizeof lab, "Время: %02d:%02d", hi, mi);
-            auto ap = [this](float nv) { beginEdit(); scene.render.tod = clampf(nv, 0.f, 24.f); };
+            if (keyed) std::snprintf(lab, sizeof lab, "Время на кадре %d: %02d:%02d", curFrame(), hi, mi);
+            else std::snprintf(lab, sizeof lab, "Время: %02d:%02d", hi, mi);
+            auto ap = [this](float nv) {
+                beginEdit();
+                nv = clampf(nv, 0.f, 24.f);
+                scene.render.tod = nv;
+                if (!scene.render.todKeys.empty()) {  // есть ключи: движение ползунка меняет ключ на этом кадре
+                    int cf = curFrame();
+                    bool found = false;
+                    for (auto& k : scene.render.todKeys) if (k.frame == cf) { k.hours = nv; found = true; }
+                    if (!found) { TodKey k; k.frame = cf; k.hours = nv; scene.render.todKeys.push_back(k); }
+                    scene.evalEnvironment((float)cf);
+                }
+            };
             if (slide(sr, lab, hh, 0.f, 24.f, "", 24.f / std::max(1.f, sr.w / S), ap)) ap(hh);
+            {
+                Rect kr = row(42);
+                int cf = curFrame();
+                bool has = false;
+                for (auto& k : rs.todKeys) if (k.frame == cf) has = true;
+                if (ui.button(cell(kr, 0, 2, 4), has ? "Обновить ключ (кадр " + std::to_string(cf) + ")" : "Ключ времени (кадр " + std::to_string(cf) + ")", 1, 12.5f)) {
+                    scene.pushUndo();
+                    bool found = false;
+                    for (auto& k : rs.todKeys) if (k.frame == cf) { k.hours = keyed ? rs.todNow : rs.tod; found = true; }
+                    if (!found) { TodKey k; k.frame = cf; k.hours = keyed ? rs.todNow : rs.tod; rs.todKeys.push_back(k); }
+                    scene.evalEnvironment((float)cf);
+                    autoSaveDirty_ = true;
+                    toast("Ключ времени поставлен на кадр " + std::to_string(cf));
+                }
+                if (ui.button(cell(kr, 1, 2, 4), has ? "Убрать ключ здесь" : (keyed ? "Убрать все ключи" : "Нет ключей"), 0, 12.5f)) {
+                    scene.pushUndo();
+                    if (has) rs.todKeys.erase(std::remove_if(rs.todKeys.begin(), rs.todKeys.end(), [cf](const TodKey& k) { return k.frame == cf; }), rs.todKeys.end());
+                    else rs.todKeys.clear();
+                    scene.evalEnvironment((float)cf);
+                    autoSaveDirty_ = true;
+                }
+            }
+            if (keyed) {
+                Rect kh = row(44);
+                ui.label(kh, "Время идёт по ключам: между ключами время плывёт вперёд (например 17:00 → 06:00 пройдёт через ночь). Ключи видны на шкале времени в строке «Время суток».", 11, theme::textDim, 0);
+            }
             Rect hint = row(56);
             ui.label(hint, "Ночью появляются луна и звёзды, на закате небо оранжевое. Направление солнца берётся из объекта «Солнце» (по горизонтали), высота — по времени. Для ночных сцен добавьте «Фонарик».", 11, theme::textDim, 0);
         } else {
             Rect hint = row(40);
             ui.label(hint, "Выключено: цвета неба задаются вручную. Включите, чтобы выбрать утро, день, закат или ночь.", 11, theme::textDim, 0);
+        }
+    }
+    sectionLabel("Погода");
+    {
+        static const char* wn[6] = {"Нет", "Дождь", "Снег", "Туман", "Гроза", "Песчаная буря"};
+        Rect w1 = row(40), w2 = row(40);
+        int cur = rs.weather;
+        for (int i = 0; i < 6; i++) {
+            Rect c = i < 3 ? cell(w1, i, 3, 4) : cell(w2, i - 3, 3, 4);
+            if (ui.button(c, wn[i], cur == i ? 1 : 0, 12.5f)) {
+                scene.pushUndo();
+                rs.weather = i;
+                if (i != 0 && rs.weatherAmount < 0.05f) rs.weatherAmount = 0.7f;
+                scene.evalEnvironment((float)curFrame());
+                autoSaveDirty_ = true;
+            }
+        }
+        if (rs.weather != 0) {
+            const bool keyed = !rs.weatherKeys.empty();
+            char lab[64];
+            std::snprintf(lab, sizeof lab, "Сила на кадре %d: %d%%", curFrame(), (int)std::lround((keyed ? rs.weatherNow : rs.weatherAmount) * 100.f));
+            float amt = keyed ? rs.weatherNow : rs.weatherAmount;
+            Rect sr = row(38);
+            auto ap = [this](float nv) {
+                beginEdit();
+                nv = clampf(nv, 0.f, 1.f);
+                scene.render.weatherAmount = nv;
+                if (!scene.render.weatherKeys.empty()) {
+                    int cf = curFrame();
+                    bool found = false;
+                    for (auto& k : scene.render.weatherKeys) if (k.frame == cf) { k.amount = nv; found = true; }
+                    if (!found) { WeatherKey k; k.frame = cf; k.amount = nv; scene.render.weatherKeys.push_back(k); }
+                }
+                scene.evalEnvironment((float)curFrame());
+            };
+            if (slide(sr, lab, amt, 0.f, 1.f, "", 1.f / std::max(1.f, sr.w / S), ap)) ap(amt);
+            float wind = rs.weatherWind;
+            Rect wr = row(38);
+            auto apw = [this](float nv) { beginEdit(); scene.render.weatherWind = clampf(nv, -12.f, 12.f); };
+            if (slide(wr, "Ветер, м/с (минус: в другую сторону)", wind, -12.f, 12.f, "%.1f", 24.f / std::max(1.f, wr.w / S), apw)) apw(wind);
+            Rect kr = row(42);
+            int cf = curFrame();
+            bool has = false;
+            for (auto& k : rs.weatherKeys) if (k.frame == cf) has = true;
+            if (ui.button(cell(kr, 0, 2, 4), has ? "Обновить ключ (кадр " + std::to_string(cf) + ")" : "Ключ силы (кадр " + std::to_string(cf) + ")", 1, 12.5f)) {
+                scene.pushUndo();
+                bool found = false;
+                float v = keyed ? rs.weatherNow : rs.weatherAmount;
+                for (auto& k : rs.weatherKeys) if (k.frame == cf) { k.amount = v; found = true; }
+                if (!found) { WeatherKey k; k.frame = cf; k.amount = v; rs.weatherKeys.push_back(k); }
+                scene.evalEnvironment((float)cf);
+                autoSaveDirty_ = true;
+                toast("Ключ погоды поставлен на кадр " + std::to_string(cf));
+            }
+            if (ui.button(cell(kr, 1, 2, 4), has ? "Убрать ключ здесь" : (keyed ? "Убрать все ключи" : "Нет ключей"), 0, 12.5f)) {
+                scene.pushUndo();
+                if (has) rs.weatherKeys.erase(std::remove_if(rs.weatherKeys.begin(), rs.weatherKeys.end(), [cf](const WeatherKey& k) { return k.frame == cf; }), rs.weatherKeys.end());
+                else rs.weatherKeys.clear();
+                scene.evalEnvironment((float)cf);
+                autoSaveDirty_ = true;
+            }
+            Rect hint = row(72);
+            ui.label(hint, "Чтобы дождь начался на 30-м кадре: на кадре 1 поставьте силу 0 и ключ, на кадре 30 силу 70% и ключ. Гроза: дождь, ветер, тёмное небо и молнии. Под дождём всё мокрое и блестит, при снеге верх предметов белеет.", 11, theme::textDim, 0);
         }
     }
     sectionLabel("Свет и тени");
@@ -1912,7 +2048,7 @@ void App::drawModal() {
             int total = exp_.last - exp_.first + 1;
             frac = total > 0 ? clampf((float)exp_.index / total, 0.f, 1.f) : 0.f;
             m = "Кадр " + std::to_string(std::min(exp_.index + 1, total)) + " из " + std::to_string(total);
-        } else frac = 0.5f;
+        } else frac = jobPurpose_ >= 0 ? jobFrac_ : 0.5f;
         ui.label(Rect(card.x + 16 * S, card.y + 54 * S, card.w - 32 * S, 24 * S), m, 13, theme::textDim, 0);
         Rect bar(card.x + 16 * S, card.y + 88 * S, card.w - 32 * S, 12 * S);
         g.rect(bar, theme::widget, 6 * S);
@@ -1945,4 +2081,133 @@ void App::drawToast() {
     g.stroke(r, theme::accent.alpha(a), 12 * S, 1.2f * S);
     for (size_t i = 0; i < lines.size(); i++) g.text(lines[i], r.x + 14 * S, r.y + 20 * S + i * 19 * S, fs, theme::text.alpha(a));
 }
+}  // namespace eng
+
+// ---------- видео на экране ----------
+namespace eng {
+
+void App::videoSection(Object& o) {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)scene.models.size()) return;
+    const Model* m = scene.models[(size_t)o.model].model.get();
+    if (!m || m->textures.empty() || !m->textures[0].video) return;
+    sectionLabel("Видео на экране");
+    const int id = o.id;
+    Rect pick = row(44);
+    std::string cap = o.video.path.empty() ? "Выбрать видео…" : "Видео: " + o.video.label + " (сменить)";
+    if (ui.button(pick, cap, 0, 13)) {
+        if (!plat.pickVideo) toast("Выбор видео недоступен на этом устройстве");
+        else { jobPurpose_ = 0; jobTarget_ = id; plat.pickVideo(0); }
+    }
+    if (o.video.path.empty()) {
+        Rect hint = row(44);
+        ui.label(hint, "Видео разбирается на кадры на телефоне (до 30 секунд, звук не используется). Кадр видео привязан к кадру анимации, поэтому показ и экспорт совпадают.", 11, theme::textDim, 0);
+        return;
+    }
+    Rect st = row(38);
+    if (ui.button(st, "Начало видео: кадр " + std::to_string(o.video.start) + (curFrame() != o.video.start ? "  (нажмите: поставить на текущий)" : ""), 0, 12)) {
+        beginEdit();
+        o.video.start = curFrame();
+        scene.evaluate(frameF_);
+    }
+    Rect lp = row(38);
+    bool lo = o.video.loop;
+    if (ui.toggle(lp, "Повторять по кругу", lo)) { beginEdit(); o.video.loop = lo; scene.evaluate(frameF_); }
+    propF(o, "Скорость видео", [](Object& x) -> float& { return x.video.speed; }, 0.25f, 3.f, "%.2f", 0);
+    Rect sg = row(40);
+    int fx = ui.segmented(sg, {"Нет", "ЭЛТ", "ЖК", "VHS", "Камера"}, o.video.fx);
+    if (fx != o.video.fx) { beginEdit(); o.video.fx = fx; scene.evaluate(frameF_); }
+    if (o.video.fx != VFX_NONE) propF(o, "Сила эффекта", [](Object& x) -> float& { return x.video.fxAmount; }, 0.f, 1.f, "%.2f", 0);
+    propF(o, "Яркость экрана", [](Object& x) -> float& { return x.video.glow; }, 0.2f, 5.f, "%.1f", 0);
+    Rect sp = row(38);
+    bool spl = o.video.spill;
+    if (ui.toggle(sp, "Подсвечивает комнату", spl)) { beginEdit(); o.video.spill = spl; }
+    scene.evaluate(frameF_);
+    Rect rm = row(38);
+    if (ui.button(rm, "Убрать видео", 0, 12)) {
+        beginEdit();
+        o.video.path.clear(); o.video.label.clear(); o.videoSig = -2;
+        scene.evaluate(frameF_);
+    }
+}
+
+void App::pollVideoJobs(double now) {
+    if (!plat.takeVideoResult || now - jobPollAt_ < 0.2) return;
+    jobPollAt_ = now;
+    std::string all = plat.takeVideoResult();
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t nl = all.find('\n', pos);
+        if (nl == std::string::npos) nl = all.size();
+        std::string line = all.substr(pos, nl - pos);
+        pos = nl + 1;
+        std::vector<std::string> f;
+        size_t a = 0;
+        while (true) {
+            size_t t = line.find('\t', a);
+            if (t == std::string::npos) { f.push_back(line.substr(a)); break; }
+            f.push_back(line.substr(a, t - a));
+            a = t + 1;
+        }
+        if (f.size() < 3) continue;
+        const int purpose = std::atoi(f[1].c_str());
+        if (f[0] == "prog") {
+            jobFrac_ = clampf((float)std::atof(f[2].c_str()) / 100.f, 0.f, 1.f);
+            if (modal_.kind != Modal::Progress) {
+                modal_ = Modal();
+                modal_.kind = Modal::Progress;
+            }
+            modal_.title = purpose == 1 ? "Ищу позу человека в видео…" : "Разбираю видео на кадры…";
+            modal_.msg = f.size() > 3 ? f[3] : "";
+        } else if (f[0] == "ok" && f.size() >= 4) {
+            if (modal_.kind == Modal::Progress && exp_.kind == Export::None) modal_ = Modal();
+            if (purpose == 0) {
+                Object* o = scene.find(jobTarget_);
+                std::string err;
+                if (o) {
+                    beginEdit();
+                    if (scene.setVideo(jobTarget_, f[2], f[3], &err)) toast("Видео добавлено: " + f[3]);
+                    else toast("Не удалось открыть видео: " + err);
+                }
+            } else if (purpose == 1) {
+                applyPoseFile(jobTarget_, f[2], f[3]);
+            }
+            jobPurpose_ = jobTarget_ = -1;
+        } else if (f[0] == "err") {
+            if (modal_.kind == Modal::Progress && exp_.kind == Export::None) modal_ = Modal();
+            toast(f[2]);
+            jobPurpose_ = jobTarget_ = -1;
+        }
+    }
+}
+
+}  // namespace eng
+
+// ---------- движения с видео на R6 ----------
+namespace eng {
+
+void App::poseSection(Object& o) {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[(size_t)o.model].model) return;
+    if (!findR6Bones(*scene.models[(size_t)o.model].model).ok()) return;
+    sectionLabel("Движения с видео (R6)");
+    Rect pick = row(44);
+    if (ui.button(pick, "Перенести движения с видео… (с кадра " + std::to_string(curFrame()) + ")", 0, 13)) {
+        if (!plat.pickVideo) toast("Выбор видео недоступен на этом устройстве");
+        else { jobPurpose_ = 1; jobTarget_ = o.id; jobStart_ = curFrame(); plat.pickVideo(1); }
+    }
+    Rect hint = row(84);
+    ui.label(hint, "Нужен человек в кадре целиком, лицом к камере, лучше без резких поворотов. Видео до 20 секунд. Руки и ноги у R6 жёсткие, поэтому сгибы локтей и коленей не передаются; приседание и наклон тела передаются. Ключи ставятся на кости, их можно править вручную.", 11, theme::textDim, 0);
+}
+
+void App::applyPoseFile(int objId, const std::string& path, const std::string& label) {
+    PoseClip clip;
+    if (!loadPoseFile(path, clip)) { toast("Не удалось прочитать позы из видео"); return; }
+    if (!scene.find(objId)) { toast("Персонаж удалён, движения не добавлены"); return; }
+    std::string err;
+    beginEdit();
+    int n = scene.applyPoseToR6(objId, clip, jobStart_, &err);
+    if (n <= 0) { toast(err.empty() ? "Движения не получились" : err); return; }
+    gotoFrame(jobStart_);
+    toast("Движения перенесены: " + std::to_string(n) + " поз из «" + label + "»");
+}
+
 }  // namespace eng

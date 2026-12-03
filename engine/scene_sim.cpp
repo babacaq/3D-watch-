@@ -474,12 +474,15 @@ void Scene::bakeCloth() {
         const int subSteps = std::max(2, (int)std::lround(120.0 / fps));
         const float dt = 1.f / (float)fps / (float)subSteps;
         const float damp = clampf(cp.damping, 0.f, 0.6f);
-        const float stretch = 0.45f + 0.55f * clampf(cp.stiffness, 0.f, 1.f);
-        const float bendK = 0.15f + 0.6f * clampf(cp.stiffness, 0.f, 1.f);
+        // Против «желе»: связи почти жёсткие, а раскачка относительно тела гасится почти критически
+        // (скорость частицы считается относительно движения её исходного положения).
+        const float stretch = 0.8f + 0.2f * clampf(cp.stiffness, 0.f, 1.f);
+        const float bendK = 0.25f + 0.65f * clampf(cp.stiffness, 0.f, 1.f);
         const float shapeK = clampf(cp.shape, 0.f, 1.f) * 0.25f * dt * 120.f;
+        const float dampRel = clampf(damp + 1.7f * std::sqrt(shapeK), 0.f, 0.75f);
         const float wr = cp.windDir * kPi / 180.f;
         const Vec3 windDir(std::cos(wr), 0.f, std::sin(wr));
-        const int iters = totalP > 2500 ? 3 : 5;
+        const int iters = totalP > 6000 ? 3 : (totalP > 2500 ? 5 : 8);
 
         for (int i = 0; i < N; i++) {
             const int f = a + i;
@@ -509,7 +512,8 @@ void Scene::bakeCloth() {
                             float ph = std::sin(time * 1.9f + s.x[p].x * 0.9f + s.x[p].z * 0.7f) * 0.5f + 0.5f;
                             acc = acc + windDir * (cp.wind * (0.55f + 0.9f * ph) * 2.2f);
                         }
-                        Vec3 vel = (s.x[p] - s.xp[p]) * (1.f - damp);
+                        Vec3 gv = (s.goalNext[p] - s.goalCur[p]) * (1.f / (float)subSteps);  // смещение «исходного» положения за подшаг
+                        Vec3 vel = gv + ((s.x[p] - s.xp[p]) - gv) * (1.f - dampRel);
                         s.xp[p] = s.x[p];
                         s.x[p] = s.x[p] + vel + acc * (dt * dt);
                         s.x[p] = s.x[p] + (goal - s.x[p]) * shapeK;  // пружина к исходной форме
@@ -529,7 +533,8 @@ void Scene::bakeCloth() {
                         s.x[eb] = s.x[eb] - corr * wb;
                     };
                     for (int it = 0; it < iters; it++) {
-                        for (auto& e : s.w.edges) solve(e.first, e.second, stretch);
+                        const float sk = it == iters - 1 ? 1.f : stretch;  // последний проход жёсткий: ткань не тянется как резина
+                        for (auto& e : s.w.edges) solve(e.first, e.second, sk);
                         for (auto& e : s.w.bends) solve(e.first, e.second, bendK);
                         for (int p = 0; p < P; p++)
                             if (s.pinned[p]) s.x[p] = lerp(s.goalCur[p], s.goalNext[p], al);

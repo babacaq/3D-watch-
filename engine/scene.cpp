@@ -154,6 +154,8 @@ std::unique_ptr<Model> Scene::primitiveModel(const std::string& kindIn, std::str
     MeshData md;
     Color white(1, 1, 1, 1);
     std::string title = "Куб";
+    if (kind == "tv" || kind == "screen") return makeVideoScreenModel(kind == "tv", titleOut);
+    if (kind == "r6") { if (titleOut) *titleOut = "Персонаж R6"; return makeR6Model(); }
     if (kind == "cube") addBox(md, {0, 0, 0}, {0.5f, 0.5f, 0.5f}, white, -1);
     else if (kind == "sphere") { addSphere(md, {0, 0, 0}, {0.5f, 0.5f, 0.5f}, white, -1, 40, 24); title = "Сфера"; }
     else if (kind == "plane") { addBox(md, {0, 0, 0}, {1.5f, 0.01f, 1.5f}, white, -1); title = "Плоскость"; }
@@ -176,11 +178,83 @@ std::unique_ptr<Model> Scene::primitiveModel(const std::string& kindIn, std::str
 int Scene::addPrimitive(const std::string& kind) {
     std::string title;
     auto m = primitiveModel(kind, &title);
-    float lift = kind == "plane" ? 0.01f : 0.5f;
+    float lift = kind == "plane" ? 0.01f : (kind == "r6" ? 0.f : 0.5f);
     int id = addModel(std::move(m), "prim:" + kind, title);
     Object* o = find(id);
-    if (o) { o->t = {0, lift, 0}; o->matOverride = true; evaluate(frame_); }
+    if (o) { o->t = {0, lift, 0}; o->matOverride = kind != "r6"; evaluate(frame_); }
     return id;
+}
+
+int Scene::addVideoScreen(bool tv) {
+    std::string title;
+    auto m = makeVideoScreenModel(tv, &title);
+    int id = addModel(std::move(m), tv ? "prim:tv" : "prim:screen", title);
+    Object* o = find(id);
+    if (o) { o->t = {0, 0, 0}; o->video.start = (int)std::lround(frame_ < proj.frameStart ? proj.frameStart : frame_); evaluate(frame_); }
+    return id;
+}
+
+bool Scene::setVideo(int id, const std::string& packPath, const std::string& label, std::string* err) {
+    Object* o = find(id);
+    if (!o || o->type != ObjType::Model) { if (err) *err = "объект не найден"; return false; }
+    auto pk = std::make_unique<VideoPack>();
+    if (!pk->open(packPath)) { if (err) *err = "не удалось открыть кадры видео"; return false; }
+    packs_[packPath] = std::move(pk);
+    o->video.path = packPath;
+    o->video.label = label;
+    o->videoSig = -2;
+    evaluate(frame_);
+    return true;
+}
+
+// Кадр видео по номеру кадра анимации. До начала экран выключен. Экранный эффект зависит от номера кадра, поэтому экспорт повторяет просмотр.
+void Scene::updateVideos(float f) {
+    for (auto& op : objects) {
+        Object& o = *op;
+        if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)models.size()) continue;
+        Model* m = models[(size_t)o.model].model.get();
+        if (!m || m->textures.empty() || !m->textures[0].video) continue;
+        MeshData* scr = nullptr;
+        for (auto& md : m->meshes) if (md.texEmissive == 0) scr = &md;
+        if (!scr) continue;
+        VideoPack* pk = nullptr;
+        if (!o.video.path.empty()) {
+            auto it = packs_.find(o.video.path);
+            if (it == packs_.end()) {
+                auto p = std::make_unique<VideoPack>();
+                if (!p->open(o.video.path)) p.reset();
+                it = packs_.emplace(o.video.path, std::move(p)).first;
+            }
+            pk = it->second.get();
+        }
+        int idx = -1, tick = (int)std::floor(f);
+        bool on = false;
+        if (pk && pk->count() > 0 && f >= (float)o.video.start - 0.001f) {
+            double t = (double)(f - (float)o.video.start) / std::max(1, proj.fps) * std::max(0.05f, o.video.speed);
+            long long n = (long long)std::floor(t * pk->fps() + 1e-6);
+            idx = o.video.loop ? (int)(n % pk->count()) : (int)std::min<long long>(n, pk->count() - 1);
+            on = true;
+        }
+        const bool dyn = on && o.video.fx != VFX_NONE;
+        long long sig = on ? ((long long)idx * 1000003LL + (long long)o.video.fx * 131 + (long long)std::lround(o.video.fxAmount * 100.f) * 7919 + (dyn ? (long long)tick * 16777259LL : 0)) : -1;
+        scr->emissive[0] = scr->emissive[1] = scr->emissive[2] = on ? o.video.glow : 0.f;
+        o.videoOn = on ? 1.f : 0.f;
+        if (sig == o.videoSig) continue;
+        o.videoSig = sig;
+        Texture& t = m->textures[0];
+        Image im;
+        if (on && pk->frame(idx, im)) {
+            applyScreenFx(im, o.video.fx, o.video.fxAmount, tick);
+            averageColor(im, o.videoAvg);
+            t.w = im.w; t.h = im.h; t.rgba = std::move(im.rgba);
+        } else {
+            t.w = 2; t.h = 2; t.rgba.assign(16, 0);
+            for (int i = 3; i < 16; i += 4) t.rgba[(size_t)i] = 255;
+            o.videoAvg[0] = o.videoAvg[1] = o.videoAvg[2] = 0.f;
+            o.videoOn = 0.f;
+        }
+        t.update();
+    }
 }
 
 int Scene::addGlass() {
@@ -300,6 +374,14 @@ int Scene::duplicate(int id) {
     o->type = s->type; o->visible = s->visible; o->t = s->t + Vec3(0.5f, 0, 0.5f); o->r = s->r; o->s = s->s;
     o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
     o->model = s->model; o->fit = s->fit; o->matOverride = s->matOverride;
+    o->video = s->video;
+    if (s->type == ObjType::Model && s->model >= 0 && s->model < (int)models.size() && models[(size_t)s->model].source.rfind("prim:t", 0) == 0 || (s->model >= 0 && s->model < (int)models.size() && models[(size_t)s->model].source == "prim:screen")) {
+        ModelEntry ne;  // у каждого экрана своя текстура кадра
+        ne.source = models[(size_t)s->model].source;
+        ne.model = primitiveModel(ne.source);
+        models.push_back(std::move(ne));
+        o->model = (int)models.size() - 1;
+    }
     std::memcpy(o->color, s->color, sizeof o->color);
     o->metallic = s->metallic; o->roughness = s->roughness; o->emission = s->emission; o->castShadow = s->castShadow; o->glass = s->glass; o->glassAlpha = s->glassAlpha; o->fxTarget = s->fxTarget;
     o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
@@ -444,7 +526,16 @@ Mat4 Scene::attachFrom(const Object& p, int node) const {
     return W;
 }
 
-bool Scene::attach(int childId, int parentId, int node, int frame, bool snap) {
+bool Scene::attachPointWorld(const Object& o, Vec3& p) const {
+    const ParentKey* pk = activeParent(o, frame_);
+    if (!pk) return false;
+    const Object* par = find(pk->parent);
+    if (!par) return false;
+    p = transformPoint(attachFrom(*par, pk->node), {0, 0, 0});
+    return true;
+}
+
+bool Scene::attach(int childId, int parentId, int node, int frame, bool snap, int activeFrom) {
     Object* c = find(childId);
     Object* p = find(parentId);
     if (!c || !p || childId == parentId || wouldCycle(childId, parentId)) return false;
@@ -467,6 +558,12 @@ bool Scene::attach(int childId, int parentId, int node, int frame, bool snap) {
     bool done = false;
     for (auto& k : c->parents) if (k.frame == frame) { k = pk; done = true; }
     if (!done) c->parents.push_back(pk);
+    if (activeFrom >= 0 && activeFrom < frame) {
+        // события прицепления между activeFrom и frame заменяются одним: предмет в руке с самого начала
+        c->parents.erase(std::remove_if(c->parents.begin(), c->parents.end(), [&](const ParentKey& k) { return k.frame >= activeFrom && k.frame <= frame; }), c->parents.end());
+        pk.frame = activeFrom;
+        c->parents.push_back(pk);
+    }
     std::sort(c->parents.begin(), c->parents.end(), [](const ParentKey& a, const ParentKey& b) { return a.frame < b.frame; });
     evaluate((float)frame);
     return true;
@@ -590,9 +687,48 @@ Mat4 Scene::worldOf(Object& o, float f, std::vector<char>& state) {
     return W;
 }
 
+void Scene::evalEnvironment(float f) {
+    RenderSettings& r = render;
+    r.todNow = r.tod;
+    if (!r.todKeys.empty()) {
+        std::vector<TodKey> k = r.todKeys;
+        std::sort(k.begin(), k.end(), [](const TodKey& a, const TodKey& b) { return a.frame < b.frame; });
+        if (f <= (float)k.front().frame) r.todNow = k.front().hours;
+        else if (f >= (float)k.back().frame) r.todNow = k.back().hours;
+        else
+            for (size_t i = 0; i + 1 < k.size(); i++)
+                if (f >= (float)k[i].frame && f <= (float)k[i + 1].frame) {
+                    float span = (float)(k[i + 1].frame - k[i].frame);
+                    float u = span > 0.f ? (f - (float)k[i].frame) / span : 0.f;
+                    u = u * u * (3.f - 2.f * u);
+                    float h0 = k[i].hours, h1 = k[i + 1].hours;
+                    while (h1 < h0) h1 += 24.f;  // время идёт вперёд
+                    r.todNow = h0 + (h1 - h0) * u;
+                    break;
+                }
+        r.todNow = std::fmod(std::max(0.f, r.todNow), 24.f);
+    }
+    r.weatherNow = r.weather == 0 ? 0.f : r.weatherAmount;
+    if (r.weather != 0 && !r.weatherKeys.empty()) {
+        std::vector<WeatherKey> k = r.weatherKeys;
+        std::sort(k.begin(), k.end(), [](const WeatherKey& a, const WeatherKey& b) { return a.frame < b.frame; });
+        if (f <= (float)k.front().frame) r.weatherNow = k.front().amount;
+        else if (f >= (float)k.back().frame) r.weatherNow = k.back().amount;
+        else
+            for (size_t i = 0; i + 1 < k.size(); i++)
+                if (f >= (float)k[i].frame && f <= (float)k[i + 1].frame) {
+                    float span = (float)(k[i + 1].frame - k[i].frame);
+                    float u = span > 0.f ? (f - (float)k[i].frame) / span : 0.f;
+                    r.weatherNow = k[i].amount + (k[i + 1].amount - k[i].amount) * u;
+                    break;
+                }
+    }
+}
+
 void Scene::evaluate(float f) {
     if (!baking_) bakePhysics();
     frame_ = f;
+    evalEnvironment(f);
     for (auto& o : objects) {
         o->visibleNow = o->visible;
         const VisKey* vk = nullptr;
@@ -615,6 +751,7 @@ void Scene::evaluate(float f) {
             }
         }
     }
+    if (!baking_) updateVideos(f);
 }
 
 // ============================================================ эффекты
@@ -1100,6 +1237,12 @@ std::string Scene::toJson() const {
     o.key("bloom"); o.raw(r.bloom ? "true," : "false,"); o.key("bloomStrength"); o.num(r.bloomStrength); o.raw(",");
     o.key("shadows"); o.raw(r.shadows ? "true," : "false,"); o.key("shadowSoft"); o.num(r.shadowSoft); o.raw(","); o.key("contact"); o.raw(r.contactShadows ? "true," : "false,");
     o.key("skyBrightness"); o.num(r.skyBrightness); o.raw(","); o.key("todOn"); o.num(r.todOn ? 1 : 0); o.raw(","); o.key("tod"); o.num(r.tod); o.raw(",");
+    o.key("weather"); o.num(r.weather); o.raw(","); o.key("weatherAmount"); o.num(r.weatherAmount); o.raw(","); o.key("weatherWind"); o.num(r.weatherWind); o.raw(",");
+    o.key("todKeys"); o.raw("[");
+    for (size_t i = 0; i < r.todKeys.size(); i++) { if (i) o.raw(","); o.num(r.todKeys[i].frame); o.raw(","); o.num(r.todKeys[i].hours); }
+    o.raw("],"); o.key("weatherKeys"); o.raw("[");
+    for (size_t i = 0; i < r.weatherKeys.size(); i++) { if (i) o.raw(","); o.num(r.weatherKeys[i].frame); o.raw(","); o.num(r.weatherKeys[i].amount); }
+    o.raw("],");
     o.key("skyTop"); o.arr3(r.skyTop); o.raw(","); o.key("skyHorizon"); o.arr3(r.skyHorizon); o.raw(","); o.key("skyGround"); o.arr3(r.skyGround); o.raw(",");
     o.key("floor"); o.raw(r.floor ? "true," : "false,"); o.key("floorColor"); o.arr3(r.floorColor); o.raw(","); o.key("floorRoughness"); o.num(r.floorRoughness); o.raw(",");
     o.key("vignette"); o.raw(r.vignette ? "true," : "false,");
@@ -1147,6 +1290,13 @@ std::string Scene::toJson() const {
         o.key("matOverride"); o.raw(b.matOverride ? "true," : "false,"); o.key("color"); o.arr3(b.color); o.raw(",");
         o.key("metallic"); o.num(b.metallic); o.raw(","); o.key("roughness"); o.num(b.roughness); o.raw(","); o.key("emission"); o.num(b.emission); o.raw(",");
         o.key("castShadow"); o.raw(b.castShadow ? "true," : "false,"); o.key("glass"); o.raw(b.glass ? "true," : "false,"); o.key("glassAlpha"); o.num(b.glassAlpha); o.raw(","); o.key("fxTarget"); o.num(b.fxTarget); o.raw(",");
+        if (!b.video.path.empty() || b.video.fx != 1 || b.video.start != 1) {
+            const VideoSettings& v = b.video;
+            o.key("video"); o.raw("{"); o.key("path"); o.str(v.path); o.raw(","); o.key("label"); o.str(v.label); o.raw(",");
+            o.key("start"); o.num(v.start); o.raw(","); o.key("loop"); o.raw(v.loop ? "true," : "false,"); o.key("speed"); o.num(v.speed); o.raw(",");
+            o.key("fx"); o.num(v.fx); o.raw(","); o.key("fxAmount"); o.num(v.fxAmount); o.raw(","); o.key("glow"); o.num(v.glow); o.raw(",");
+            o.key("spill"); o.raw(v.spill ? "true" : "false"); o.raw("},");
+        }
         o.key("light"); o.num((int)b.light); o.raw(","); o.key("lcolor"); o.arr3(b.lcolor); o.raw(","); o.key("energy"); o.num(b.energy); o.raw(","); o.key("lradius"); o.num(b.lradius); o.raw(","); o.key("spotAngle"); o.num(b.spotAngle); o.raw(","); o.key("spotSoft"); o.num(b.spotSoft); o.raw(","); o.key("beam"); o.num(b.beam); o.raw(",");
         o.key("fov"); o.num(b.fovDeg); o.raw(",");
         o.key("fx"); o.num((int)b.fx); o.raw(","); o.key("fxStart"); o.num(b.fxStart); o.raw(","); o.key("fxEnd"); o.num(b.fxEnd); o.raw(",");
@@ -1224,6 +1374,14 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         jarr3(b["color"], o->color);
         o->metallic = (float)b["metallic"].number(0); o->roughness = (float)b["roughness"].number(0.5); o->emission = (float)b["emission"].number(0);
         o->castShadow = jbool(b["castShadow"], true);
+        {
+            const Json& vj = b["video"];
+            if (vj["path"].type == Json::Str) o->video.path = vj["path"].string();
+            if (vj["label"].type == Json::Str) o->video.label = vj["label"].string();
+            o->video.start = vj["start"].integer(1); o->video.loop = jbool(vj["loop"], true); o->video.speed = (float)vj["speed"].number(1);
+            o->video.fx = std::max(0, std::min((int)VFX_COUNT - 1, vj["fx"].integer(1))); o->video.fxAmount = (float)vj["fxAmount"].number(0.7);
+            o->video.glow = (float)vj["glow"].number(1.6); o->video.spill = jbool(vj["spill"], true);
+        }
         o->glass = jbool(b["glass"], false); o->glassAlpha = (float)b["glassAlpha"].number(0.16); o->fxTarget = b["fxTarget"].integer(-1);
         o->light = (LightKind)b["light"].integer(1);
         jarr3(b["lcolor"], o->lcolor);
@@ -1287,6 +1445,10 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     render.shadows = jbool(r["shadows"], d.shadows); render.shadowSoft = (float)r["shadowSoft"].number(d.shadowSoft); render.contactShadows = jbool(r["contact"], d.contactShadows);
     render.skyBrightness = (float)r["skyBrightness"].number(d.skyBrightness);
     render.todOn = r["todOn"].number(0) != 0; render.tod = (float)r["tod"].number(12);
+    render.weather = std::max(0, std::min(5, r["weather"].integer(0))); render.weatherAmount = (float)r["weatherAmount"].number(0.7); render.weatherWind = (float)r["weatherWind"].number(3);
+    render.todKeys.clear(); render.weatherKeys.clear();
+    for (size_t i = 0; i + 1 < r["todKeys"].size(); i += 2) { TodKey k; k.frame = r["todKeys"][i].integer(1); k.hours = (float)r["todKeys"][i + 1].number(12); render.todKeys.push_back(k); }
+    for (size_t i = 0; i + 1 < r["weatherKeys"].size(); i += 2) { WeatherKey k; k.frame = r["weatherKeys"][i].integer(1); k.amount = (float)r["weatherKeys"][i + 1].number(1); render.weatherKeys.push_back(k); }
     jarr3(r["skyTop"], render.skyTop); jarr3(r["skyHorizon"], render.skyHorizon); jarr3(r["skyGround"], render.skyGround);
     render.floor = jbool(r["floor"], d.floor); jarr3(r["floorColor"], render.floorColor); render.floorRoughness = (float)r["floorRoughness"].number(d.floorRoughness);
     render.vignette = jbool(r["vignette"], d.vignette);

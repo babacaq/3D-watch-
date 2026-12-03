@@ -202,6 +202,7 @@ void App::drawLibrary() {
         end();
     };
     section("Формы", {{1, Icon::Cube, "Куб"}, {2, Icon::Ball, "Сфера"}, {3, Icon::Cube, "Цилиндр"}, {4, Icon::Cube, "Конус"}, {5, Icon::Layers, "Плоскость"}, {20, Icon::Glass, "Стекло"}});
+    section("Видео и персонажи", {{21, Icon::Film, "Телевизор"}, {22, Icon::Film, "Видео-экран"}, {23, Icon::Bone, "Персонаж R6"}});
     section("Свет и камера", {{6, Icon::Sun, "Солнце"}, {7, Icon::Bulb, "Точечный свет"}, {19, Icon::Bolt, "Фонарик"}, {8, Icon::Camera, "Камера"}});
     section("Эффекты", {{9, Icon::Flame, "Огонь"}, {10, Icon::Smoke, "Дым"}, {11, Icon::Sparks, "Искры"}, {12, Icon::Bolt, "Выстрел: пистолет"}, {13, Icon::Bolt, "Выстрел: дробовик"},
                         {14, Icon::Bolt, "Выстрел: автомат"}, {15, Icon::Flame, "Взрыв"}, {16, Icon::Drop, "Кровь: брызги"}, {17, Icon::Drop, "Кровь: течёт"}, {18, Icon::Glass, "Разбить стекло"}});

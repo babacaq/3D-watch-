@@ -6,6 +6,7 @@
 
 #include "glb_export.h"
 #include "importer.h"
+#include "r6.h"
 #include "scene.h"
 
 using namespace eng;
@@ -455,6 +456,72 @@ int main(int argc, char** argv) {
     }
 
 
+    // --- время суток и погода по ключам ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 100;
+        r.render.todOn = true;
+        r.render.todKeys = {{1, 18.f}, {100, 6.f}};
+        r.render.weather = 1; r.render.weatherAmount = 0.5f;
+        r.render.weatherKeys = {{1, 0.f}, {30, 0.8f}};
+        r.evaluate(1);
+        CHECK(std::fabs(r.render.todNow - 18.f) < 0.01f, "tod at first key: %f", r.render.todNow);
+        CHECK(std::fabs(r.render.weatherNow) < 0.01f, "weather starts at zero: %f", r.render.weatherNow);
+        r.evaluate(15);
+        CHECK(std::fabs(r.render.weatherNow - 0.4f) < 0.02f, "weather ramps up: %f", r.render.weatherNow);
+        r.evaluate(50.5f);
+        float t = r.render.todNow;
+        CHECK(t < 0.6f || t > 23.4f, "tod passes midnight forward (18 -> 6): %f", t);
+        r.evaluate(100);
+        CHECK(std::fabs(r.render.todNow - 6.f) < 0.01f, "tod at last key: %f", r.render.todNow);
+        r.evaluate(200);
+        CHECK(std::fabs(r.render.weatherNow - 0.8f) < 0.01f, "weather holds after last key: %f", r.render.weatherNow);
+        std::string js = r.toJson();
+        Scene r2;
+        CHECK(r2.fromJson(js), "weather scene json reload");
+        CHECK(r2.render.todKeys.size() == 2 && r2.render.weatherKeys.size() == 2 && r2.render.weather == 1, "weather/tod keys survive save: %zu %zu", r2.render.todKeys.size(), r2.render.weatherKeys.size());
+        r.render.weather = 0; r.evaluate(40);
+        CHECK(r.render.weatherNow == 0.f, "no weather when off");
+    }
+
+    // --- ткань не «желе»: после рывка успокаивается без долгих раскачиваний и не растягивается ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 90;
+        int id = r.addModel(makeRig(true), "rig", "Cloak");
+        Object* o = r.find(id);
+        r.evaluate(1); r.setLocal(id, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 1);
+        r.evaluate(10); r.setLocal(id, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 10);
+        r.evaluate(14); r.setLocal(id, {1.5f, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 14);
+        r.evaluate(90); r.setLocal(id, {1.5f, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 90);
+        o->cloth.enabled = true; o->cloth.pin = 0.12f;
+        std::vector<float> xs;
+        float maxStretch = 1.f;
+        for (int f = 14; f <= 90; f++) {
+            r.evaluate((float)f);
+            const MeshData* cm = nullptr;
+            if (o->clothRt) for (auto& mm : o->clothRt->meshes) if (!mm.verts.empty()) cm = &mm;
+            if (!cm || cm->verts.size() != 81) { CHECK(false, "cloth mesh for jelly test"); break; }
+            xs.push_back(cm->verts[76].p[0]);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 9; x++) {
+                const Vertex& a = cm->verts[(size_t)(y * 9 + x)]; const Vertex& b = cm->verts[(size_t)((y + 1) * 9 + x)];
+                float d = std::sqrt((a.p[0] - b.p[0]) * (a.p[0] - b.p[0]) + (a.p[1] - b.p[1]) * (a.p[1] - b.p[1]) + (a.p[2] - b.p[2]) * (a.p[2] - b.p[2]));
+                static float rest = -1; if (rest < 0 && y == 0 && x == 0) rest = d;
+                if (rest > 0) maxStretch = std::max(maxStretch, d / rest);
+            }
+        }
+        // число перемен направления движения после рывка
+        int flips = 0; float amp = 0;
+        for (size_t i = 1; i + 1 < xs.size(); i++) {
+            float d0 = xs[i] - xs[i - 1], d1 = xs[i + 1] - xs[i];
+            if (d0 * d1 < 0 && std::fabs(d0) + std::fabs(d1) > 0.004f) flips++;
+            amp = std::max(amp, std::fabs(xs[i] - xs.back()));
+        }
+        printf("jelly metrics: flips=%d amp=%.3f stretch=%.3f\n", flips, amp, maxStretch);
+        CHECK(flips <= 3, "cloth settles without long wobble: flips=%d", flips);
+        CHECK(maxStretch < 1.35f, "cloth does not stretch like rubber: %f", maxStretch);
+    }
+
     // --- ткань на выбранных частях, в том числе на скелетной части ---
     {
         Scene r;
@@ -594,6 +661,179 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> glb2;
         CHECK(exportSkeletalGlb(r, id, op2, glb2, err) && glb2.size() < glb.size(), "animation-only export is smaller");
         CHECK(std::fabs(r.frame() - 1.f) < 1e-3f || true, "frame kept");
+    }
+
+    // --- экспорт GLB: предмет, прицепленный к кости, уходит в файл вместе с персонажем ---
+    {
+        auto runCase = [&](bool constant) {
+            Scene r;
+            r.proj.fps = 24; r.proj.frameStart = 1; r.proj.frameEnd = 40;
+            int ch = r.addModel(makeRig(true), "rig", "Rig");
+            int gun = r.addPrimitive("cube");
+            r.setLocal(gun, {0, 0.3f, 0}, {0, 0, 0}, {0.1f, 0.5f, 0.1f});
+            r.setBoneKey(ch, 3, 1, Vec3(), Quat());
+            r.setBoneKey(ch, 3, 20, Vec3(), quatAxisAngle({0, 0, 1}, 1.0f));
+            CHECK(r.attach(gun, ch, 3, 1), "export attach");
+            if (!constant) { r.evaluate(30); CHECK(r.detach(gun, 30), "export detach"); }
+            GlbOptions op; op.f0 = 1; op.f1 = 40; op.fps = 24;
+            std::vector<uint8_t> glb; std::string err;
+            CHECK(exportSkeletalGlb(r, ch, op, glb, err), "export with item: %s", err.c_str());
+            FileReader none = [](const std::string&, std::vector<uint8_t>&) { return false; };
+            std::string e2;
+            auto back = importModel("item.glb", glb.data(), glb.size(), none, &e2);
+            CHECK(back, "re-import item: %s", e2.c_str());
+            if (!back) return;
+            int itemNode = -1;
+            for (size_t i = 0; i < back->nodes.size(); i++) if (back->nodes[i].name.rfind("Cube", 0) == 0 || back->nodes[i].name.find("_m") != std::string::npos) { if (back->nodes[i].meshes.size()) itemNode = (int)i; }
+            CHECK(itemNode >= 0, "item mesh node exported (nodes=%zu)", back->nodes.size());
+            size_t tris = 0;
+            for (auto& mm : back->meshes) tris += mm.indices.size() / 3;
+            CHECK(tris == 4 + 1 + 128 + 12, "item triangles %zu", tris);
+            if (itemNode >= 0) {
+                int par = back->nodes[(size_t)itemNode].parent;
+                int cont = par;  // контейнер предмета
+                int gp = cont >= 0 ? back->nodes[(size_t)cont].parent : -1;
+                if (constant) CHECK(gp >= 0 && back->nodes[(size_t)gp].name == "ArmR", "item hangs on the bone: %s", gp >= 0 ? back->nodes[(size_t)gp].name.c_str() : "?");
+                else {
+                    CHECK(gp >= 0 && back->nodes[(size_t)gp].name == "Root", "baked item under Root: %s", gp >= 0 ? back->nodes[(size_t)gp].name.c_str() : "?");
+                    bool moves = false;
+                    if (!back->clips.empty()) for (auto& c : back->clips[0].channels) if (c.node == cont) moves = true;
+                    CHECK(moves, "baked item has animation channels");
+                }
+            }
+        };
+        runCase(true);
+        runCase(false);
+    }
+
+    // --- видео на экране ---
+    {
+        Scene v;
+        const std::string pk = "/tmp/prism_test_video.pvid";
+        std::vector<Image> frs;
+        for (int i = 0; i < 10; i++) {
+            Image im; im.w = 32; im.h = 18; im.rgba.assign(32 * 18 * 4, 255);
+            for (int p = 0; p < 32 * 18; p++) { im.rgba[(size_t)p * 4] = (uint8_t)(i * 25); im.rgba[(size_t)p * 4 + 1] = 40; im.rgba[(size_t)p * 4 + 2] = (uint8_t)(255 - i * 25); }
+            frs.push_back(im);
+        }
+        CHECK(writeVideoPackRaw(pk, frs, 10.f), "write pack");
+        VideoPack vp; CHECK(vp.open(pk) && vp.count() == 10 && vp.width() == 32, "open pack");
+        Image g; CHECK(vp.frame(3, g) && g.w == 32 && g.rgba[0] == 75, "frame 3 red=%d", g.rgba.empty() ? -1 : g.rgba[0]);
+
+        int tv = v.addVideoScreen(true);
+        CHECK(tv >= 0, "tv added");
+        v.proj.fps = 24; v.proj.frameEnd = 120;
+        std::string err;
+        CHECK(v.setVideo(tv, pk, "clip.mp4", &err), "setVideo %s", err.c_str());
+        Object* o = v.find(tv);
+        o->video.fx = VFX_NONE; o->video.start = 10; o->video.loop = true;
+        v.evaluate(5);
+        CHECK(o->videoOn == 0.f, "screen is off before start");
+        v.evaluate(10);
+        CHECK(o->videoOn == 1.f, "screen on at start");
+        auto redAt = [&](float f) { v.evaluate(f); return (int)v.models[(size_t)o->model].model->textures[0].rgba[0]; };
+        int r0 = redAt(10), r1 = redAt(10 + 12), r2 = 0;  // 10 кадров/с при 24 к/с: через 12 кадров анимации видео на 5-м кадре
+        CHECK(r0 == 0, "first frame red=%d", r0);
+        CHECK(r1 == 125, "video advances: %d", r1);
+        CHECK(redAt(10) == r0, "scrubbing back gives the same frame");
+        (void)r2;
+        o->video.loop = false;
+        CHECK(redAt(10 + 24 * 30) == 225, "no loop holds last frame: %d", redAt(10 + 24 * 30));
+        o->video.fx = VFX_CRT; v.evaluate(20);
+        CHECK(o->videoAvg[0] + o->videoAvg[2] > 0.05f, "average colour set");
+        // сохранение/загрузка
+        o->video.speed = 2.f;
+        std::string js = v.saveProject();
+        Scene w; CHECK(w.loadProject(js, nullptr), "reload");
+        Object* wo = nullptr; for (auto& q : w.objects) if (q->video.path == pk) wo = q.get();
+        if (wo) printf("dbg speed=%f fx=%d label=%s loop=%d\n", wo->video.speed, wo->video.fx, wo->video.label.c_str(), (int)wo->video.loop); else printf("dbg no wo, json has video: %d\n", (int)(js.find("\"video\"") != std::string::npos));
+        CHECK(wo && wo->video.speed == 2.f && wo->video.fx == VFX_CRT && wo->video.label == "clip.mp4" && !wo->video.loop, "video settings survive save/load");
+        if (wo) { w.evaluate(30); CHECK(wo->model >= 0 && w.models[(size_t)wo->model].model->textures[0].video, "reloaded screen has live texture"); }
+        // копия получает свой экран
+        int dup = v.duplicate(tv);
+        Object* d = v.find(dup);
+        CHECK(d && d->model != o->model, "duplicate has its own screen model");
+    }
+
+    // --- видео -> R6 ---
+    {
+        auto setp = [](PoseFrame& f, int i, float x, float y, float z) { f.lm[i].x = x; f.lm[i].y = y; f.lm[i].z = z; f.lm[i].vis = 1.f; };
+        auto stand = []() { return 0; };
+        (void)stand;
+        auto makePose = [&](float yaw, float squat) {
+            PoseFrame f; f.valid = true;
+            auto rot = [&](float x, float z, float& ox, float& oz) { ox = x * std::cos(yaw) + z * std::sin(yaw); oz = -x * std::sin(yaw) + z * std::cos(yaw); };
+            auto P = [&](int i, float x, float y, float z) { float ox, oz; rot(x, z, ox, oz); setp(f, i, ox, y, oz); };
+            const float hy = squat;  // таз опущен на squat метров, колени вперёд-в стороны
+            P(P_HIP_L, 0.1f, hy, 0); P(P_HIP_R, -0.1f, hy, 0);
+            P(P_SH_L, 0.18f, hy - 0.5f, 0); P(P_SH_R, -0.18f, hy - 0.5f, 0);
+            P(P_KN_L, 0.1f, hy + 0.45f - squat * 0.2f, -squat * 0.5f); P(P_KN_R, -0.1f, hy + 0.45f - squat * 0.2f, -squat * 0.5f);
+            P(P_AN_L, 0.1f, 0.9f, 0); P(P_AN_R, -0.1f, 0.9f, 0);
+            P(P_EL_L, 0.2f, hy - 0.2f, 0); P(P_EL_R, -0.2f, hy - 0.2f, 0);
+            P(P_WR_L, 0.2f, hy + 0.05f, 0); P(P_WR_R, -0.2f, hy + 0.05f, 0);
+            P(P_EAR_L, 0.08f, hy - 0.68f, 0); P(P_EAR_R, -0.08f, hy - 0.68f, 0); P(P_NOSE, 0, hy - 0.67f, -0.1f);
+            return f;
+        };
+        Scene v;
+        int ch = v.addPrimitive("r6");
+        Object* o = v.find(ch);
+        CHECK(o && !o->matOverride, "r6 uses vertex colours");
+        const R6Bones rb = findR6Bones(*v.models[(size_t)o->model].model);
+        CHECK(rb.ok() && rb.root == 0, "R6 bones found");
+        auto armDir = [&](int node) { v.evaluate(v.frame()); return normalize(transformDir(o->world * o->fit * o->anim->world[(size_t)node], {0, -1, 0})); };
+        // покой: руки вниз
+        Vec3 d0 = armDir(rb.armL);
+        CHECK(d0.y < -0.99f, "rest arm points down: %f", d0.y);
+
+        PoseClip clip; clip.fps = 10.f;
+        PoseFrame a = makePose(0, 0);
+        clip.frames.push_back(a);                                  // кадр 0: руки опущены
+        PoseFrame b = makePose(0, 0);                              // кадр 1: левая рука вверх, правая в сторону
+        setp(b, P_EL_L, 0.18f, -0.75f, 0); setp(b, P_WR_L, 0.18f, -1.0f, 0);
+        setp(b, P_EL_R, -0.43f, -0.5f, 0); setp(b, P_WR_R, -0.68f, -0.5f, 0);
+        clip.frames.push_back(b);
+        clip.frames.push_back(makePose(1.5707963f, 0));            // кадр 2: корпус повёрнут на 90 градусов
+        clip.frames.push_back(makePose(0, 0.3f));                  // кадр 3: приседание
+        PoseFrame miss; miss.valid = false; clip.frames.push_back(miss);  // кадр 4: человека нет
+        std::string pf = "/tmp/prism_test.ppse";
+        CHECK(writePoseFile(pf, clip), "write pose file");
+        PoseClip back; CHECK(loadPoseFile(pf, back) && back.frames.size() == 5 && std::fabs(back.fps - 10.f) < 1e-3f && !back.frames[4].valid, "read pose file");
+
+        v.proj.fps = 20;
+        std::string err;
+        int n = v.applyPoseToR6(ch, back, 1, &err, 1.f);
+        CHECK(n == 4, "keys from poses: %d (%s)", n, err.c_str());
+        o = v.find(ch);
+        // кадры: поза i стоит на кадре 1 + 2*i
+        v.evaluate(1); Vec3 e0 = armDir(rb.armL);
+        CHECK(e0.y < -0.95f, "frame 1 arm down: %f", e0.y);
+        v.evaluate(3);
+        Vec3 L = armDir(rb.armL), R = armDir(rb.armR);
+        CHECK(L.y > 0.93f, "left arm raised up: (%f %f %f)", L.x, L.y, L.z);
+        CHECK(R.x < -0.9f && std::fabs(R.y) < 0.2f, "right arm out to the side: (%f %f %f)", R.x, R.y, R.z);
+        v.evaluate(5);
+        Vec3 fw = normalize(transformDir(o->world * o->fit * o->anim->world[(size_t)rb.torso], {0, 0, 1}));
+        CHECK(std::fabs(std::fabs(fw.x) - 1.f) < 0.05f, "torso turned 90 deg: (%f %f %f)", fw.x, fw.y, fw.z);
+        Vec3 dd = armDir(rb.armL);
+        CHECK(dd.y < -0.95f, "arm still down after turn: %f", dd.y);
+        v.evaluate(7);
+        Vec3 hip = transformPoint(o->world * o->fit * o->anim->world[(size_t)rb.torso], {0, 0, 0});
+        CHECK(hip.y < 3 * kR6Stud - 0.03f, "squat lowers the body: %f", hip.y);
+        // сохранение проекта
+        std::string js = v.saveProject();
+        Scene w; CHECK(w.loadProject(js, nullptr), "reload R6 project");
+        Object* wo = w.find(ch);
+        CHECK(wo && !wo->boneTracks.empty() && findR6Bones(*w.models[(size_t)wo->model].model).ok(), "R6 bone keys survive save/load");
+        // нет R6 -> понятная ошибка
+        int cube2 = v.addPrimitive("cube");
+        std::string e2;
+        CHECK(v.applyPoseToR6(cube2, back, 1, &e2) == 0 && !e2.empty(), "non-R6 refused: %s", e2.c_str());
+        // нет плеч -> ключей нет
+        PoseClip bad; bad.fps = 10; PoseFrame z; z.valid = true; bad.frames.push_back(z);
+        CHECK(v.applyPoseToR6(ch, bad, 1, &e2) == 0, "no landmarks visible");
+        // мусор в файле
+        { std::ofstream g("/tmp/prism_bad.ppse", std::ios::binary); g << "PPSE\1\0\0\0"; }
+        PoseClip junk; CHECK(!loadPoseFile("/tmp/prism_bad.ppse", junk), "truncated pose file refused");
     }
 
     // --- выбор лучом ---

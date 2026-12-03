@@ -11,6 +11,8 @@
 #include "math3d.h"
 #include "model.h"
 #include "particles.h"
+#include "r6.h"
+#include "video.h"
 
 namespace eng {
 
@@ -115,6 +117,19 @@ struct ClothRt {
     ~ClothRt() { for (auto& m : meshes) m.release(); }
 };
 
+// Видео на экране (телевизор, видео-панель). Кадры лежат в пакете .pvid в папке приложения.
+struct VideoSettings {
+    std::string path;     // пакет кадров; пусто - видео не выбрано
+    std::string label;    // имя исходного файла для показа
+    int start = 1;        // кадр анимации, с которого идёт видео (до него экран выключен)
+    bool loop = true;
+    float speed = 1.f;
+    int fx = 1;           // VideoFx: экранный эффект
+    float fxAmount = 0.7f;
+    float glow = 1.6f;    // яркость свечения экрана
+    bool spill = true;    // экран подсвечивает комнату цветом картинки
+};
+
 struct Object {
     int id = 0;
     std::string name;
@@ -136,6 +151,10 @@ struct Object {
     bool castShadow = true;
     bool glass = false;         // стекло: прозрачное, с отражениями; цвет — оттенок
     float glassAlpha = 0.16f;   // прозрачность стекла (0 — почти невидимое)
+    VideoSettings video;        // у телевизора / видео-экрана
+    float videoAvg[3] = {0, 0, 0};  // средний цвет кадра (для подсветки); не сохраняется
+    float videoOn = 0.f;        // экран включён на этом кадре
+    long long videoSig = -2;    // что сейчас залито в текстуру
 
     // Light
     LightKind light = LightKind::Point;
@@ -174,6 +193,11 @@ struct Object {
     float fxAcc[3] = {0, 0, 0};
 };
 
+// Погода: сила (0..1) можно менять по ключам, например дождь начинается на 30-м кадре.
+enum class Weather { None = 0, Rain = 1, Snow = 2, Fog = 3, Storm = 4, Sand = 5 };
+struct WeatherKey { int frame = 1; float amount = 1.f; };
+struct TodKey { int frame = 1; float hours = 12.f; };  // время суток, часы; между ключами время идёт вперёд (18 -> 6 через ночь)
+
 struct RenderSettings {
     float exposure = 0.f;  // EV
     float contrast = 1.05f, saturation = 1.08f;
@@ -187,7 +211,12 @@ struct RenderSettings {
     int shadowRes = 2048;
     float skyBrightness = 0.6f;
     bool todOn = false;      // небо и свет по времени суток
-    float tod = 12.f;        // время суток, часы 0..24
+    float tod = 12.f;        // время суток, часы 0..24 (значение без ключей)
+    std::vector<TodKey> todKeys;
+    int weather = 0;         // Weather
+    float weatherAmount = 0.7f, weatherWind = 3.f;  // сила 0..1; ветер, м/с (направление - по оси X)
+    std::vector<WeatherKey> weatherKeys;
+    float todNow = 12.f, weatherNow = 0.f;  // значения на текущем кадре (не сохраняются)
     float skyTop[3] = {0.22f, 0.42f, 0.85f};
     float skyHorizon[3] = {0.78f, 0.84f, 0.92f};
     float skyGround[3] = {0.20f, 0.19f, 0.18f};
@@ -233,20 +262,26 @@ public:
     void clear();         // новая сцена: солнце + камера
     void initDefault();
     int addModel(std::unique_ptr<Model> m, const std::string& source, const std::string& name);
-    int addPrimitive(const std::string& kind);  // cube, sphere, plane, cylinder, cone
+    int addPrimitive(const std::string& kind);  // cube, sphere, plane, cylinder, cone, r6
+    // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
+    int applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err = nullptr, float follow = 0.8f);  // follow 1 = без сглаживания
     static std::unique_ptr<Model> primitiveModel(const std::string& kind, std::string* title = nullptr);
     void setWorld(int id, const Mat4& W);       // положение в мире (с учётом родителя), с ключами
     int addLight(LightKind k);
     int addCamera();
     int addEffect(FxKind k);
     int addGlass();
+    int addVideoScreen(bool tv);  // телевизор или тонкая видео-панель
+    bool setVideo(int id, const std::string& packPath, const std::string& label, std::string* err = nullptr);
+    void updateVideos(float frame);  // кадр видео и экранный эффект на текущем кадре
     bool glassPane(const Object& e, Vec3& c, Vec3& u, Vec3& v, Vec3& n, float& hu, float& hv) const;
     int duplicate(int id);
     void remove(int id);
     void rename(int id, const std::string& name);
 
     // ---- вычисление кадра ----
-    void evaluate(float frame);  // положения, позы скелетов, видимость
+    void evaluate(float frame);
+    void evalEnvironment(float frame);  // время суток и сила погоды на кадре  // положения, позы скелетов, видимость
     float frame() const { return frame_; }
     const Mat4& modelMatrix(const Object& o, Mat4& tmp) const { tmp = o.world * o.fit; return tmp; }
 
@@ -256,7 +291,10 @@ public:
     bool hasKeyAt(const Object& o, int frame) const;
     void setLocal(int id, Vec3 t, Vec3 r, Vec3 s);  // правка с авто-ключом; для прицеплённых - смещение относительно родителя
     void localTRS(const Object& o, Vec3& t, Vec3& r, Vec3& s) const;  // то, что показывается в панели
-    bool attach(int child, int parent, int node, int frame, bool snap = false);  // snap: в точку кости, поворот и размер прежние
+    // snap: в точку кости, поворот и размер прежние. activeFrom < frame: прицеп действует уже с этого кадра (с тем же смещением),
+    // как будто предмет с самого начала в руке.
+    bool attach(int child, int parent, int node, int frame, bool snap = false, int activeFrom = -1);
+    bool attachPointWorld(const Object& o, Vec3& p) const;  // точка прицепления на текущем кадре (если прицеплен)
     bool detach(int child, int frame);
     bool isAttached(const Object& o, float frame) const;
     const ParentKey* activeParent(const Object& o, float frame) const;
@@ -366,6 +404,7 @@ private:
     float frame_ = 1.f;
     int nextId_ = 1;
     Particles fx_;
+    std::map<std::string, std::unique_ptr<VideoPack>> packs_;
     int simFrame_ = -1000000;
     std::vector<std::string> undo_, redo_;
 };

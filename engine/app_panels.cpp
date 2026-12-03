@@ -390,6 +390,16 @@ void App::panelSimExtras(Object& o) {
                 Rect seg = row(40);
                 int k = ui.segmented(seg, {"Закреплён верх", "Закреплён низ"}, cl.pinSide);
                 if (k >= 0 && k != cl.pinSide) { beginEdit(); cl.pinSide = k; refresh(); editStarted_ = false; }
+                {
+                    Rect pr = row(40);
+                    struct P { float st, sh, dm; };
+                    static const P pre[3] = {{0.55f, 0.04f, 0.04f}, {0.8f, 0.12f, 0.05f}, {1.f, 0.3f, 0.08f}};
+                    int cur = -1;
+                    for (int i = 0; i < 3; i++)
+                        if (std::fabs(cl.stiffness - pre[i].st) < 0.02f && std::fabs(cl.shape - pre[i].sh) < 0.02f) cur = i;
+                    int k = ui.segmented(pr, {"Лёгкая", "Обычная", "Плотная"}, cur);
+                    if (k >= 0) { beginEdit(); cl.stiffness = pre[k].st; cl.shape = pre[k].sh; cl.damping = pre[k].dm; refresh(); editStarted_ = false; }
+                }
                 propSim(o, "Закреплённая доля", [](Object& x) -> float& { return x.cloth.pin; }, 0.f, 0.8f, "%.2f", 0);
                 propSim(o, "Жёсткость ткани", [](Object& x) -> float& { return x.cloth.stiffness; }, 0.1f, 1.f, "%.2f", 0);
                 propSim(o, "Возврат к форме", [](Object& x) -> float& { return x.cloth.shape; }, 0.f, 1.f, "%.2f", 0);

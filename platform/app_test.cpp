@@ -172,8 +172,8 @@ int main(int argc, char** argv) {
     app.addItem(1);
     int cube = sc.selected;
     CHECK(cube != mid && cube > 0, "cube added");
-    CHECK(reveal("Прицепить к…"), "reveal attach button");
-    tapW("Прицепить к…");
+    CHECK(reveal("Прицепить к кости…"), "reveal attach button");
+    tapW("Прицепить к кости…");
     CHECK(app.modalOpen(), "attach list open");
     shot("04_attach_list");
     tapW("item:test_skinned");
@@ -181,16 +181,23 @@ int main(int argc, char** argv) {
     shot("05_bone_list");
     {
         int k = 0;
-        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:кость", 0) == 0) { k++; }
+        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:Кость", 0) == 0) { k++; }
         CHECK(k >= 1, "bones listed: %d", k);
         Rect lastBone; std::string lastName;
-        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:кость", 0) == 0) { lastBone = kv.second; lastName = kv.first; }
+        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:Кость", 0) == 0) { lastBone = kv.second; lastName = kv.first; }
         printf("bones: last=%s\n", lastName.c_str());
         tap(lastBone.cx(), lastBone.cy());
     }
     CHECK(app.modalOpen(), "snap choice open");
-    tapW("item:Поставить в точку кости / объекта");
+    tapW("item:Поставить точно в точку кости");
+    if (app.modalOpen()) {  // выбор «с какого кадра»: с начала анимации
+        Rect wr; bool have = false;
+        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:С начала анимации", 0) == 0) { wr = kv.second; have = true; }
+        CHECK(have, "when-choice has 'from start'");
+        if (have) tap(wr.cx(), wr.cy());
+    }
     CHECK(!app.modalOpen(), "attach done");
+    CHECK(sc.isAttached(*sc.find(cube), (float)sc.proj.frameStart), "attached from the start frame");
     CHECK(sc.isAttached(*sc.find(cube), (float)app.frameNow()), "cube attached");
     shot("06_attached");
     // двигаем кадр: куб должен следовать за костью
@@ -245,6 +252,58 @@ int main(int argc, char** argv) {
         app.touch(2, 2, tl.x + tl.w * 0.85f, yy); app.touch(2, 1, tl.x + tl.w * 0.15f, yy); run(4);
         CHECK(app.tlZoomNow() > 1.5f, "pinch zoom in: %f", app.tlZoomNow());
         shot("07c_timeline_zoom");
+    }
+
+    // --- видео на телевизоре и перенос движений на R6 (выбор файла подменён)
+    {
+        std::string pendingRes;
+        int pickedPurpose = -1;
+        app.plat.pickVideo = [&](int p) { pickedPurpose = p; };
+        app.plat.takeVideoResult = [&]() { std::string r; r.swap(pendingRes); return r; };
+        std::vector<Image> frs;
+        for (int i = 0; i < 6; i++) { Image im; im.w = 16; im.h = 9; im.rgba.assign(16 * 9 * 4, 255); for (int p = 0; p < 16 * 9; p++) im.rgba[(size_t)p * 4] = (uint8_t)(i * 40); frs.push_back(im); }
+        CHECK(writeVideoPackRaw(out + "/t.pvid", frs, 6.f), "pack written");
+        app.addItem(21);
+        int tv = sc.selected;
+        CHECK(tv > 0 && sc.find(tv)->video.path.empty(), "tv added, no video yet");
+        app.setTab(Tab::Object); run(3);
+        CHECK(reveal("Выбрать видео…"), "reveal pick video button");
+        tapW("Выбрать видео…");
+        CHECK(pickedPurpose == 0, "video picker asked for screen: %d", pickedPurpose);
+        pendingRes = "prog\t0\t40\tКадр 3 из 6\n"; run(30);
+        CHECK(app.modalOpen() && app.modal().kind == Modal::Progress, "progress shown while Java works");
+        pendingRes = "ok\t0\t" + out + "/t.pvid\tclip.mp4\n"; run(30);
+        CHECK(!app.modalOpen(), "progress closed after result");
+        CHECK(sc.find(tv)->video.path == out + "/t.pvid" && sc.find(tv)->video.label == "clip.mp4", "video attached to the tv");
+        shot("10_tv");
+        pendingRes = "err\t0\tНе удалось разобрать видео\n"; run(30);
+        // R6
+        app.addItem(23);
+        int ch = sc.selected;
+        CHECK(ch > 0 && findR6Bones(*sc.models[(size_t)sc.find(ch)->model].model).ok(), "R6 added");
+        app.setTab(Tab::Object); run(3);
+        std::string lbl = "Перенести движения с видео… (с кадра " + std::to_string(app.frameNow()) + ")";
+        CHECK(reveal(lbl), "reveal pose button");
+        tapW(lbl);
+        CHECK(pickedPurpose == 1, "video picker asked for pose: %d", pickedPurpose);
+        PoseClip pc; pc.fps = 10;
+        for (int i = 0; i < 5; i++) {
+            PoseFrame f; f.valid = true;
+            auto P = [&](int k, float x, float y, float z) { f.lm[k].x = x; f.lm[k].y = y; f.lm[k].z = z; f.lm[k].vis = 1.f; };
+            P(P_HIP_L, 0.1f, 0, 0); P(P_HIP_R, -0.1f, 0, 0); P(P_SH_L, 0.18f, -0.5f, 0); P(P_SH_R, -0.18f, -0.5f, 0);
+            P(P_KN_L, 0.1f, 0.45f, 0); P(P_KN_R, -0.1f, 0.45f, 0); P(P_AN_L, 0.1f, 0.9f, 0); P(P_AN_R, -0.1f, 0.9f, 0);
+            P(P_EL_L, 0.18f, -0.5f - 0.05f * i, 0); P(P_WR_L, 0.18f, -0.5f - 0.1f * i, 0); P(P_EL_R, -0.2f, -0.2f, 0); P(P_WR_R, -0.2f, 0.05f, 0);
+            P(P_EAR_L, 0.08f, -0.68f, 0); P(P_EAR_R, -0.08f, -0.68f, 0); P(P_NOSE, 0, -0.67f, -0.1f);
+            pc.frames.push_back(f);
+        }
+        CHECK(writePoseFile(out + "/t.ppse", pc), "pose file written");
+        pendingRes = "ok\t1\t" + out + "/t.ppse\tdance.mp4\n"; run(30);
+        CHECK(!sc.find(ch)->boneTracks.empty(), "bone keys placed on R6");
+        shot("11_r6");
+        // чужой файл вместо поз -> понятное сообщение, без падения
+        { FILE* g = fopen((out + "/bad.ppse").c_str(), "wb"); fputs("junk", g); fclose(g); }
+        pendingRes = "ok\t1\t" + out + "/bad.ppse\tbad.mp4\n"; run(30);
+        CHECK(!app.modalOpen(), "bad pose file handled");
     }
 
     CHECK(!app.atHome(), "still in editor before: // --- огонь и вспышка");
