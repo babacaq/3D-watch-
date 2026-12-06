@@ -34,9 +34,9 @@ struct Host {
     float density = 2.7f;
     JNIEnv* env = nullptr;
     jmethodID midOpen = nullptr, midTake = nullptr, midSavePng = nullptr, midSaveFile = nullptr, midToast = nullptr;
-    jmethodID midVBegin = nullptr, midVFrame = nullptr, midVEnd = nullptr, midVCancel = nullptr;
+    jmethodID midVBegin = nullptr, midVFrame = nullptr, midVEnd = nullptr, midVCancel = nullptr, midVAudio = nullptr;
     jmethodID midPickDir = nullptr, midResetDir = nullptr, midDirName = nullptr;
-    jmethodID midPickVideo = nullptr, midTakeVideo = nullptr;
+    jmethodID midPickMedia = nullptr, midTakeMedia = nullptr;
     std::string dirName;       // кэш названия папки экспорта
     double dirNameAt = -10;    // когда обновляли кэш (сек)
 };
@@ -66,6 +66,7 @@ bool attachJni(Host& a) {
     a.midVBegin = a.env->GetMethodID(cls, "videoBegin", "(IIIILjava/lang/String;)Z");
     a.midVFrame = a.env->GetMethodID(cls, "videoFrame", "(Ljava/nio/ByteBuffer;III)Z");
     a.midVEnd = a.env->GetMethodID(cls, "videoEnd", "()Z");
+    a.midVAudio = a.env->GetMethodID(cls, "videoAudio", "(Ljava/lang/String;)V");
     a.midVCancel = a.env->GetMethodID(cls, "videoCancel", "()V");
     jmethodID midVer = a.env->GetMethodID(cls, "appVersion", "()Ljava/lang/String;");
     if (midVer) {
@@ -75,8 +76,8 @@ bool attachJni(Host& a) {
     a.midPickDir = a.env->GetMethodID(cls, "pickExportDir", "()V");
     a.midResetDir = a.env->GetMethodID(cls, "resetExportDir", "()V");
     a.midDirName = a.env->GetMethodID(cls, "exportDirName", "()Ljava/lang/String;");
-    a.midPickVideo = a.env->GetMethodID(cls, "pickVideo", "(I)V");
-    a.midTakeVideo = a.env->GetMethodID(cls, "takeVideoResult", "()Ljava/lang/String;");
+    a.midPickMedia = a.env->GetMethodID(cls, "pickMedia", "(I)V");
+    a.midTakeMedia = a.env->GetMethodID(cls, "takeMediaResult", "()Ljava/lang/String;");
     a.env->DeleteLocalRef(cls);
     if (clearExc(a.env)) return false;
     return true;
@@ -143,14 +144,14 @@ void setupPlatform(Host& a) {
         }
         return h->dirName;
     };
-    p.pickVideo = [h](int purpose) {
-        if (!h->env || !h->midPickVideo) return;
-        h->env->CallVoidMethod(h->app->activity->clazz, h->midPickVideo, (jint)purpose);
+    p.pickMedia = [h](int purpose) {
+        if (!h->env || !h->midPickMedia) return;
+        h->env->CallVoidMethod(h->app->activity->clazz, h->midPickMedia, (jint)purpose);
         clearExc(h->env);
     };
-    p.takeVideoResult = [h]() -> std::string {
-        if (!h->env || !h->midTakeVideo) return std::string();
-        jstring js = (jstring)h->env->CallObjectMethod(h->app->activity->clazz, h->midTakeVideo);
+    p.takeMediaResult = [h]() -> std::string {
+        if (!h->env || !h->midTakeMedia) return std::string();
+        jstring js = (jstring)h->env->CallObjectMethod(h->app->activity->clazz, h->midTakeMedia);
         if (clearExc(h->env) || !js) return std::string();
         std::string r = jstr(h->env, js);
         h->env->DeleteLocalRef(js);
@@ -174,6 +175,13 @@ void setupPlatform(Host& a) {
         if (!h->env || !h->midVEnd) return false;
         jboolean ok = h->env->CallBooleanMethod(h->app->activity->clazz, h->midVEnd);
         return !clearExc(h->env) && ok;
+    };
+    p.videoAudio = [h](const std::string& path) {
+        if (!h->env || !h->midVAudio) return;
+        jstring jn = h->env->NewStringUTF(path.c_str());
+        h->env->CallVoidMethod(h->app->activity->clazz, h->midVAudio, jn);
+        h->env->DeleteLocalRef(jn);
+        clearExc(h->env);
     };
     p.videoCancel = [h]() {
         if (!h->env || !h->midVCancel) return;
@@ -286,7 +294,7 @@ void handleCmd(android_app* app, int32_t cmd) {
         case APP_CMD_TERM_WINDOW: onWindowLost(a); break;
         case APP_CMD_GAINED_FOCUS: a.focused = true; break;
         case APP_CMD_LOST_FOCUS: a.focused = false; break;
-        case APP_CMD_PAUSE: if (a.glOk) a.papp.onPause(); break;
+        case APP_CMD_PAUSE: if (a.glOk) { a.papp.stopAudio(); a.papp.onPause(); } break;
         default: break;
     }
 }

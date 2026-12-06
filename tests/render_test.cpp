@@ -200,6 +200,72 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
         std::vector<uint8_t> rp;
         if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/r6.ppm", rp, 540, 960, false);
     }
+    if (getenv("ALLEN")) {  // чужой персонаж с костями R6 (путь в ALLEN): несколько поз
+        std::string path = getenv("ALLEN");
+        std::vector<uint8_t> data;
+        { FILE* fp = fopen(path.c_str(), "rb"); if (!fp) { fprintf(stderr, "no file\n"); return 1; } fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET); data.resize((size_t)n); if (fread(data.data(), 1, (size_t)n, fp) != (size_t)n) return 1; fclose(fp); }
+        std::string e;
+        auto mdl = importModel("char.gltf", data.data(), data.size(), nullptr, &e);
+        if (!mdl) { fprintf(stderr, "import: %s\n", e.c_str()); return 1; }
+        int ch = sc.addModel(std::move(mdl), "char.gltf", "char");
+        for (auto& m : sc.models) if (m.model && !m.model->uploaded) m.model->upload();
+        sc.find(ch)->t = {1.0f, 0.f, 1.8f};
+        R6Bones rb = findR6Bones(*sc.models[(size_t)sc.find(ch)->model].model);
+        fprintf(stderr, "allen bones ok=%d root=%d torso=%d chest=%d head=%d\n", (int)rb.ok(), rb.root, rb.torso, rb.chest, rb.head);
+        auto mk = [&](int variant) {
+            PoseFrame f; f.valid = true;
+            auto P = [&](int i, float x, float y, float z) { f.lm[i].x = x; f.lm[i].y = y; f.lm[i].z = z; f.lm[i].vis = 1.f; };
+            P(P_HIP_L, 0.1f, 0, 0); P(P_HIP_R, -0.1f, 0, 0); P(P_SH_L, 0.18f, -0.5f, 0); P(P_SH_R, -0.18f, -0.5f, 0);
+            P(P_KN_L, 0.1f, 0.45f, 0); P(P_KN_R, -0.1f, 0.45f, 0); P(P_AN_L, 0.1f, 0.9f, 0); P(P_AN_R, -0.1f, 0.9f, 0);
+            P(P_EL_L, 0.2f, -0.2f, 0); P(P_WR_L, 0.2f, 0.05f, 0); P(P_EL_R, -0.2f, -0.2f, 0); P(P_WR_R, -0.2f, 0.05f, 0);
+            P(P_EAR_L, 0.08f, -0.68f, 0); P(P_EAR_R, -0.08f, -0.68f, 0); P(P_NOSE, 0, -0.67f, -0.1f);
+            if (variant == 1) { P(P_EL_L, 0.18f, -0.75f, 0); P(P_WR_L, 0.18f, -1.0f, 0); P(P_EL_R, -0.43f, -0.5f, 0); P(P_WR_R, -0.68f, -0.5f, 0); }
+            if (variant == 2) { P(P_EL_L, 0.2f, -0.5f, -0.25f); P(P_WR_L, 0.2f, -0.5f, -0.5f); P(P_KN_R, -0.1f, 0.4f, -0.3f); P(P_AN_R, -0.1f, 0.75f, -0.35f); }
+            return f;
+        };
+        for (int var = 0; var < 3; var++) {
+            PoseClip pc; pc.fps = 30; pc.frames.push_back(mk(var));
+            std::string err;
+            if (!sc.applyPoseToR6(ch, pc, 1, &err)) fprintf(stderr, "ALLEN: %s\n", err.c_str());
+            sc.evaluate(1.f);
+            std::vector<uint8_t> rp;
+            if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/allen" + std::to_string(var) + ".ppm", rp, 540, 960, false);
+        }
+        if (getenv("BLOOD")) {  // кровь на одежде: прогресс 0..1 и смена текстуры по ключам
+            Object* co = sc.find(ch);
+            PoseClip idle; idle.fps = 30; idle.frames.push_back(mk(0));
+            sc.applyPoseToR6(ch, idle, 1, nullptr);
+            const float ps[] = {0.f, 0.25f, 0.5f, 0.8f, 1.f};
+            for (int k = 0; k < 5; k++) {
+                co->bloodKeys.clear();
+                co->blood.progress = ps[k];
+                sc.evaluate(1.f);
+                std::vector<uint8_t> rp;
+                if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/blood" + std::to_string(k) + ".ppm", rp, 540, 960, false);
+            }
+            if (getenv("MASK")) {
+                co->blood.maskPath = getenv("MASK"); co->blood.progress = 0.6f; sc.evaluate(1.f);
+                std::vector<uint8_t> rp;
+                if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/blood_mask.ppm", rp, 540, 960, false);
+                co->blood.maskPath.clear();
+            }
+            if (getenv("SWAP")) {
+                co->blood.progress = 0.f;
+                co->swapTex = -1;
+                for (auto& mm : sc.models[(size_t)co->model].model->meshes) if (mm.texture >= 0) { co->swapTex = mm.texture; break; }
+                co->texSlots.push_back(getenv("SWAP"));
+                TexKey a; a.frame = 1; a.slot = 0; TexKey b2; b2.frame = 20; b2.slot = 1;
+                co->texKeys = {a, b2};
+                co->bloodKeys = {ScalarKey{1, 0.f, 1}, ScalarKey{40, 1.f, 1}};
+                for (float fr : {10.f, 30.f}) {
+                    sc.evaluate(fr);
+                    std::vector<uint8_t> rp;
+                    if (rd.renderStill(sc, v, 540, 960, 4, rp)) savePPM(out + "/swap_f" + std::to_string((int)fr) + ".ppm", rp, 540, 960, false);
+                }
+                fprintf(stderr, "swapTex=%d now(f30)=%d blood(f30)=%f\n", co->swapTex, co->texNow, co->bloodNow);
+            }
+        }
+    }
     if (getenv("FX")) {
         // кадры эффектов: вспышки, взрывы разной силы, кровь
         struct Shot { const char* name; FxKind k; int variant; float power; int frame; float rate; };

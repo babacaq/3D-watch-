@@ -6,8 +6,11 @@
 
 #include "glb_export.h"
 #include "importer.h"
+#include "geometry.h"
 #include "r6.h"
 #include "scene.h"
+#include "projpack.h"
+#include <sys/stat.h>
 
 using namespace eng;
 static int fails = 0;
@@ -797,7 +800,9 @@ int main(int argc, char** argv) {
         PoseFrame miss; miss.valid = false; clip.frames.push_back(miss);  // кадр 4: человека нет
         std::string pf = "/tmp/prism_test.ppse";
         CHECK(writePoseFile(pf, clip), "write pose file");
-        PoseClip back; CHECK(loadPoseFile(pf, back) && back.frames.size() == 5 && std::fabs(back.fps - 10.f) < 1e-3f && !back.frames[4].valid, "read pose file");
+        PoseSet ps; CHECK(loadPoseFile(pf, ps) && ps.count() == 1, "read pose file");
+        PoseClip back = ps.clip(0);
+        CHECK(back.frames.size() == 5 && std::fabs(back.fps - 10.f) < 1e-3f && !back.frames[4].valid, "pose clip shape");
 
         v.proj.fps = 20;
         std::string err;
@@ -833,13 +838,265 @@ int main(int argc, char** argv) {
         CHECK(v.applyPoseToR6(ch, bad, 1, &e2) == 0, "no landmarks visible");
         // мусор в файле
         { std::ofstream g("/tmp/prism_bad.ppse", std::ios::binary); g << "PPSE\1\0\0\0"; }
-        PoseClip junk; CHECK(!loadPoseFile("/tmp/prism_bad.ppse", junk), "truncated pose file refused");
+        PoseSet junk; CHECK(!loadPoseFile("/tmp/prism_bad.ppse", junk), "truncated pose file refused");
+    }
+
+    // --- чужая модель с костями R6 и развёрнутыми на 180 градусов узлами (экспорт Roblox) ---
+    {
+        auto m = std::make_unique<Model>();
+        auto add = [&](const char* n, int p, Vec3 t, Quat r) { Node nd; nd.name = n; nd.parent = p; nd.t = t; nd.r = r; m->nodes.push_back(nd); return (int)m->nodes.size() - 1; };
+        const Quat flip(0, 1, 0, 0);
+        int root = add("Allen_bella1", -1, {0, 3.036f, 0}, flip);
+        int torso = add("torso", root, {0, 0.822f, 0}, flip);
+        int waist = add("waist", torso, {0, -1.85f, 0}, flip);
+        int head = add("head", waist, {0, 2.028f, 0}, Quat());
+        int armL = add("left arm", waist, {1.2f, 1.85f, 0}, Quat());
+        int handL = add("left hand", armL, {0, -1.85f, 0}, flip);
+        int armR = add("right arm", waist, {-1.2f, 1.85f, 0}, Quat());
+        int handR = add("right hand", armR, {0, -1.85f, 0}, flip);
+        int legR = add("right leg", torso, {0.65f, -2.f, 0}, Quat());
+        int toeR = add("right toe", legR, {0, -1.85f, 0}, flip);
+        int legL = add("left leg", torso, {-0.65f, -2.f, 0}, Quat());
+        int toeL = add("None", legL, {0, -1.85f, 0}, flip);
+        (void)head; (void)handR; (void)toeR; (void)toeL;
+        int body = add("Player1Mtl", waist, {0, -104.f, 0}, flip);
+        MeshData md; addBox(md, {0, 100.f, 0}, {1, 1, 0.5f}, Color(0.5f, 0.5f, 0.5f, 1), -1);
+        m->meshes.push_back(std::move(md));
+        m->nodes[(size_t)body].meshes.push_back(0);
+        m->finalize();
+        Scene v;
+        int ch = v.addModel(std::move(m), "roblox.glb", "roblox");
+        Object* o = v.find(ch);
+        R6Bones rb = findR6Bones(*v.models[(size_t)o->model].model);
+        CHECK(rb.ok() && rb.root == root && rb.chest == waist && rb.torso == torso, "roblox bones: root %d chest %d", rb.root, rb.chest);
+        auto pos = [&](int n) { v.evaluate(v.frame()); return transformPoint(o->anim->world[(size_t)n], {0, 0, 0}); };
+        Vec3 a0 = pos(armL), h0 = pos(handL);
+        CHECK(h0.y < a0.y - 1.5f, "rest: hand below arm");
+        auto setp = [](PoseFrame& f, int i, float x, float y, float z) { f.lm[i].x = x; f.lm[i].y = y; f.lm[i].z = z; f.lm[i].vis = 1.f; };
+        PoseFrame f; f.valid = true;
+        setp(f, P_HIP_L, 0.1f, 0, 0); setp(f, P_HIP_R, -0.1f, 0, 0); setp(f, P_SH_L, 0.18f, -0.5f, 0); setp(f, P_SH_R, -0.18f, -0.5f, 0);
+        setp(f, P_KN_L, 0.1f, 0.45f, 0); setp(f, P_KN_R, -0.1f, 0.45f, 0); setp(f, P_AN_L, 0.1f, 0.9f, 0); setp(f, P_AN_R, -0.1f, 0.9f, 0);
+        setp(f, P_EL_L, 0.18f, -0.75f, 0); setp(f, P_WR_L, 0.18f, -1.0f, 0);          // левая рука вверх
+        setp(f, P_EL_R, -0.43f, -0.5f, 0); setp(f, P_WR_R, -0.68f, -0.5f, 0);          // правая в сторону
+        setp(f, P_EAR_L, 0.08f, -0.68f, 0); setp(f, P_EAR_R, -0.08f, -0.68f, 0); setp(f, P_NOSE, 0, -0.67f, -0.1f);
+        PoseClip pc; pc.fps = 30; pc.frames.push_back(f);
+        std::string err;
+        CHECK(v.applyPoseToR6(ch, pc, 1, &err, 1.f) == 1, "roblox retarget: %s", err.c_str());
+        v.evaluate(1);
+        Vec3 a1 = pos(armL), h1 = pos(handL), ar = pos(armR), hr = pos(handR);
+        Vec3 dl = normalize(h1 - a1), dr = normalize(hr - ar);
+        CHECK(dl.y > 0.95f, "roblox left arm up: (%f %f %f)", dl.x, dl.y, dl.z);
+        // правая рука персонажа в сторону от тела: «вправо» персонажа = от левой руки к правой
+        Vec3 side = normalize(ar - a1);
+        CHECK(std::fabs(dr.y) < 0.15f && dot(dr, side) > 0.95f, "roblox right arm out to its right: (%f %f %f)", dr.x, dr.y, dr.z);
+        // ноги остались внизу
+        Vec3 ll = normalize(pos(toeL) - pos(legL));
+        CHECK(ll.y < -0.99f, "legs still down: %f", ll.y);
+        // человек повернулся на 90 градусов: тело повернулось, левая рука всё ещё вверх
+        PoseClip pc2; pc2.fps = 30;
+        PoseFrame g = f;
+        for (int i = 0; i < kPoseLandmarks; i++) { float x = g.lm[i].x, z = g.lm[i].z; g.lm[i].x = z; g.lm[i].z = -x; }
+        pc2.frames.push_back(g);
+        CHECK(v.applyPoseToR6(ch, pc2, 1, &err, 1.f) == 1, "turn retarget");
+        v.evaluate(1);
+        Vec3 a2 = pos(armL), h2 = pos(handL);
+        CHECK(normalize(h2 - a2).y > 0.95f, "left arm up after body turn");
+        CHECK(std::fabs(normalize(pos(armR) - pos(armL)).y) < 0.05f && length(pos(armR) - pos(armL)) > 1.f, "shoulders stay level");
+    }
+
+    // --- кровь (bloodProgress) и смена текстуры по ключам ---
+    {
+        Scene v;
+        int id = v.addPrimitive("cube");
+        Object* o = v.find(id);
+        v.evaluate(1);
+        CHECK(o->bloodNow == 0.f, "no blood by default");
+        o->blood.progress = 0.3f; v.evaluate(1);
+        CHECK(std::fabs(o->bloodNow - 0.3f) < 1e-5f, "static progress used without keys");
+        o->bloodKeys = {ScalarKey{1, 0.f, 1}, ScalarKey{11, 1.f, 1}, ScalarKey{21, 0.4f, 0}};
+        v.evaluate(0); CHECK(o->bloodNow == 0.f, "before first key");
+        v.evaluate(6); CHECK(std::fabs(o->bloodNow - 0.5f) < 1e-4f, "smooth midpoint %f", o->bloodNow);
+        v.evaluate(11); CHECK(std::fabs(o->bloodNow - 1.f) < 1e-5f, "at key 2");
+        v.evaluate(16); CHECK(std::fabs(o->bloodNow - 0.7f) < 1e-3f, "linear segment %f", o->bloodNow);
+        v.evaluate(99); CHECK(std::fabs(o->bloodNow - 0.4f) < 1e-5f, "holds last key");
+        o->bloodKeys = {ScalarKey{1, 2.f, 1}}; v.evaluate(1); CHECK(o->bloodNow == 1.f, "progress clamped to 1");
+        o->bloodKeys = {ScalarKey{1, 0.f, 2}, ScalarKey{10, 1.f, 1}};
+        v.evaluate(9); CHECK(o->bloodNow == 0.f, "step ease holds until next key");
+        o->texSlots = {"/a/one.png", "/a/two.png"}; o->swapTex = 0;
+        o->texKeys = {TexKey{1, 0}, TexKey{10, 2}, TexKey{20, 1}};
+        v.evaluate(5); CHECK(o->texNow == 0, "slot at 5: %d", o->texNow);
+        v.evaluate(10); CHECK(o->texNow == 2, "slot at 10: %d", o->texNow);
+        v.evaluate(25); CHECK(o->texNow == 1, "slot at 25: %d", o->texNow);
+        o->texKeys = {TexKey{1, 7}}; v.evaluate(3); CHECK(o->texNow == 0, "bad slot ignored");
+        o->texKeys = {TexKey{1, 0}, TexKey{10, 2}, TexKey{20, 1}};
+        o->blood.maskPath = "/a/mask.png"; o->blood.target = 3; o->blood.scale = 5.f; o->blood.dry = 0.7f;
+        std::string js = v.saveProject();
+        Scene w; CHECK(w.loadProject(js, nullptr), "reload blood project");
+        Object* wo = w.find(id);
+        CHECK(wo && wo->bloodKeys.size() == 2 && wo->texSlots.size() == 2 && wo->texKeys.size() == 3 && wo->swapTex == 0 && wo->blood.maskPath == "/a/mask.png" && wo->blood.target == 3 && std::fabs(wo->blood.scale - 5.f) < 1e-5f && std::fabs(wo->blood.dry - 0.7f) < 1e-5f, "blood and texture keys survive save/load");
+        int dup = v.duplicate(id);
+        Object* d = v.find(dup);
+        CHECK(d && d->bloodKeys.size() == 2 && d->texSlots.size() == 2 && d->swapTex == 0, "duplicate keeps blood/tex data");
     }
 
     // --- выбор лучом ---
     sc.evaluate(1);
     int pk = sc.pick({10, 0.5f, 0}, {-1, 0, 0});
     printf("pick id=%d (cube=%d)\n", pk, cube);
+
+
+    // --- звук: дорожки, обрезка, разрез, проект, пространство, звук ТВ, динамическая реверберация ---
+    {
+        Scene a;
+        a.proj.fps = 24; a.proj.frameStart = 1; a.proj.frameEnd = 120;
+        {
+            WavWriter w; CHECK(w.open("scene_t_audio.wav"), "wav open");
+            std::vector<float> blk(2 * kAudioRate);
+            for (int i = 0; i < kAudioRate; i++) { float v = 0.4f * std::sin(6.2831853f * 440.f * i / kAudioRate); blk[(size_t)i * 2] = v; blk[(size_t)i * 2 + 1] = v; }
+            w.write(blk.data(), kAudioRate); w.write(blk.data(), kAudioRate);
+            w.close();
+        }
+        a.evaluate(13);
+        int sid = a.addSound("scene_t_audio.wav", "Тест");
+        SoundClip* c = a.findSound(sid);
+        CHECK(c && c->start == 13, "звук ставится на текущий кадр: %d", c ? c->start : -1);
+        CHECK(std::fabs(a.soundSeconds(*c) - 2.0) < 0.01, "длина клипа 2 с: %f", a.soundSeconds(*c));
+        c->trimIn = 0.5f; c->trimOut = 1.5f;
+        CHECK(std::fabs(a.soundSeconds(*c) - 1.0) < 0.01, "после обрезки 1 с");
+        MixState st; AudioListener lis;
+        a.buildMix(st, lis);
+        CHECK(st.src.size() == 1 && std::fabs(st.src[0].start - 0.5) < 1e-6 && std::fabs(st.src[0].period - 1.0) < 1e-3 && std::fabs(st.src[0].in - 0.5) < 1e-6, "микс: старт 0.5 с (кадр 13), кусок 1 с");
+        // разрез на кадре 25 (через 12 кадров = 0.5 с)
+        int sid2 = a.splitSound(sid, 25);
+        CHECK(sid2 > 0 && a.sounds.size() == 2, "разрез дал две дорожки");
+        if (sid2 > 0) {
+            const SoundClip* A = a.findSound(sid); const SoundClip* B = a.findSound(sid2);
+            CHECK(std::fabs(A->trimOut - 1.0f) < 1e-3 && B->start == 25 && std::fabs(B->trimIn - 1.0f) < 1e-3 && std::fabs(B->trimOut - 1.5f) < 1e-3, "границы половинок: %f %d %f", A->trimOut, B->start, B->trimIn);
+            CHECK(a.splitSound(sid, 13) == -1, "нельзя резать на самом краю");
+        }
+        // проект: сохранить и прочитать
+        a.reverb.on = true; a.reverb.dynamic = false; a.reverb.decay = 2.5f; a.reverb.wet = 0.5f; a.masterVolume = 0.8f;
+        a.findSound(sid)->fadeIn = 0.25f; a.findSound(sid)->volume = 0.7f; a.findSound(sid)->loop = false;
+        std::string js = a.toJson();
+        Scene b; std::string err;
+        CHECK(b.fromJson(js, &err), "fromJson: %s", err.c_str());
+        CHECK(b.sounds.size() == 2 && b.sounds[0].path == "scene_t_audio.wav" && std::fabs(b.sounds[0].fadeIn - 0.25f) < 1e-4 && std::fabs(b.sounds[0].volume - 0.7f) < 1e-4, "звуки сохраняются в проекте");
+        CHECK(b.reverb.on && !b.reverb.dynamic && std::fabs(b.reverb.decay - 2.5f) < 1e-4 && std::fabs(b.masterVolume - 0.8f) < 1e-4, "реверберация сохраняется");
+        int sid3 = b.addSound("scene_t_audio.wav", "x");
+        CHECK(sid3 != sid && sid3 != sid2, "новые id не повторяют старые: %d", sid3);
+        // отмена: звуки входят в историю правок
+        a.pushUndo();
+        a.removeSound(sid2);
+        CHECK(a.sounds.size() == 1, "удалили");
+        CHECK(a.undo() && a.sounds.size() == 2, "отмена возвращает звук");
+        // пространство: источник справа от слушателя
+        Scene d;
+        d.proj.fps = 24;
+        int cb = d.addPrimitive("cube");
+        d.evaluate(1); d.setLocal(cb, {6, 0.5f, -4}, {0, 0, 0}, {1, 1, 1}); d.evaluate(1);
+        int s4 = d.addSound("scene_t_audio.wav", "3D");
+        d.findSound(s4)->spatial = true; d.findSound(s4)->object = cb;
+        AudioListener l2; l2.pos = {0, 1.5f, 4}; l2.right = {1, 0, 0};
+        MixState s5; d.buildMix(s5, l2);
+        CHECK(s5.src.size() == 1 && s5.src[0].pan > 0.4f && s5.src[0].gain3d < 0.5f, "звук справа и тише: pan %f gain %f", s5.src.empty() ? 0 : s5.src[0].pan, s5.src.empty() ? 0 : s5.src[0].gain3d);
+        l2.right = {-1, 0, 0};
+        d.buildMix(s5, l2);
+        CHECK(s5.src[0].pan < -0.4f, "слушатель развёрнут: слева");
+        d.findSound(s4)->mute = true;
+        d.buildMix(s5, l2);
+        CHECK(s5.src.empty(), "выключенная дорожка не звучит");
+        // динамическая реверберация: большая сцена даёт более длинный хвост, чем маленькая
+        Scene small, big;
+        small.reverb.on = big.reverb.on = true;
+        int bx = big.addPrimitive("cube"); big.evaluate(1); big.setLocal(bx, {10, 0.5f, 10}, {0, 0, 0}, {1, 1, 1}); big.setLocal(bx, {10, 0.5f, 10}, {0, 0, 0}, {6, 6, 6}); big.evaluate(1);
+        float rs, ss, rb, sb; small.roomEstimate(rs, ss); big.roomEstimate(rb, sb);
+        CHECK(rb > rs && sb > ss && rs >= 0.3f && rb <= 5.f, "комната растёт со сценой: %f -> %f", rs, rb);
+        // звук телевизора: .wav рядом с пакетом кадров, старт вместе с видео
+        std::string pk = "scene_t_tv.pvid";
+        std::vector<Image> frs;
+        for (int i = 0; i < 10; i++) { Image im; im.w = 16; im.h = 9; im.rgba.assign(16 * 9 * 4, 200); frs.push_back(im); }
+        CHECK(writeVideoPackRaw(pk, frs, 10.f), "tv pack");
+        { std::ifstream in("scene_t_audio.wav", std::ios::binary); std::ofstream out(pk + ".wav", std::ios::binary); out << in.rdbuf(); }
+        Scene t; t.proj.fps = 24;
+        int tv = t.addVideoScreen(true);
+        std::string e2;
+        CHECK(t.setVideo(tv, pk, "tv.mp4", &e2), "setVideo: %s", e2.c_str());
+        t.find(tv)->video.start = 25; t.find(tv)->video.audioVol = 0.6f;
+        t.evaluate(1);
+        MixState s6; t.buildMix(s6, AudioListener());
+        CHECK(s6.src.size() == 1 && s6.src[0].id == -tv && std::fabs(s6.src[0].start - 1.0) < 1e-6 && std::fabs(s6.src[0].volume - 0.6f) < 1e-4, "звук ТВ идёт со старта видео");
+        t.find(tv)->video.audio = false;
+        t.buildMix(s6, AudioListener());
+        CHECK(s6.src.empty(), "звук ТВ можно выключить");
+        t.find(tv)->video.audio = true;
+        Scene t2; std::string e3;
+        t2.modelLoader = [](const std::string& src) { return src.rfind("prim:", 0) == 0 ? Scene::primitiveModel(src.substr(5)) : std::unique_ptr<Model>(); };
+        CHECK(t2.loadProject(t.saveProject(), &e3) && t2.find(tv) && t2.find(tv)->video.audioVol > 0.59f && t2.find(tv)->video.audio, "настройки звука ТВ сохраняются");
+        // итоговый микс вместе с реверберацией: без NaN и в пределах
+        MixState s7; t.reverb.on = true; t.buildMix(s7, AudioListener());
+        AudioMixer mx; std::vector<float> buf(2 * 4096); bool okm = true;
+        for (int blk = 0; blk < 40; blk++) { mx.render(s7, 1.0 + blk * 4096.0 / kAudioRate, 4096, buf.data()); for (float v : buf) if (!std::isfinite(v) || std::fabs(v) > 1.f) okm = false; }
+        CHECK(okm, "микс сцены конечен");
+        std::remove("scene_t_audio.wav"); std::remove(pk.c_str()); std::remove((pk + ".wav").c_str());
+    }
+
+
+    // --- проект одним файлом: модель с папкой, звук, видео со звуком -> ZIP -> новая папка -> загрузка
+    {
+        system("rm -rf pk_t && mkdir -p pk_t/models/m1 pk_t/audio pk_t/videos");
+        { std::ofstream f("pk_t/models/m1/a.gltf"); f << "{\"asset\":{\"version\":\"2.0\"}}"; std::ofstream b("pk_t/models/m1/a.bin", std::ios::binary); for (int i = 0; i < 3000; i++) b.put((char)(i * 7)); }
+        { WavWriter w; w.open("pk_t/audio/s.wav"); std::vector<float> blk(2 * kAudioRate, 0.1f); w.write(blk.data(), kAudioRate); w.close(); }
+        std::vector<Image> frs;
+        for (int i = 0; i < 4; i++) { Image im; im.w = 8; im.h = 8; im.rgba.assign(8 * 8 * 4, (uint8_t)(i * 50)); frs.push_back(im); }
+        CHECK(writeVideoPackRaw("pk_t/videos/v.pvid", frs, 8.f), "pack frames");
+        { std::ifstream in("pk_t/audio/s.wav", std::ios::binary); std::ofstream o("pk_t/videos/v.pvid.wav", std::ios::binary); o << in.rdbuf(); }
+        Scene a;
+        a.name = "Мой проект";
+        a.addModel(Scene::primitiveModel("cube"), "pk_t/models/m1/a.gltf", "куб");
+        a.addSound("pk_t/audio/s.wav", "звук");
+        int tv = a.addVideoScreen(true);
+        std::string e1;
+        CHECK(a.setVideo(tv, "pk_t/videos/v.pvid", "v.mp4", &e1), "tv video: %s", e1.c_str());
+        std::vector<uint8_t> zip;
+        std::string err;
+        CHECK(packProject(a, zip, &err), "pack: %s", err.c_str());
+        std::vector<PackFile> listed;
+        CHECK(zipRead(zip, listed, &err), "zip readable: %s", err.c_str());
+        bool hasBin = false, hasWavNext = false;
+        for (auto& f : listed) { if (f.name.find("a.bin") != std::string::npos && f.data.size() == 3000) hasBin = true; if (f.name.find("v.pvid.wav") != std::string::npos) hasWavNext = true; }
+        CHECK(hasBin && hasWavNext, "ZIP содержит папку модели и звук видео: %d %d", (int)hasBin, (int)hasWavNext);
+        std::string json, pname;
+        CHECK(unpackProject(zip, "pk_t/out", json, pname, &err), "unpack: %s", err.c_str());
+        CHECK(pname == "Мой проект", "имя из manifest: %s", pname.c_str());
+        CHECK(json.find("@pack") == std::string::npos && json.find("pk_t/out/") != std::string::npos, "метки заменены настоящими путями");
+        Scene b;
+        b.modelLoader = [](const std::string& src) { return src.rfind("prim:", 0) == 0 ? Scene::primitiveModel(src.substr(5)) : Scene::primitiveModel("cube"); };
+        CHECK(b.loadProject(json, &err), "load: %s", err.c_str());
+        CHECK(b.sounds.size() == 1 && b.sounds[0].path.find("pk_t/out/") == 0 && b.fileSeconds(b.sounds[0]) > 0.9, "звук доехал и читается");
+        bool vOk = false;
+        for (auto& op : b.objects) if (!op->video.path.empty()) { struct stat st; vOk = op->video.path.find("pk_t/out/") == 0 && stat((op->video.path + ".wav").c_str(), &st) == 0; }
+        CHECK(vOk, "видео и его звук рядом");
+        bool mOk = false;
+        for (auto& m : b.models) if (m.source.find("pk_t/out/") == 0) { struct stat st; mOk = stat((m.source.substr(0, m.source.rfind('/')) + "/a.bin").c_str(), &st) == 0; }
+        CHECK(mOk, "модель: папка с .bin на месте");
+        // повреждённый файл не роняет
+        std::vector<uint8_t> bad = zip;
+        bad[bad.size() / 2] ^= 0x5A; bad[bad.size() / 3] ^= 0xA5;
+        std::string e4, j2, n2;
+        bool r = unpackProject(bad, "pk_t/out2", j2, n2, &e4);
+        std::printf("повреждённый ZIP: %s (%s)\n", r ? "прочитан" : "отклонён", e4.c_str());
+        std::vector<uint8_t> junk(100, 7);
+        CHECK(!unpackProject(junk, "pk_t/out3", j2, n2, &e4), "мусор отвергается");
+        // вредные пути не выходят за папку
+        std::vector<PackFile> evil(2);
+        evil[0].name = "project.json"; evil[0].data = {'{', '}'};
+        evil[1].name = "assets/../../evil.txt"; evil[1].data = {'x'};
+        std::vector<uint8_t> ez; zipWrite(evil, ez);
+        unpackProject(ez, "pk_t/out4", j2, n2, &e4);
+        struct stat st4;
+        CHECK(stat("evil.txt", &st4) != 0 && stat("pk_t/evil.txt", &st4) != 0, "путь с .. отвергнут");
+        system("rm -rf pk_t");
+    }
 
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);
     return fails ? 1 : 0;

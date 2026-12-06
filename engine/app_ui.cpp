@@ -140,12 +140,13 @@ void App::confirm(const std::string& title, const std::string& msg, std::functio
 
 // ============================================================ меню
 void App::openMainMenu() {
-    pickList("PrismLab", {"Новый проект", "Импортировать модель…", "Настройки и темы…", "О PrismLab"},
+    pickList("PrismLab", {"Новый проект", "Импортировать модель…", "Открыть проект из файла…", "Настройки и темы…", "О PrismLab"},
              [this](int i) {
                  switch (i) {
                      case 0: newProject(); break;
                      case 1: if (plat.importModels) { newProject(); plat.importModels(); } else toast("Импорт недоступен"); break;
-                     case 2: openSettings(); break;
+                     case 2: openProjectFilePicker(); break;
+                     case 3: openSettings(); break;
                      default:
                          modal_ = Modal();
                          modal_.kind = Modal::Info;
@@ -154,7 +155,7 @@ void App::openMainMenu() {
                          break;
                  }
              },
-             {Icon::Plus, Icon::Model, Icon::Palette, Icon::Gear});
+             {Icon::Plus, Icon::Model, Icon::Folder, Icon::Palette, Icon::Gear});
 }
 
 void App::openAddMenu() { openLibrary(); }
@@ -261,16 +262,7 @@ void App::drawTopBar() {
     std::string nm = (scene.name.empty() || scene.name == "Untitled") ? "Без названия" : scene.name;
     Rect nr(nx, y, std::max(40 * S, nw), bs);
     g.textIn(nr, g.fit(nm, 16 * S, nr.w - 8 * S), 16 * S, theme::text, 1);
-    if (ui.button(nr, "", 3, 16)) {
-        editText("Имя проекта", nm == "Без названия" ? "Проект 1" : nm, [this](const std::string& s) {
-            std::string old = scene.name;
-            if (!old.empty() && old != "Untitled" && old != s) {
-                renameProject(old, s);
-                scene.name = s;
-            }
-            saveProjectAs(s);
-        });
-    }
+    if (ui.button(nr, "", 3, 16)) projectMenu();
 }
 
 bool App::boneScreenPos(const Object& o, int node, float& sx, float& sy) const {
@@ -549,7 +541,7 @@ void App::tlPaste(int frame) {
 
 void App::tlDuplicate() {
     if (tlSel_.empty()) { toast("Сначала выберите ключи"); return; }
-    int hi = -1 << 30;
+    int hi = -(1 << 30);
     for (const KeyRef& r : tlSel_) hi = std::max(hi, r.frame);
     tlCopy();
     tlPaste(hi + 1);
@@ -572,7 +564,7 @@ int App::tlMoveSel(int delta) {
     Object* o = scene.find(scene.selected);
     if (!o || tlSel_.empty() || delta == 0) return 0;
     int a = scene.proj.frameStart, b = scene.proj.frameEnd;
-    int lo = 1 << 30, hi = -1 << 30;
+    int lo = 1 << 30, hi = -(1 << 30);
     for (const KeyRef& r : tlSel_) { lo = std::min(lo, r.frame); hi = std::max(hi, r.frame); }
     delta = std::max(a - lo, std::min(b - hi, delta));
     if (delta == 0) return 0;
@@ -863,6 +855,16 @@ void App::drawTimeline() {
         }
         if (sel->type == ObjType::Effect) { TLRow fr; fr.kind = 3; fr.name = "Эффект"; rows.push_back(fr); }
     }
+    if (sel && sel->type == ObjType::Model && !sel->bloodKeys.empty()) {
+        TLRow br; br.kind = 7; br.name = "Кровь";
+        for (auto& k : sel->bloodKeys) br.fr.push_back(k.frame);
+        rows.push_back(br);
+    }
+    if (sel && sel->type == ObjType::Model && !sel->texKeys.empty()) {
+        TLRow xr; xr.kind = 8; xr.name = "Текстура";
+        for (auto& k : sel->texKeys) xr.fr.push_back(k.frame);
+        rows.push_back(xr);
+    }
     if (scene.render.todOn && !scene.render.todKeys.empty()) {
         TLRow tr; tr.kind = 5; tr.name = "Время суток";
         for (auto& k : scene.render.todKeys) tr.fr.push_back(k.frame);
@@ -873,6 +875,7 @@ void App::drawTimeline() {
         for (auto& k : scene.render.weatherKeys) wr.fr.push_back(k.frame);
         rows.push_back(wr);
     }
+    for (const SoundClip& sk : scene.sounds) { TLRow ar; ar.kind = 9; ar.node = sk.id; ar.name = "Звук: " + sk.name; rows.push_back(ar); }
     float contentH = rows.size() * rowH;
     g.rect(rowsView, theme::widget.alpha(0.45f), 6 * S);
     ui.beginScroll(rowsView, scrollTL_, contentH);
@@ -885,6 +888,8 @@ void App::drawTimeline() {
     };
     if (rows.empty()) g.textIn(rowsView, "Выберите объект, чтобы увидеть его ключи", 12 * S, theme::textDim, 1);
     Rect barR, handleL, handleR;
+    struct AudBar { int id; Rect bar, hl, hr; bool trimR; };
+    std::vector<AudBar> audBars;
     bool haveBar = false;
     Rect keysClip(track.x, rowsView.y, track.w, rowsView.h);
     for (size_t i = 0; i < rows.size(); i++) {
@@ -910,6 +915,38 @@ void App::drawTimeline() {
             for (auto& k : sel->parents) g.circle(fxp((float)k.frame), cy, 4 * S, k.parent >= 0 ? theme::accent2 : Col(1, 0.5f, 0.3f, 1));
             for (auto& k : sel->clipKeys) g.rect(Rect(fxp((float)k.frame) - 3 * S, cy - 5 * S, 6 * S, 10 * S), theme::ok, 2 * S);
             for (auto& k : sel->visKeys) g.rect(Rect(fxp((float)k.frame) - 3 * S, cy - 5 * S, 6 * S, 10 * S), k.visible ? theme::text : theme::danger, 2 * S);
+        } else if (r.kind == 9) {
+            const SoundClip* sk = scene.findSound(r.node);
+            if (sk) {
+                double durS = scene.soundSeconds(*sk);
+                float x0 = fxp((float)sk->start), x1 = fxp((float)sk->start + (float)(durS * fps));
+                Rect bar(x0, cy - 9 * S, std::max(8.f * S, x1 - x0), 18 * S);
+                bool selc = sk->id == selSound_;
+                Col bc = sk->mute ? Col(0.5f, 0.5f, 0.55f, 1.f) : Col(0.3f, 0.62f, 0.95f, 1.f);
+                g.rect(bar, bc.alpha(selc ? 0.95f : 0.6f), 4 * S);
+                if (auto dat = loadAudio(sk->path)) {
+                    // огибающая звука: по одному столбику на ~2 пикселя
+                    float colW = 2.f * S;
+                    float xa = std::max(bar.x, track.x), xb = std::min(bar.r(), track.r());
+                    double pxSec = (double)pxPer * fps;
+                    double period = std::max(0.01, (sk->trimOut > 0.f ? std::min<double>(sk->trimOut, dat->seconds()) : dat->seconds()) - sk->trimIn);
+                    for (float xx = xa; xx < xb; xx += colW) {
+                        double loc = (xx - x0) / pxSec, span = colW / pxSec;
+                        if (sk->loop) loc = std::fmod(loc, period);
+                        double t0 = sk->trimIn + loc;
+                        float pk = 0.f;
+                        for (int q = 0; q < 6; q++) {
+                            long idx = (long)((t0 + span * q / 6.0) * kAudioRate);
+                            if (idx >= 0 && idx < dat->frames()) pk = std::max(pk, std::fabs((float)dat->pcm[(size_t)idx * 2]) / 32768.f);
+                        }
+                        float hh = std::max(1.f * S, pk * (bar.h - 4 * S));
+                        g.rect(Rect(xx, bar.cy() - hh * 0.5f, std::max(1.f, colW - 0.6f * S), hh), Col(1, 1, 1, selc ? 0.85f : 0.55f), 0);
+                    }
+                }
+                g.textIn(Rect(std::max(bar.x, track.x) + 4 * S, bar.y, std::max(0.f, std::min(bar.r(), track.r()) - std::max(bar.x, track.x) - 6 * S), bar.h), g.fit(sk->name, 10.5f * S, std::max(10.f, bar.w - 8 * S)), 10.5f * S, Col(1, 1, 1, 1), 0);
+                if (selc) { g.rect(Rect(bar.x, bar.y, 3 * S, bar.h), Col(1, 1, 1, 0.95f), 1 * S); if (!sk->loop) g.rect(Rect(bar.r() - 3 * S, bar.y, 3 * S, bar.h), Col(1, 1, 1, 0.95f), 1 * S); }
+                audBars.push_back({sk->id, bar, Rect(bar.x - 8 * S, bar.y - 4 * S, 22 * S, bar.h + 8 * S), Rect(bar.r() - 14 * S, bar.y - 4 * S, 22 * S, bar.h + 8 * S), !sk->loop});
+            }
         } else if (r.kind == 3) {
             float x0 = fxp((float)sel->fxStart), x1 = fxp((float)sel->fxEnd);
             barR = Rect(x0, cy - 7 * S, std::max(10.f * S, x1 - x0), 14 * S);
@@ -928,7 +965,7 @@ void App::drawTimeline() {
                 float xa = fxp((float)s[q]), xb = fxp((float)s[q + 1]);
                 g.rect(Rect(xa, cy - 2 * S, std::max(0.f, xb - xa), 4 * S), (r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : theme::keyCol).alpha(r.dim ? 0.1f : 0.22f), 2 * S);
             }
-            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : (r.kind == 5 ? Col(0.55f, 0.75f, 1.f, 1.f) : (r.kind == 6 ? Col(0.5f, 0.9f, 0.7f, 1.f) : theme::keyCol)));
+            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : (r.kind == 5 ? Col(0.55f, 0.75f, 1.f, 1.f) : (r.kind == 6 ? Col(0.5f, 0.9f, 0.7f, 1.f) : (r.kind == 7 ? Col(0.95f, 0.25f, 0.25f, 1.f) : (r.kind == 8 ? Col(0.95f, 0.7f, 0.3f, 1.f) : theme::keyCol)))));
             if (r.dim) base = base.alpha(0.45f);
             for (int f : r.fr) {
                 float xx = fxp((float)f);
@@ -969,12 +1006,21 @@ void App::drawTimeline() {
                 if (r.kind == 1) tlBonesOpen_ = !tlBonesOpen_;
                 else if (r.kind == 0) selBone_ = -1;
                 else if (r.kind == 2) selBone_ = r.node;
+                else if (r.kind == 9) { selSound_ = r.node; tab_ = Tab::Audio; }
             }
         }
         bool bar = haveBar && sel;
         uint32_t idM = 0, idL = 0, idR = 0;
         if (bar) { idM = ui.zone(barR.inset(0, -3 * S)); idL = ui.zone(handleL); idR = ui.zone(handleR); }
-        bool onBar = bar && (ui.pressedId(idM) || ui.pressedId(idL) || ui.pressedId(idR));
+        struct AZ { int id; uint32_t m, l, r; Rect bar; };
+        std::vector<AZ> azs;
+        bool onAudio = false;
+        for (auto& ab : audBars) {
+            AZ z{ab.id, ui.zone(ab.bar.inset(0, -3 * S)), ui.zone(ab.hl), ab.trimR ? ui.zone(ab.hr) : 0u, ab.bar};
+            azs.push_back(z);
+            if (ui.pressedId(z.m) || ui.pressedId(z.l) || (z.r && ui.pressedId(z.r))) onAudio = true;
+        }
+        bool onBar = (bar && (ui.pressedId(idM) || ui.pressedId(idL) || ui.pressedId(idR))) || onAudio;
         if (!ignore && !ui.blocked && ui.pointerDown() && ui.pressedId(rowsZ) && !onBar) {
             if (ui.moved() && ui.axis() == 1 && tlDrag_.state == 0) {
                 int ri = rowAt(ui.downY()), kf = 0;
@@ -1062,6 +1108,38 @@ void App::drawTimeline() {
             }
             if (changed) { scene.resetEffects(); scene.simulateTo(curFrame()); }
         }
+        // полосы звука: середина - сдвиг, края - обрезка (содержимое остаётся на своих местах), тап - выбрать
+        if (!ignore) {
+            static float accA = 0;
+            if (ui.pressedNow()) accA = 0;
+            for (auto& z : azs) {
+                SoundClip* sk = scene.findSound(z.id);
+                if (!sk) continue;
+                if (!ui.blocked && ui.pointerDown()) {
+                    double fileLen = scene.fileSeconds(*sk);
+                    if (ui.pressedId(z.l) && ui.moved()) {
+                        ui.takeOwner(z.l); beginEdit(); selSound_ = z.id;
+                        int d = frameAt(ui.px()) - sk->start;
+                        float newIn = sk->trimIn + (float)d / (float)fps;
+                        float endLim = (sk->trimOut > 0.f ? sk->trimOut : (float)fileLen) - 0.05f;
+                        if (newIn < 0.f) d = (int)std::lround(-sk->trimIn * fps);
+                        else if (newIn > endLim) d = (int)std::floor((endLim - sk->trimIn) * fps);
+                        if (d != 0) { sk->trimIn = std::max(0.f, sk->trimIn + (float)d / (float)fps); sk->start += d; }
+                    } else if (z.r && ui.pressedId(z.r) && ui.moved()) {
+                        ui.takeOwner(z.r); beginEdit(); selSound_ = z.id;
+                        float endSec = (float)(frameAt(ui.px()) - sk->start) / (float)fps + sk->trimIn;
+                        sk->trimOut = std::max(sk->trimIn + 0.05f, std::min(endSec, (float)fileLen));
+                        if (sk->trimOut >= (float)fileLen - 0.01f) sk->trimOut = 0.f;
+                    } else if (ui.pressedId(z.m) && ui.moved()) {
+                        ui.takeOwner(z.m); beginEdit(); selSound_ = z.id;
+                        accA += ui.dragDx() / std::max(0.1f, pxPer);
+                        int d = (int)std::lround(accA);
+                        if (d != 0) { accA -= d; sk->start = std::max(0, sk->start + d); }
+                    }
+                }
+                if (ui.tapOn(z.m, z.bar)) selSound_ = z.id;
+            }
+        }
     }
     ui.endScroll();
 
@@ -1092,8 +1170,8 @@ void App::drawTabs() {
     static const T tabs[] = {
         {Tab::None, Icon::Plus, "Добавить"}, {Tab::Scene, Icon::Layers, "Сцена"}, {Tab::Object, Icon::Move, "Объект"},
         {Tab::Bones, Icon::Rig, "Кости"},    {Tab::Physics, Icon::Ball, "Физика"}, {Tab::Fx, Icon::Flame, "Эффекты"},
-        {Tab::Anim, Icon::Film, "Анимация"}, {Tab::Render, Icon::Palette, "Рендер"}};
-    const int N = 8;
+        {Tab::Anim, Icon::Film, "Анимация"}, {Tab::Audio, Icon::Sound, "Звук"}, {Tab::Render, Icon::Palette, "Рендер"}};
+    const int N = 9;
     float iw = land_ ? rTab_.w : std::max(80 * S, rTab_.w / N), ih = land_ ? 74 * S : rTab_.h;
     float total = land_ ? ih * N : iw * N;
     ScrollState& sc = scrollBar_;
@@ -1126,6 +1204,7 @@ static const char* tabTitle(Tab t) {
         case Tab::Physics: return "Физика";
         case Tab::Fx: return "Эффекты";
         case Tab::Anim: return "Анимация";
+        case Tab::Audio: return "Звук и музыка";
         case Tab::Render: return "Рендер и экспорт";
         default: return "";
     }
@@ -1150,6 +1229,7 @@ void App::drawPanel() {
         case Tab::Physics: panelPhysics(content); break;
         case Tab::Fx: panelFx(content); break;
         case Tab::Anim: panelAnim(content); break;
+        case Tab::Audio: panelAudio(content); break;
         case Tab::Render: panelRender(content); break;
         default: break;
     }
@@ -1299,6 +1379,7 @@ void App::panelObject(const Rect& r) {
             }
             videoSection(*o);
             poseSection(*o);
+            materialSection(*o);
             Rect t2 = row(38);
             bool cs = o->castShadow;
             if (ui.toggle(t2, "Отбрасывает тень", cs)) { beginEdit(); o->castShadow = cs; }
@@ -2095,12 +2176,12 @@ void App::videoSection(Object& o) {
     Rect pick = row(44);
     std::string cap = o.video.path.empty() ? "Выбрать видео…" : "Видео: " + o.video.label + " (сменить)";
     if (ui.button(pick, cap, 0, 13)) {
-        if (!plat.pickVideo) toast("Выбор видео недоступен на этом устройстве");
-        else { jobPurpose_ = 0; jobTarget_ = id; plat.pickVideo(0); }
+        if (!plat.pickMedia) toast("Выбор видео недоступен на этом устройстве");
+        else { jobPurpose_ = 0; jobTarget_ = id; plat.pickMedia(0); }
     }
     if (o.video.path.empty()) {
         Rect hint = row(44);
-        ui.label(hint, "Видео разбирается на кадры на телефоне (до 30 секунд, звук не используется). Кадр видео привязан к кадру анимации, поэтому показ и экспорт совпадают.", 11, theme::textDim, 0);
+        ui.label(hint, "Видео разбирается на кадры на телефоне (до 30 секунд); звук из видео тоже достаётся. Кадр видео привязан к кадру анимации, поэтому показ и экспорт совпадают.", 11, theme::textDim, 0);
         return;
     }
     Rect st = row(38);
@@ -2115,13 +2196,14 @@ void App::videoSection(Object& o) {
     propF(o, "Скорость видео", [](Object& x) -> float& { return x.video.speed; }, 0.25f, 3.f, "%.2f", 0);
     Rect sg = row(40);
     int fx = ui.segmented(sg, {"Нет", "ЭЛТ", "ЖК", "VHS", "Камера"}, o.video.fx);
-    if (fx != o.video.fx) { beginEdit(); o.video.fx = fx; scene.evaluate(frameF_); }
+    if (fx >= 0 && fx != o.video.fx) { beginEdit(); o.video.fx = fx; scene.evaluate(frameF_); }  // segmented даёт -1, если не нажали
     if (o.video.fx != VFX_NONE) propF(o, "Сила эффекта", [](Object& x) -> float& { return x.video.fxAmount; }, 0.f, 1.f, "%.2f", 0);
     propF(o, "Яркость экрана", [](Object& x) -> float& { return x.video.glow; }, 0.2f, 5.f, "%.1f", 0);
     Rect sp = row(38);
     bool spl = o.video.spill;
     if (ui.toggle(sp, "Подсвечивает комнату", spl)) { beginEdit(); o.video.spill = spl; }
     scene.evaluate(frameF_);
+    audioVideoSection(o);
     Rect rm = row(38);
     if (ui.button(rm, "Убрать видео", 0, 12)) {
         beginEdit();
@@ -2131,9 +2213,9 @@ void App::videoSection(Object& o) {
 }
 
 void App::pollVideoJobs(double now) {
-    if (!plat.takeVideoResult || now - jobPollAt_ < 0.2) return;
+    if (!plat.takeMediaResult || now - jobPollAt_ < 0.2) return;
     jobPollAt_ = now;
-    std::string all = plat.takeVideoResult();
+    std::string all = plat.takeMediaResult();
     size_t pos = 0;
     while (pos < all.size()) {
         size_t nl = all.find('\n', pos);
@@ -2156,7 +2238,7 @@ void App::pollVideoJobs(double now) {
                 modal_ = Modal();
                 modal_.kind = Modal::Progress;
             }
-            modal_.title = purpose == 1 ? "Ищу позу человека в видео…" : "Разбираю видео на кадры…";
+            modal_.title = purpose == 1 ? "Ищу позу человека в видео…" : (purpose == 2 ? "Перевожу звук…" : (purpose == 5 ? "Читаю файл проекта…" : "Разбираю видео на кадры…"));
             modal_.msg = f.size() > 3 ? f[3] : "";
         } else if (f[0] == "ok" && f.size() >= 4) {
             if (modal_.kind == Modal::Progress && exp_.kind == Export::None) modal_ = Modal();
@@ -2170,6 +2252,27 @@ void App::pollVideoJobs(double now) {
                 }
             } else if (purpose == 1) {
                 applyPoseFile(jobTarget_, f[2], f[3]);
+            } else if (purpose == 2) {
+                beginEdit();
+                std::string nm = f[3];
+                size_t dot = nm.rfind('.');
+                if (dot != std::string::npos && dot > 0) nm = nm.substr(0, dot);
+                if (nm.size() > 40) nm = nm.substr(0, 40);
+                int sid = scene.addSound(f[2], nm);
+                SoundClip* sc = scene.findSound(sid);
+                if (sc && scene.fileSeconds(*sc) <= 0.0) { scene.removeSound(sid); toast("Не удалось прочитать звук"); }
+                else { selSound_ = sid; tab_ = Tab::Audio; toast("Звук добавлен: " + f[3]); }
+            } else if (purpose == 5) {
+                importProjectPack(f[2]);
+                std::remove(f[2].c_str());  // временная копия из Java больше не нужна
+            } else if (purpose == 3) {
+                if (Object* o = scene.find(jobTarget_)) { beginEdit(); o->blood.maskPath = f[2]; toast("PNG-маска крови: " + f[3]); }
+            } else if (purpose == 4) {
+                if (Object* o = scene.find(jobTarget_)) {
+                    beginEdit();
+                    o->texSlots.push_back(f[2]);
+                    toast("Текстура добавлена: " + f[3] + ". Выберите её и поставьте ключ на нужном кадре");
+                }
             }
             jobPurpose_ = jobTarget_ = -1;
         } else if (f[0] == "err") {
@@ -2191,23 +2294,173 @@ void App::poseSection(Object& o) {
     sectionLabel("Движения с видео (R6)");
     Rect pick = row(44);
     if (ui.button(pick, "Перенести движения с видео… (с кадра " + std::to_string(curFrame()) + ")", 0, 13)) {
-        if (!plat.pickVideo) toast("Выбор видео недоступен на этом устройстве");
-        else { jobPurpose_ = 1; jobTarget_ = o.id; jobStart_ = curFrame(); plat.pickVideo(1); }
+        if (!plat.pickMedia) toast("Выбор видео недоступен на этом устройстве");
+        else { jobPurpose_ = 1; jobTarget_ = o.id; jobStart_ = curFrame(); plat.pickMedia(1); }
     }
     Rect hint = row(84);
     ui.label(hint, "Нужен человек в кадре целиком, лицом к камере, лучше без резких поворотов. Видео до 20 секунд. Руки и ноги у R6 жёсткие, поэтому сгибы локтей и коленей не передаются; приседание и наклон тела передаются. Ключи ставятся на кости, их можно править вручную.", 11, theme::textDim, 0);
 }
 
 void App::applyPoseFile(int objId, const std::string& path, const std::string& label) {
-    PoseClip clip;
-    if (!loadPoseFile(path, clip)) { toast("Не удалось прочитать позы из видео"); return; }
+    auto set = std::make_shared<PoseSet>();
+    if (!loadPoseFile(path, *set)) { toast("Не удалось прочитать позы из видео"); return; }
     if (!scene.find(objId)) { toast("Персонаж удалён, движения не добавлены"); return; }
-    std::string err;
-    beginEdit();
-    int n = scene.applyPoseToR6(objId, clip, jobStart_, &err);
-    if (n <= 0) { toast(err.empty() ? "Движения не получились" : err); return; }
-    gotoFrame(jobStart_);
-    toast("Движения перенесены: " + std::to_string(n) + " поз из «" + label + "»");
+    const int startFrame = jobStart_;
+    auto apply = [this, objId, set, label, startFrame](int person) {
+        if (!scene.find(objId)) { toast("Персонаж удалён, движения не добавлены"); return; }
+        std::string err;
+        beginEdit();
+        PoseClip clip = set->clip(person);
+        int n = scene.applyPoseToR6(objId, clip, startFrame, &err);
+        if (n <= 0) { toast(err.empty() ? "Движения не получились" : err); return; }
+        gotoFrame(startFrame);
+        toast("Движения перенесены: " + std::to_string(n) + " поз из «" + label + "»" + (set->count() > 1 ? " (человек " + std::to_string(person + 1) + ")" : ""));
+    };
+    if (set->count() <= 1) { apply(0); return; }
+    // в видео несколько людей: даём выбрать, чьи движения брать
+    std::vector<std::string> names;
+    for (int t = 0; t < set->count(); t++) names.push_back(set->describe(t));
+    pickList("В видео несколько людей. Чьи движения перенести?", names, [apply](int i) { if (i >= 0) apply(i); });
+}
+
+}  // namespace eng
+
+// ---------- кровь на одежде и смена текстуры ----------
+namespace eng {
+
+void App::materialSection(Object& o) {
+    const float S = ui.S;
+    if (o.type != ObjType::Model || o.glass || o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[(size_t)o.model].model) return;
+    const Model& m = *scene.models[(size_t)o.model].model;
+    std::vector<int> texIds;
+    std::vector<std::string> texNames;
+    for (const MeshData& md : m.meshes) {
+        if (md.texture < 0 || md.texture >= (int)m.textures.size()) continue;
+        if (std::find(texIds.begin(), texIds.end(), md.texture) != texIds.end()) continue;
+        texIds.push_back(md.texture);
+        texNames.push_back((md.name.empty() ? std::string("материал") : md.name) + " (текстура " + std::to_string(md.texture) + ")");
+    }
+    if (texIds.empty() || m.textures[(size_t)texIds[0]].video) return;
+    const int id = o.id;
+    const int cf = curFrame();
+    BloodSettings& bl = o.blood;
+    auto tname = [&](int t) -> std::string {
+        for (size_t i = 0; i < texIds.size(); i++) if (texIds[i] == t) return texNames[i];
+        return "не выбран";
+    };
+
+    sectionLabel("Кровь на одежде");
+    {
+        const bool keyed = !o.bloodKeys.empty();
+        char lab[80];
+        std::snprintf(lab, sizeof lab, keyed ? "bloodProgress на кадре %d: %.2f" : "bloodProgress: %.2f", cf, o.bloodNow);
+        Rect sr = row(38);
+        float v = o.bloodNow;
+        auto ap = [this, id, cf](float nv) {
+            Object* ob = scene.find(id);
+            if (!ob) return;
+            beginEdit();
+            nv = clampf(nv, 0.f, 1.f);
+            ob->blood.progress = nv;
+            if (!ob->bloodKeys.empty()) {  // есть ключи: ползунок меняет ключ на этом кадре
+                bool found = false;
+                for (auto& k : ob->bloodKeys) if (k.frame == cf) { k.v = nv; found = true; }
+                if (!found) { ScalarKey k; k.frame = cf; k.v = nv; ob->bloodKeys.push_back(k); std::sort(ob->bloodKeys.begin(), ob->bloodKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+            }
+            scene.evalMaterialKeys((float)cf);
+        };
+        if (slide(sr, lab, v, 0.f, 1.f, "", 1.f / std::max(1.f, sr.w / S), ap)) ap(v);
+        Rect kr = row(42);
+        bool has = false;
+        for (auto& k : o.bloodKeys) if (k.frame == cf) has = true;
+        if (ui.button(cell(kr, 0, 2, 4), has ? "Обновить ключ (кадр " + std::to_string(cf) + ")" : "Ключ крови (кадр " + std::to_string(cf) + ")", 1, 12.5f)) {
+            beginEdit();
+            bool found = false;
+            for (auto& k : o.bloodKeys) if (k.frame == cf) { k.v = o.bloodNow; found = true; }
+            if (!found) { ScalarKey k; k.frame = cf; k.v = o.bloodNow; o.bloodKeys.push_back(k); std::sort(o.bloodKeys.begin(), o.bloodKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+            scene.evalMaterialKeys((float)cf);
+            toast("Ключ крови на кадре " + std::to_string(cf));
+        }
+        if (ui.button(cell(kr, 1, 2, 4), has ? "Убрать ключ здесь" : (keyed ? "Убрать все ключи" : "Нет ключей"), 0, 12.5f)) {
+            beginEdit();
+            if (has) o.bloodKeys.erase(std::remove_if(o.bloodKeys.begin(), o.bloodKeys.end(), [cf](const ScalarKey& k) { return k.frame == cf; }), o.bloodKeys.end());
+            else o.bloodKeys.clear();
+            scene.evalMaterialKeys((float)cf);
+        }
+        Rect tr = row(40);
+        if (ui.button(tr, "Куда: " + (bl.target < 0 ? std::string("вся одежда с текстурой") : tname(bl.target)), 0, 12.5f)) {
+            std::vector<std::string> items = {"Вся одежда с текстурой"};
+            for (auto& n : texNames) items.push_back(n);
+            pickList("Куда ложится кровь", items, [this, id, texIds](int i) {
+                if (Object* ob = scene.find(id)) { beginEdit(); ob->blood.target = i <= 0 ? -1 : texIds[(size_t)i - 1]; }
+            });
+        }
+        Rect mr = row(40);
+        int mode = ui.segmented(mr, {"Процедурная", "PNG-маска"}, bl.maskPath.empty() ? 0 : 1);  // -1, если не нажали
+        auto pickMask = [this, id]() {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { jobPurpose_ = 3; jobTarget_ = id; plat.pickMedia(3); }
+        };
+        if (mode == 0 && !bl.maskPath.empty()) { beginEdit(); bl.maskPath.clear(); }
+        else if (mode == 1 && bl.maskPath.empty()) pickMask();
+        if (!bl.maskPath.empty()) {
+            Rect pk = row(40);
+            if (ui.button(pk, "PNG-маска выбрана (сменить…)", 0, 12.5f)) pickMask();
+        }
+        propF(o, "Размер пятен", [](Object& x) -> float& { return x.blood.scale; }, 0.5f, 10.f, "%.1f", 0);
+        propF(o, "Рисунок (зерно)", [](Object& x) -> float& { return x.blood.seed; }, 0.f, 20.f, "%.1f", 0);
+        propF(o, "Центр X", [](Object& x) -> float& { return x.blood.ox; }, 0.f, 1.f, "%.2f", 0);
+        propF(o, "Центр Y", [](Object& x) -> float& { return x.blood.oy; }, 0.f, 1.f, "%.2f", 0);
+        propF(o, "Засохшая", [](Object& x) -> float& { return x.blood.dry; }, 0.f, 1.f, "%.2f", 0);
+        propF(o, "Блеск", [](Object& x) -> float& { return x.blood.gloss; }, 0.f, 1.f, "%.2f", 0);
+    }
+
+    sectionLabel("Смена текстуры по ключам");
+    {
+        Rect tr = row(40);
+        if (ui.button(tr, "Какая текстура: " + (o.swapTex < 0 ? std::string("не выбрана") : tname(o.swapTex)), 0, 12.5f)) {
+            pickList("Какая текстура меняется", texNames, [this, id, texIds](int i) {
+                if (Object* ob = scene.find(id)) { beginEdit(); ob->swapTex = texIds[(size_t)i]; }
+            });
+        }
+        Rect ad = row(40);
+        if (ui.button(ad, "Добавить картинку (PNG/JPG)…", 1, 12.5f)) {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { jobPurpose_ = 4; jobTarget_ = id; plat.pickMedia(4); }
+        }
+        if (o.swapTex < 0 && !o.texSlots.empty()) { Rect w = row(30); ui.label(w, "Выберите, какая текстура меняется.", 11, theme::textDim, 0); }
+        int curSlot = o.texNow;
+        auto slotBtn = [&](int slot, const std::string& label) {
+            Rect r = row(38);
+            bool onKey = false;
+            for (auto& k : o.texKeys) if (k.frame == cf && k.slot == slot) onKey = true;
+            if (ui.button(r, std::string(curSlot == slot ? "● " : "○ ") + label + (onKey ? "  (ключ здесь)" : "  → ключ на кадр " + std::to_string(cf)), curSlot == slot ? 1 : 0, 12.f)) {
+                if (o.swapTex < 0) { toast("Сначала выберите, какая текстура меняется"); return; }
+                beginEdit();
+                o.texKeys.erase(std::remove_if(o.texKeys.begin(), o.texKeys.end(), [cf](const TexKey& k) { return k.frame == cf; }), o.texKeys.end());
+                TexKey k; k.frame = cf; k.slot = slot;
+                o.texKeys.push_back(k);
+                std::sort(o.texKeys.begin(), o.texKeys.end(), [](const TexKey& a, const TexKey& b) { return a.frame < b.frame; });
+                scene.evalMaterialKeys((float)cf);
+            }
+        };
+        if (!o.texSlots.empty()) {
+            slotBtn(0, "Исходная");
+            for (size_t i = 0; i < o.texSlots.size() && i < 12; i++) {
+                std::string p = o.texSlots[i];
+                size_t sl = p.find_last_of('/');
+                slotBtn((int)i + 1, std::to_string(i + 1) + ": " + (sl == std::string::npos ? p : p.substr(sl + 1)));
+            }
+            Rect cl = row(38);
+            if (ui.button(cl, o.texKeys.empty() ? "Убрать добавленные картинки" : "Убрать ключи текстуры", 0, 12.f)) {
+                beginEdit();
+                if (!o.texKeys.empty()) o.texKeys.clear(); else { o.texSlots.clear(); o.swapTex = -1; }
+                scene.evalMaterialKeys((float)cf);
+            }
+            Rect hint = row(44);
+            ui.label(hint, "Нажмите на текстуру — на текущем кадре встанет ключ, дальше она держится до следующего ключа. Ключи видны на шкале времени.", 11, theme::textDim, 0);
+        }
+    }
 }
 
 }  // namespace eng

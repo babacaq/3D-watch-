@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
 
 #include "geometry.h"
 #include "scene.h"
@@ -76,6 +77,26 @@ bool rd(std::ifstream& f, T& v) { f.read(reinterpret_cast<char*>(&v), sizeof(T))
 
 }  // namespace
 
+PoseClip PoseSet::clip(int t) const {
+    PoseClip c;
+    c.fps = fps;
+    if (t >= 0 && t < count()) c.frames = tracks[(size_t)t];
+    return c;
+}
+
+std::string PoseSet::describe(int t) const {
+    if (t < 0 || t >= count()) return "";
+    const auto& fr = tracks[(size_t)t];
+    int n = 0;
+    double sx = 0, sh = 0;
+    for (const PoseFrame& f : fr) if (f.valid) { n++; sx += f.cx; sh += f.h; }
+    if (!n) return "Человек " + std::to_string(t + 1) + ": не виден";
+    sx /= n; sh /= n;
+    const char* where = sx < 0.38 ? "слева" : (sx > 0.62 ? "справа" : "по центру");
+    const char* size = sh > 0.6 ? "крупно" : (sh > 0.3 ? "средний план" : "далеко");
+    return "Человек " + std::to_string(t + 1) + ": " + where + ", " + size + ", виден в " + std::to_string((int)std::lround(100.0 * n / (double)fr.size())) + "% кадров";
+}
+
 bool retargetPoseToR6(const PoseLandmark lm[kPoseLandmarks], R6Pose& out) {
     out = R6Pose();
     const bool sh = seen(lm[P_SH_L]) && seen(lm[P_SH_R]), hp = seen(lm[P_HIP_L]) && seen(lm[P_HIP_R]);
@@ -88,12 +109,11 @@ bool retargetPoseToR6(const PoseLandmark lm[kPoseLandmarks], R6Pose& out) {
     if (length(Z) < 1e-4f) return false;
     Z = normalize(Z);
     Vec3 Y = cross(Z, X);
-    Quat Rt = fromBasis(X, Y, Z);
+    out.chest = fromBasis(X, Y, Z);
 
-    // поворот корня только вокруг вертикали: куда смотрит грудь
+    // поворот вокруг вертикали: куда смотрит грудь
     float yaw = std::atan2(Z.x, Z.z);
-    out.root = quatAxisAngle(Vec3(0, 1, 0), yaw);
-    out.torso = normalize(conj(out.root) * Rt);
+    out.yaw = quatAxisAngle(Vec3(0, 1, 0), yaw);
     out.ok[0] = out.ok[1] = true;
 
     // голова: уши задают поворот вокруг шеи, нос - куда смотрит лицо
@@ -104,68 +124,94 @@ bool retargetPoseToR6(const PoseLandmark lm[kPoseLandmarks], R6Pose& out) {
         f = f - hx * dot(f, hx);
         if (length(f) > 1e-4f) {
             Vec3 hz = normalize(f), hy = cross(hz, hx);
-            out.head = normalize(conj(Rt) * fromBasis(hx, hy, hz));
+            out.head = fromBasis(hx, hy, hz);
             out.ok[2] = true;
         }
     }
 
-    auto limb = [&](int a, int b, int c, Quat& q, int slot) {
+    // Рука и нога у модели жёсткие: берётся среднее направление «плечо→локоть→запястье» (бедро→колено→щиколотка).
+    auto limb = [&](int a, int b, int c, int slot) {
         if (!seen(lm[a]) || !seen(lm[b]) || !seen(lm[c])) return;
         Vec3 d = limbDir(lm[a], lm[b], lm[c]);
         if (length(d) < 1e-4f) return;
-        q = arc(Vec3(0, -1, 0), normalize(rotv(conj(Rt), d)));  // в покое рука/нога смотрит вниз
+        out.limb[slot - 3] = normalize(d);
         out.ok[slot] = true;
     };
-    limb(P_SH_L, P_EL_L, P_WR_L, out.armL, 3);
-    limb(P_SH_R, P_EL_R, P_WR_R, out.armR, 4);
-    limb(P_HIP_L, P_KN_L, P_AN_L, out.legL, 5);
-    limb(P_HIP_R, P_KN_R, P_AN_R, out.legR, 6);
+    limb(P_SH_L, P_EL_L, P_WR_L, 3);
+    limb(P_SH_R, P_EL_R, P_WR_R, 4);
+    limb(P_HIP_L, P_KN_L, P_AN_L, 5);
+    limb(P_HIP_R, P_KN_R, P_AN_R, 6);
 
-    // высота таза над самой нижней ногой, пересчитанная на длину ног персонажа: приседания и наклоны
+    // высота таза над самой нижней ногой в долях длины ноги: приседания (положительное - выше, чем в покое)
     if (out.ok[5] && out.ok[6]) {
         auto len = [&](int a, int b, int c) { return length(rig(lm[b]) - rig(lm[a])) + length(rig(lm[c]) - rig(lm[b])); };
         float personLeg = 0.5f * (len(P_HIP_L, P_KN_L, P_AN_L) + len(P_HIP_R, P_KN_R, P_AN_R));
         if (personLeg > 0.2f) {
             float hipY = (hpL.y + hpR.y) * 0.5f;
             float lowest = std::min(rig(lm[P_AN_L]).y, rig(lm[P_AN_R]).y);
-            float rigLeg = 2.f * kR6Stud;
-            float h = (hipY - lowest) / personLeg * rigLeg;
-            out.rootY = std::max(-0.6f * rigLeg, std::min(0.25f * rigLeg, h - rigLeg));
+            out.rootY = std::max(-0.6f, std::min(0.25f, (hipY - lowest) / personLeg - 1.f));
         }
     }
     return true;
 }
 
-bool writePoseFile(const std::string& path, const PoseClip& c) {
+namespace {
+const char kMagic2[4] = {'P', 'P', 'S', '2'};
+}
+
+bool writePoseFile(const std::string& path, const PoseSet& set) {
+    if (set.tracks.empty() || set.tracks[0].empty()) return false;
+    const size_t n = set.tracks[0].size();
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
-    f.write("PPSE", 4);
-    wr<uint32_t>(f, 1); wr<uint32_t>(f, (uint32_t)c.frames.size()); wr<uint32_t>(f, (uint32_t)(c.fps * 1000.f));
-    for (const PoseFrame& fr : c.frames) {
-        wr<uint32_t>(f, fr.valid ? 1u : 0u);
-        for (int i = 0; i < kPoseLandmarks; i++) { wr<float>(f, fr.lm[i].x); wr<float>(f, fr.lm[i].y); wr<float>(f, fr.lm[i].z); wr<float>(f, fr.lm[i].vis); }
+    f.write(kMagic2, 4);
+    wr<uint32_t>(f, 2); wr<uint32_t>(f, (uint32_t)n); wr<uint32_t>(f, (uint32_t)(set.fps * 1000.f)); wr<uint32_t>(f, (uint32_t)set.tracks.size());
+    for (size_t k = 0; k < n; k++) {
+        for (const auto& tr : set.tracks) {
+            PoseFrame fr;
+            if (k < tr.size()) fr = tr[k];
+            wr<uint32_t>(f, fr.valid ? 1u : 0u);
+            wr<float>(f, fr.cx); wr<float>(f, fr.cy); wr<float>(f, fr.h);
+            for (int i = 0; i < kPoseLandmarks; i++) { wr<float>(f, fr.lm[i].x); wr<float>(f, fr.lm[i].y); wr<float>(f, fr.lm[i].z); wr<float>(f, fr.lm[i].vis); }
+        }
     }
     return (bool)f;
 }
 
-bool loadPoseFile(const std::string& path, PoseClip& out) {
+bool writePoseFile(const std::string& path, const PoseClip& c) {
+    PoseSet s;
+    s.fps = c.fps;
+    s.tracks.push_back(c.frames);
+    return writePoseFile(path, s);
+}
+
+bool loadPoseFile(const std::string& path, PoseSet& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     char mg[4];
     f.read(mg, 4);
-    uint32_t ver = 0, n = 0, fpsm = 0;
-    if (!f || std::memcmp(mg, "PPSE", 4) != 0 || !rd(f, ver) || !rd(f, n) || !rd(f, fpsm) || ver != 1 || n == 0 || n > 100000) return false;
-    out = PoseClip();
+    if (!f) return false;
+    const bool v2 = std::memcmp(mg, "PPS2", 4) == 0, v1 = std::memcmp(mg, "PPSE", 4) == 0;
+    if (!v1 && !v2) return false;
+    uint32_t ver = 0, n = 0, fpsm = 0, nt = 1;
+    if (!rd(f, ver) || !rd(f, n) || !rd(f, fpsm) || ver != (v2 ? 2u : 1u) || n == 0 || n > 100000) return false;
+    if (v2 && (!rd(f, nt) || nt == 0 || nt > 8)) return false;
+    out = PoseSet();
     out.fps = std::max(1.f, fpsm / 1000.f);
-    out.frames.resize(n);
+    out.tracks.assign(nt, std::vector<PoseFrame>(n));
     for (uint32_t k = 0; k < n; k++) {
-        uint32_t v = 0;
-        if (!rd(f, v)) return false;
-        out.frames[k].valid = v != 0;
-        for (int i = 0; i < kPoseLandmarks; i++) {
-            PoseLandmark& p = out.frames[k].lm[i];
-            if (!rd(f, p.x) || !rd(f, p.y) || !rd(f, p.z) || !rd(f, p.vis)) return false;
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) { p = PoseLandmark(); }
+        for (uint32_t t = 0; t < nt; t++) {
+            PoseFrame& fr = out.tracks[t][k];
+            uint32_t v = 0;
+            if (!rd(f, v)) return false;
+            fr.valid = v != 0;
+            if (v2 && (!rd(f, fr.cx) || !rd(f, fr.cy) || !rd(f, fr.h))) return false;
+            for (int i = 0; i < kPoseLandmarks; i++) {
+                PoseLandmark& p = fr.lm[i];
+                if (!rd(f, p.x) || !rd(f, p.y) || !rd(f, p.z) || !rd(f, p.vis)) return false;
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.vis)) p = PoseLandmark();
+            }
+            if (!std::isfinite(fr.cx) || !std::isfinite(fr.cy) || !std::isfinite(fr.h)) { fr.cx = fr.cy = 0.5f; fr.h = 0; }
         }
     }
     return true;
@@ -173,17 +219,23 @@ bool loadPoseFile(const std::string& path, PoseClip& out) {
 
 R6Bones findR6Bones(const Model& m) {
     R6Bones b;
+    int waist = -1;
     for (size_t i = 0; i < m.nodes.size(); i++) {
         std::string n = simple(m.nodes[i].name);
         int id = (int)i;
-        if (n == "humanoidrootpart" || n == "root") { if (b.root < 0) b.root = id; }
-        else if (n == "torso" || n == "uppertorso") { if (b.torso < 0) b.torso = id; }
+        if (n == "torso" || n == "uppertorso" || n == "hips" || n == "pelvis") { if (b.torso < 0) b.torso = id; }
+        else if (n == "waist" || n == "chest" || n == "spine") { if (waist < 0) waist = id; }
         else if (n == "head") b.head = id;
         else if (n == "leftarm" || n == "armleft" || n == "arml") b.armL = id;
         else if (n == "rightarm" || n == "armright" || n == "armr") b.armR = id;
         else if (n == "leftleg" || n == "legleft" || n == "legl") b.legL = id;
         else if (n == "rightleg" || n == "legright" || n == "legr") b.legR = id;
     }
+    b.chest = waist >= 0 ? waist : b.torso;
+    // корень: самый верхний узел над торсом (HumanoidRootPart у R6 или имя модели у экспорта Roblox)
+    int top = b.torso;
+    for (int guard = 0; top >= 0 && m.nodes[(size_t)top].parent >= 0 && guard < 64; guard++) top = m.nodes[(size_t)top].parent;
+    b.root = top;
     return b;
 }
 
@@ -234,6 +286,42 @@ std::unique_ptr<Model> makeR6Model() {
 }
 
 
+
+namespace {
+
+// Модель с позой покоя: мировые повороты и положения узлов без анимации.
+struct RigRest {
+    std::vector<Quat> local, world;
+    std::vector<Vec3> pos, scale;
+};
+
+RigRest restOf(const Model& m) {
+    const size_t n = m.nodes.size();
+    RigRest r;
+    r.local.resize(n); r.world.resize(n); r.pos.resize(n); r.scale.resize(n);
+    std::vector<char> done(n, 0);
+    std::function<void(size_t)> go = [&](size_t i) {
+        if (done[i]) return;
+        done[i] = 1;
+        const Node& nd = m.nodes[i];
+        r.local[i] = nd.r;
+        if (nd.parent >= 0 && (size_t)nd.parent < n) {
+            size_t p = (size_t)nd.parent;
+            go(p);
+            r.world[i] = r.world[p] * nd.r;
+            Vec3 ps = r.scale[p];
+            r.pos[i] = r.pos[p] + rotv(r.world[p], Vec3(nd.t.x * ps.x, nd.t.y * ps.y, nd.t.z * ps.z));
+            r.scale[i] = Vec3(ps.x * nd.s.x, ps.y * nd.s.y, ps.z * nd.s.z);
+        } else {
+            r.world[i] = nd.r; r.pos[i] = nd.t; r.scale[i] = nd.s;
+        }
+    };
+    for (size_t i = 0; i < n; i++) go(i);
+    return r;
+}
+
+}  // namespace
+
 int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err, float follow) {
     follow = std::max(0.1f, std::min(1.f, follow));
     Object* o = find(id);
@@ -241,17 +329,69 @@ int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::stri
         if (err) *err = "Выберите персонажа R6";
         return 0;
     }
-    const R6Bones b = findR6Bones(*models[(size_t)o->model].model);
+    const Model& mdl = *models[(size_t)o->model].model;
+    const R6Bones b = findR6Bones(mdl);
     if (!b.ok()) {
         if (err) *err = "У модели нет костей R6 (Torso, Head, Left/Right Arm, Left/Right Leg)";
         return 0;
     }
     if (clip.frames.empty()) { if (err) *err = "В видео не нашлось поз"; return 0; }
-    const int ids[7] = {b.root, b.torso, b.head, b.armL, b.armR, b.legL, b.legR};
-    std::vector<BoneTrack> tr(7);
-    for (int k = 0; k < 7; k++) tr[(size_t)k].node = ids[k];
-    Quat prev[7];
-    bool have[7] = {false, false, false, false, false, false, false};
+
+    const RigRest rest = restOf(mdl);
+    const size_t N = mdl.nodes.size();
+    auto isMeshOnly = [&](int i) { return !mdl.nodes[(size_t)i].meshes.empty(); };
+
+    // оси персонажа из позы покоя: влево (левая рука минус правая), вверх (от ног к голове), вперёд = влево x вверх
+    Vec3 Lx = rest.pos[(size_t)b.armL] - rest.pos[(size_t)b.armR];
+    Vec3 legMid = (rest.pos[(size_t)b.legL] + rest.pos[(size_t)b.legR]) * 0.5f;
+    Vec3 Uy = rest.pos[(size_t)b.head] - legMid;
+    if (length(Lx) < 1e-6f || length(Uy) < 1e-6f) { if (err) *err = "Не удалось определить оси персонажа по позе покоя"; return 0; }
+    Lx = normalize(Lx);
+    Uy = Uy - Lx * dot(Uy, Lx);
+    if (length(Uy) < 1e-6f) { if (err) *err = "Не удалось определить оси персонажа по позе покоя"; return 0; }
+    Uy = normalize(Uy);
+    const Vec3 Fz = normalize(cross(Lx, Uy));
+    const Quat qB = fromBasis(Lx, Uy, Fz);
+
+    // направление покоя конечностей в мире: к дочернему узлу (кисть, носок), иначе вниз
+    const int limbNode[4] = {b.armL, b.armR, b.legL, b.legR};
+    Vec3 restDir[4];
+    float legLen = 0.f;
+    for (int k = 0; k < 4; k++) {
+        const int ln = limbNode[k];
+        restDir[k] = Uy * -1.f;
+        float best = 0.f;
+        for (size_t c = 0; c < N; c++) {
+            if (mdl.nodes[c].parent != ln || isMeshOnly((int)c)) continue;
+            Vec3 d = rest.pos[c] - rest.pos[(size_t)ln];
+            if (length(d) > best) { best = length(d); restDir[k] = normalize(d); }
+        }
+    }
+    {  // длина ноги: от сустава до земли (самый нижний узел без меша)
+        float ground = 1e9f;
+        for (size_t i = 0; i < N; i++) if (!isMeshOnly((int)i)) ground = std::min(ground, dot(rest.pos[i], Uy));
+        legLen = std::max(0.05f, dot(rest.pos[(size_t)b.legL], Uy) - ground);
+    }
+
+    // мировая анимированная ориентация узла при уже заданных поправках
+    std::vector<Quat> delta(N);
+    std::function<Quat(int)> animWorld = [&](int i) -> Quat {
+        const Node& nd = mdl.nodes[(size_t)i];
+        Quat l = delta[(size_t)i] * nd.r;
+        if (nd.parent >= 0) return animWorld(nd.parent) * l;
+        return l;
+    };
+    auto parentAnim = [&](int i) { int p = mdl.nodes[(size_t)i].parent; return p >= 0 ? animWorld(p) : Quat(); };
+    auto parentRest = [&](int i) { int p = mdl.nodes[(size_t)i].parent; return p >= 0 ? rest.world[(size_t)p] : Quat(); };
+
+    std::vector<BoneTrack> tr;
+    auto trackFor = [&](int node) -> BoneTrack& {
+        for (auto& t : tr) if (t.node == node) return t;
+        BoneTrack t; t.node = node; tr.push_back(t);
+        return tr.back();
+    };
+    std::vector<Quat> prev(N);
+    std::vector<char> have(N, 0);
     float prevY = 0.f;
     const float ratio = (float)std::max(1, proj.fps) / std::max(1.f, clip.fps);
     int keyed = 0, last = startFrame;
@@ -260,18 +400,56 @@ int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::stri
         if (!fr.valid) continue;
         R6Pose p;
         if (!retargetPoseToR6(fr.lm, p)) continue;
-        int frame = startFrame + (int)std::lround((float)i * ratio);
-        const Quat now[7] = {p.root, p.torso, p.head, p.armL, p.armR, p.legL, p.legR};
-        for (int k = 0; k < 7; k++) {
-            Quat q = have[k] ? prev[k] : Quat();
-            if (p.ok[k]) q = have[k] ? slerp(prev[k], now[k], follow) : now[k];  // лёгкое сглаживание дрожания точек
-            else if (!have[k]) continue;
-            prev[k] = q; have[k] = true;
-            if (ids[k] < 0) continue;
+        const int frame = startFrame + (int)std::lround((float)i * ratio);
+        for (auto& d : delta) d = Quat();
+        auto world = [&](const Quat& q) { return normalize(qB * q * conj(qB)); };
+        std::vector<int> touched;
+        // поправка, чтобы мировая ориентация кости стала D * (покой)
+        auto orient = [&](int node, const Quat& D) {
+            delta[(size_t)node] = normalize(conj(parentAnim(node)) * D * parentRest(node));
+            touched.push_back(node);
+        };
+        if (b.root != b.chest && p.ok[0]) orient(b.root, world(p.yaw));
+        if (p.ok[1]) orient(b.chest, world(p.chest));
+        if (p.ok[2]) orient(b.head, world(p.head));
+        const int ok4[4] = {p.ok[3], p.ok[4], p.ok[5], p.ok[6]};
+        for (int k = 0; k < 4; k++) {
+            if (!ok4[k]) continue;
+            const int ln = limbNode[k];
+            Vec3 dirW = normalize(rotv(qB, p.limb[k]));
+            Vec3 v = rotv(conj(parentRest(ln)), restDir[k]);                  // направление покоя в системе родителя
+            Vec3 want = rotv(conj(parentAnim(ln)), dirW);                      // нужное направление в системе родителя
+            delta[(size_t)ln] = arc(normalize(v), normalize(want));
+            touched.push_back(ln);
+        }
+        // таз: подъём/приседание относительно покоя, в долях длины ноги, вдоль оси «вверх» модели
+        float y = 0.f;
+        if (p.ok[5] && p.ok[6]) y = p.rootY * legLen;
+        prevY = prevY * (1.f - follow) + y * follow;
+        for (int node : touched) {
+            Quat q = delta[(size_t)node];
+            if (have[(size_t)node]) {
+                float cosA = std::fabs(q.x * prev[(size_t)node].x + q.y * prev[(size_t)node].y + q.z * prev[(size_t)node].z + q.w * prev[(size_t)node].w);
+                float ang = 2.f * std::acos(std::min(1.f, cosA));
+                float f = std::min(1.f, follow * (0.45f + ang * 2.5f));  // мелкая дрожь сглаживается сильнее, резкое движение проходит
+                q = slerp(prev[(size_t)node], q, f);
+            }
+            prev[(size_t)node] = q; have[(size_t)node] = 1;
             BoneKey bk;
             bk.frame = frame; bk.r = normalize(q); bk.ease = 0;
-            if (k == 0) { prevY = prevY * (1.f - follow) + p.rootY * follow; bk.t = Vec3(0, prevY, 0); }
-            tr[(size_t)k].keys.push_back(bk);
+            trackFor(node).keys.push_back(bk);
+        }
+        {
+            // подъём корня: в системе родителя корня (у корня родителя нет, это мир модели)
+            BoneKey bk;
+            bk.frame = frame; bk.ease = 0;
+            bk.r = have[(size_t)b.root] ? prev[(size_t)b.root] : Quat();
+            Vec3 up = rotv(conj(parentRest(b.root)), Uy);
+            bk.t = up * prevY;
+            // ключ корня общий: поворот уже записан выше только если корень был «touched», иначе добавляем здесь
+            BoneTrack& rt = trackFor(b.root);
+            if (!rt.keys.empty() && rt.keys.back().frame == frame) rt.keys.back().t = bk.t;
+            else rt.keys.push_back(bk);
         }
         keyed++;
         last = frame;
@@ -279,10 +457,10 @@ int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::stri
     if (!keyed) { if (err) *err = "Человек в видео не найден: нужны плечи и таз в кадре"; return 0; }
     // старые ключи этих костей заменяются
     o->boneTracks.erase(std::remove_if(o->boneTracks.begin(), o->boneTracks.end(), [&](const BoneTrack& t) {
-        for (int k = 0; k < 7; k++) if (ids[k] >= 0 && t.node == ids[k]) return true;
+        for (const auto& n : tr) if (n.node == t.node) return true;
         return false;
     }), o->boneTracks.end());
-    for (auto& t : tr) if (t.node >= 0 && !t.keys.empty()) o->boneTracks.push_back(std::move(t));
+    for (auto& t : tr) if (!t.keys.empty()) o->boneTracks.push_back(std::move(t));
     if (last > proj.frameEnd) proj.frameEnd = last;
     evaluate(frame_);
     return keyed;

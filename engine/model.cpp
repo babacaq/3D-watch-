@@ -1,6 +1,8 @@
 #include "model.h"
 
 #include <unordered_map>
+#include <cstring>
+#include <algorithm>
 
 #include <cstddef>
 #include <functional>
@@ -163,6 +165,19 @@ void Texture::upload() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, video ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, video ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    if (!video) {   // анизотропная фильтрация (расширение есть почти на всех GPU): текстуры под скользящим углом не мылятся
+        static float maxAniso = -1.f;
+        if (maxAniso < 0.f) {
+            maxAniso = 0.f;
+            const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+            glGetError();
+            if (ext && std::strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
+                glGetFloatv(0x84FF /*GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT*/, &maxAniso);
+                if (glGetError() != GL_NO_ERROR) maxAniso = 0.f;
+            }
+        }
+        if (maxAniso > 1.f) glTexParameterf(GL_TEXTURE_2D, 0x84FE /*GL_TEXTURE_MAX_ANISOTROPY_EXT*/, std::min(8.f, maxAniso));
+    }
     uploadedW_ = w; uploadedH_ = h;
 }
 void Texture::update() {

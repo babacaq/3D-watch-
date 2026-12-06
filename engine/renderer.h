@@ -1,6 +1,8 @@
 // Рендерер PrismLab: HDR, PBR, мягкие тени, SSAO, bloom, киношный тон-маппинг, накопление для финального кадра.
 #pragma once
 #include <functional>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "gl_api.h"
@@ -78,6 +80,7 @@ private:
         GLint cam = -1, L = -1, sunCol = -1, lightVP = -1, texel = -1, shadowSoft = -1, shadowOn = -1, pass = -1;
         GLint shadowRaw = -1, uvPerM = -1, shRange = -1, contact = -1, casFar = -1, casUv = -1, nCas = -1, camFwd = -1;
         GLint sp = -1, spIn = -1, glass = -1;
+        GLint texB = -1, bloodMode = -1, blood = -1, bloodCol = -1, bloodOrg = -1;
         GLint wet = -1, snow = -1, fogDen = -1, skyTop = -1, skyHor = -1, skyGnd = -1, skyBright = -1, pl = -1, plc = -1, nPl = -1, outScale = -1, isFloor = -1, fogCol = -1;
     };
     struct FrameLights {
@@ -135,6 +138,8 @@ private:
     float casFar_[3] = {1e9f, 1e9f, 1e9f}, casUv_[3] = {0.1f, 0.1f, 0.1f};
     int shadowSize_ = 2048;
     GLuint whiteTex_ = 0;
+    std::map<std::string, Texture> imgCache_;
+    GLuint imageTexture(const std::string& path, bool srgb);
     MeshData floorMesh_;
     TargetSet rt_, st_;
     LineBatch lines_;

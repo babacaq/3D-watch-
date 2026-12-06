@@ -36,14 +36,18 @@ final class VideoExporter {
     private long lastPtsUs = -1;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private byte[] row = new byte[0];
+    private String audioWav;  // звук сцены (WAV), который нужно вклеить в готовое видео
 
     VideoExporter(Context ctx, ExportDir dir) {
         this.ctx = ctx;
         this.dir = dir;
     }
 
+    void attachAudio(String wavPath) { audioWav = (wavPath == null || wavPath.isEmpty()) ? null : wavPath; }
+
     boolean begin(int w, int h, int fps, int mbps, String name) {
         cleanup();
+        audioWav = null;
         try {
             this.width = w & ~1;
             this.height = h & ~1;
@@ -117,6 +121,23 @@ final class VideoExporter {
             }
             muxer.release();
             muxer = null;
+            if (ok && audioWav != null) {
+                File wav = new File(audioWav);
+                File mixed = new File(ctx.getCacheDir(), "export_mixed.mp4");
+                boolean good = wav.exists() && AudioJobs.muxIntoVideo(temp, wav, mixed) && mixed.length() > 0;
+                if (good) {
+                    temp.delete();
+                    if (!mixed.renameTo(temp)) good = false;
+                }
+                if (!good) {
+                    mixed.delete();
+                    android.util.Log.e("PrismLab", "audio was not added to the video");
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                        android.widget.Toast.makeText(ctx, "Звук не удалось добавить в видео - сохранено без звука", android.widget.Toast.LENGTH_LONG).show());
+                }
+                wav.delete();
+                audioWav = null;
+            }
             if (ok) ok = saveToGallery();
         } catch (Throwable e) {
             android.util.Log.e("PrismLab", "video end failed", e);

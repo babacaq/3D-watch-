@@ -22,17 +22,18 @@ struct Platform {
     std::function<bool(int w, int h, int fps, int mbps, const std::string& name)> videoBegin;
     std::function<bool(const uint8_t* rgba, int w, int h, int index)> videoFrame;
     std::function<bool()> videoEnd;
+    std::function<void(const std::string& wavPath)> videoAudio;  // звук сцены (WAV) для вклейки в видео; вызывается перед videoEnd
     std::function<void()> videoCancel;
     std::function<void(const std::string&)> toast;
     std::string appVersion;                               // версия сборки (из Android)
     std::function<void()> pickExportDir;                  // выбрать папку для экспорта (необязательно)
     std::function<void()> resetExportDir;                 // вернуть папку по умолчанию
     std::function<std::string()> exportDirName;           // как называется выбранная папка (пусто: по умолчанию)
-    std::function<void(int purpose)> pickVideo;           // выбрать видеофайл: 0 - для экрана/ТВ, 1 - движения для R6
-    std::function<std::string()> takeVideoResult;         // строки "prog|ok|err" от Java (разбор видео идёт в фоне)
+    std::function<void(int purpose)> pickMedia;           // выбрать видеофайл: 0 - для экрана/ТВ, 1 - движения для R6
+    std::function<std::string()> takeMediaResult;         // строки "prog|ok|err" от Java (разбор видео идёт в фоне)
 };
 
-enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Render };
+enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render };
 
 struct Modal {
     enum Kind { None, Keypad, Text, List, Confirm, Info, Progress } kind = None;
@@ -58,6 +59,9 @@ struct Settings {
     bool boneLines = false;     // линии между костями (по умолчанию только точки)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
 };
+
+bool readWhole(const std::string& path, std::vector<uint8_t>& out);
+std::string sanitizeName(const std::string& name);
 
 class App {
 public:
@@ -86,6 +90,7 @@ public:
     void frame(double nowSec);
     bool onBack();
     void onPause();
+    void stopAudio() { audio_.stop(); audioWantOpen_ = false; playing_ = false; }  // приложение ушло в фон
     void setTargetFbo(GLuint f) { targetFbo_ = f; }
 
     bool importModelData(const std::string& displayName, const uint8_t* d, size_t n, const FileReader& rd, std::string* err);
@@ -98,6 +103,10 @@ public:
 
     // для тестов
     void setTab(Tab t) { tab_ = t; }
+    void setPlaying(bool p) { playing_ = p; }
+    void openProjectMenu() { projectMenu(); }
+    bool buildAudioMix(MixState& st) const { scene.buildMix(st, audioListener()); return !st.empty(); }
+    const AudioOutput& audioOut() const { return audio_; }
     void startEditor() { home_ = false; }
     bool atHome() const { return home_; }
     bool landscape() const { return land_; }
@@ -193,8 +202,21 @@ private:
     bool slide(const Rect& r, const std::string& label, float& v, float lo, float hi, const char* fmt, float perDp, std::function<void(float)> apply);
     void propF(Object& o, const std::string& label, std::function<float&(Object&)> ref, float lo, float hi, const char* fmt, float perDp);
     void transformRows(Object& o);
-    void videoSection(Object& o);                    // свойства видео у телевизора / экрана
-    void poseSection(Object& o);                     // перенос движений с видео на R6
+    void videoSection(Object& o);
+    void projectMenu();                               // меню проекта: сохранить, переименовать, в файл, из файла
+    void exportProjectPack();
+    bool importProjectPack(const std::string& path);
+    void openProjectFilePicker();
+    int importCounter_ = 0;
+    void audioVideoSection(Object& o);               // звук телевизора
+    void panelAudio(const Rect& r);                  // вкладка «Звук»
+    void audioTick();                                // каждый кадр: что играть сейчас
+    AudioListener audioListener() const;             // слушатель = активная камера
+    int audioExportBegin();                          // 1 - звук будет в видео
+    void audioExportFrame(int index);
+    void audioExportEnd(bool ok);                    // свойства видео у телевизора / экрана
+    void poseSection(Object& o);
+    void materialSection(Object& o);                 // кровь на одежде и смена текстуры по ключам                     // перенос движений с видео на R6
     void pollVideoJobs(double now);                  // результаты фоновой работы Java с видео
     void applyPoseFile(int objId, const std::string& path, const std::string& label);
     int curFrame() const { return (int)std::lround(frameF_); }
@@ -267,8 +289,8 @@ private:
     void viewPreset(int i);
     Rect rTop_, rVP_, rTL_, rPanel_, rTab_;
     Tab tab_ = Tab::None;
-    ScrollState scrollScene_, scrollObj_, scrollAnim_, scrollRender_, scrollBones_, scrollPhys_, scrollFx_, scrollBar_, scrollHome_;
-    float contentScene_ = 0, contentObj_ = 0, contentAnim_ = 0, contentRender_ = 0, contentBones_ = 0, contentPhys_ = 0, contentFx_ = 0, contentBar_ = 0, contentHome_ = 0;
+    ScrollState scrollAudio_, scrollScene_, scrollObj_, scrollAnim_, scrollRender_, scrollBones_, scrollPhys_, scrollFx_, scrollBar_, scrollHome_;
+    float contentAudio_ = 0, contentScene_ = 0, contentObj_ = 0, contentAnim_ = 0, contentRender_ = 0, contentBones_ = 0, contentPhys_ = 0, contentFx_ = 0, contentBar_ = 0, contentHome_ = 0;
     bool land_ = false;
 
     // стартовый экран
@@ -332,6 +354,16 @@ private:
     Vec3 eye_;
     View view_;
     Rect viewRect_;  // область, куда реально рисуется 3D (с учётом полос вида из камеры)
+
+    // звук
+    AudioOutput audio_;
+    int selSound_ = -1;
+    double audioIdleAt_ = 0;
+    bool audioWantOpen_ = false;
+    WavWriter expWav_;
+    AudioMixer expMixer_;
+    std::string expWavPath_;
+    bool expHasAudio_ = false;
 
     // воспроизведение
     bool playing_ = false;

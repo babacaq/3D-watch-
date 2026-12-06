@@ -16,4 +16,4 @@ target_include_directories(prismlab PRIVATE ${ROOT}/engine)
 target_compile_options(prismlab PRIVATE -Wall)
 # ANativeActivity_onCreate должен остаться в библиотеке
 set_target_properties(prismlab PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
-target_link_libraries(prismlab app_glue android EGL GLESv3 log z)
+target_link_libraries(prismlab app_glue android EGL GLESv3 log z aaudio)

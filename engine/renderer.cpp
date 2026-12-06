@@ -1,5 +1,7 @@
 #include "renderer.h"
 
+#include <fstream>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -48,6 +50,7 @@ uniform float u_cutoff, u_metal, u_rough, u_nScale, u_texel, u_shadowSoft, u_pas
 uniform vec3 u_emis, u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd;
 uniform vec4 u_tint; uniform mat4 u_lightVP[3];
 uniform vec4 u_pl[8]; uniform vec3 u_plc[8]; uniform vec4 u_sp[8]; uniform float u_spIn[8]; uniform int u_glass;
+uniform sampler2D u_texB; uniform int u_bloodMode; uniform vec4 u_blood; uniform vec3 u_bloodCol, u_bloodOrg;  // кровь: x прогресс, y масштаб, z зерно, w засохшесть; org: xy центр, z блеск
 out vec4 o;
 const float PI = 3.14159265;
 const vec2 POIS[16] = vec2[](vec2(-0.94201624,-0.39906216), vec2(0.94558609,-0.76890725), vec2(-0.094184101,-0.92938870), vec2(0.34495938,0.29387760),
@@ -55,6 +58,33 @@ const vec2 POIS[16] = vec2[](vec2(-0.94201624,-0.39906216), vec2(0.94558609,-0.7
   vec2(0.44323325,-0.97511554), vec2(0.53742981,-0.47373420), vec2(-0.26496911,-0.41893023), vec2(0.79197514,0.19090188),
   vec2(-0.24188840,0.99706507), vec2(-0.81409955,0.91437590), vec2(0.19984126,0.78641367), vec2(0.14383161,-0.14100790));
 float hash(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), f.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), f.x), f.y); }
+float fbm(vec2 p){ float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5; } return s; }
+// Процедурная кровь: пятно растекается от центра к краям (граница рваная) + капли и брызги, которые появляются по мере роста прогресса.
+float bloodMaskProc(vec2 uv){
+  float p = u_blood.x;
+  vec2 off = vec2(u_blood.z * 13.7, u_blood.z * 7.3);
+  vec2 q = uv * u_blood.y + off;
+  float d = length(uv - u_bloodOrg.xy);
+  float n = fbm(q * 1.6);
+  float amp = smoothstep(0.0, 0.35, p);
+  float R = p * 1.05;
+  float edge = d - (n - 0.45) * 0.55 * amp;
+  float stain = 1.0 - smoothstep(R - 0.10, R, edge);
+  vec2 g = q * 2.2; vec2 ig = floor(g), fg = fract(g);
+  float drops = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 c = vec2(float(i), float(j)), id = ig + c;
+    vec2 jit = vec2(h21(id + 3.1), h21(id + 7.7));
+    float act = h21(id + 11.3), rad = 0.10 + 0.28 * h21(id + 5.5);
+    vec2 uvc = ((id + jit) / 2.2 - off) / u_blood.y;
+    float grow = smoothstep(act - 0.05, act + 0.15, p * 1.3 - length(uvc - u_bloodOrg.xy) * 0.8);
+    drops = max(drops, (1.0 - smoothstep(rad * 0.6, rad, length(fg - c - jit))) * grow);
+  }
+  return max(stain, drops);
+}
 vec3 skyAt(vec3 d){
   float h = d.y;
   vec3 up = mix(u_skyHor, u_skyTop, pow(clamp(h, 0.0, 1.0), 0.6));
@@ -127,14 +157,14 @@ mat3 cotangentFrame(vec3 N, vec3 p, vec2 uv){
   float invmax = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
   return mat3(T * invmax, B * invmax, N);
 }
-vec3 brdf(vec3 N, vec3 V, vec3 L, vec3 diff, vec3 F0, float a2, float NoV){
+vec3 brdf(vec3 N, vec3 V, vec3 L, vec3 diff, vec3 F0, float a2, float NoV, vec3 ms){
   vec3 H = normalize(V + L + vec3(1e-5));
   float NoL = clamp(dot(N, L), 0.0, 1.0), NoH = clamp(dot(N, H), 0.0, 1.0), VoH = clamp(dot(V, H), 0.0, 1.0);
   float d = NoH * NoH * (a2 - 1.0) + 1.0;
   float D = a2 / (PI * d * d + 1e-6);
   float Vis = 0.5 / (NoL * sqrt(NoV * NoV * (1.0 - a2) + a2) + NoV * sqrt(NoL * NoL * (1.0 - a2) + a2) + 1e-4);
   vec3 F = F0 + (1.0 - F0) * pow(1.0 - VoH, 5.0);
-  return diff / PI * (1.0 - F) + D * Vis * F;
+  return diff / PI * (1.0 - F) + D * Vis * F * ms;   // ms: компенсация потерянной энергии многократного рассеяния
 }
 void main(){
   vec3 Ng = normalize(v_n);
@@ -152,6 +182,22 @@ void main(){
   float rough = u_rough, metal = u_metal;
   if (u_hasMR != 0) { vec3 mr = texture(u_texMR, v_uv).rgb; rough *= mr.g; metal *= mr.b; }
   vec3 albedo = col.rgb;
+  if (u_glass == 0 && u_bloodMode != 0 && u_blood.x > 0.002) {   // кровь на одежде: цвет и блеск меняются, альфа одежды не трогается
+    float m;
+    if (u_bloodMode == 2) {
+      float tv = texture(u_texB, v_uv * (u_blood.y / 3.0)).r;
+      float thr = 1.0 - clamp(u_blood.x * 1.7 - length(v_uv - u_bloodOrg.xy) * 0.9, 0.0, 1.0);
+      m = smoothstep(thr - 0.06, thr + 0.06, tv) * smoothstep(0.0, 0.04, u_blood.x);
+    } else m = bloodMaskProc(v_uv);
+    m *= baseT.a;
+    vec3 bc = u_bloodCol * (0.7 + 0.6 * fbm(v_uv * u_blood.y * 6.0));
+    bc = mix(bc, bc * vec3(0.55, 0.35, 0.3), u_blood.w);
+    bc *= mix(1.0, 0.6, smoothstep(0.55, 1.0, m));
+    albedo = mix(albedo, bc, m * 0.96);
+    float fresh = 1.0 - u_blood.w;
+    rough = mix(rough, mix(0.6, mix(0.5, 0.1, u_bloodOrg.z), fresh), m);
+    metal *= 1.0 - m;
+  }
   if (u_glass == 0) {   // погода: снег ложится на верхние грани, мокрое темнее и глянцевее
     float upF = smoothstep(0.55, 0.92, Ng.y);
     float sn = u_snow * upF;
@@ -164,9 +210,18 @@ void main(){
   }
   rough = clamp(rough, 0.045, 1.0);
   float a = rough * rough, a2 = a * a;
+  {   // анти-алиасинг бликов: мелкие неровности нормали (карта нормалей, кривизна) расширяют блик вместо мерцающих искр
+    vec3 dnx = dFdx(N), dny = dFdy(N);
+    float variance = 0.25 * (dot(dnx, dnx) + dot(dny, dny));
+    a2 = clamp(a2 + min(2.0 * variance, 0.18), 0.0, 1.0);
+    rough = sqrt(sqrt(a2));
+  }
   vec3 F0 = mix(vec3(0.04), albedo, metal);
   vec3 diff = albedo * (1.0 - metal);
   float ao = u_hasO != 0 ? texture(u_texO, v_uv).r : 1.0;
+  vec2 ab = envBRDF(rough, NoV);
+  vec3 ms = 1.0 + F0 * (1.0 / max(ab.x + ab.y, 0.05) - 1.0);   // многократное рассеяние: шероховатые металлы не темнеют
+  float a2sun = a2 + 0.00006;                                   // у солнца есть угловой размер - блик не бывает точкой
   vec3 emis = u_emis;
   if (u_hasE != 0) emis *= texture(u_texE, v_uv).rgb;
 
@@ -175,7 +230,7 @@ void main(){
   float NoLs = max(dot(N, L), 0.0);
   if (NoLs > 0.0 && dot(u_sunCol, vec3(1.0)) > 0.0) {
     float sh = shadowAt(v_w, Ng, max(dot(Ng, L), 0.0));
-    Lo += brdf(N, V, L, diff, F0, a2, NoV) * u_sunCol * NoLs * sh;
+    Lo += brdf(N, V, L, diff, F0, a2sun, NoV, ms) * u_sunCol * NoLs * sh;
   }
   for (int i = 0; i < 8; i++) {
     if (i >= u_nPl) break;
@@ -186,13 +241,16 @@ void main(){
     float nl = max(dot(N, Lp), 0.0);
     float cone = 1.0;
     if (u_sp[i].w > -1.5) { float cd = dot(-Lp, u_sp[i].xyz); cone = smoothstep(u_sp[i].w, u_spIn[i], cd); cone *= cone; }
-    Lo += brdf(N, V, Lp, diff, F0, a2, NoV) * u_plc[i] * (w * w / (d2 + 0.05)) * nl * cone;
+    Lo += brdf(N, V, Lp, diff, F0, a2, NoV, ms) * u_plc[i] * (w * w / (d2 + 0.05)) * nl * cone;
   }
   vec3 irr = irradiance(N);
   vec3 R = reflect(-V, N);
   vec3 env = mix(skyAt(R), irradiance(R), smoothstep(0.08, 0.85, rough));
-  vec2 ab = envBRDF(rough, NoV);
-  vec3 amb = (diff * irr + env * (F0 * ab.x + ab.y)) * ao;
+  vec3 specE = F0 * ab.x + ab.y;
+  // затенение бликов окружения: зажатое место не отражает небо (Lagarde) + отражение, уходящее под поверхность, гаснет
+  float specOcc = clamp(pow(NoV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+  float hor = clamp(1.0 + 1.2 * min(dot(R, Ng), 0.0), 0.0, 1.0); hor *= hor;
+  vec3 amb = diff * irr * (1.0 - specE) * ao + env * specE * ms * specOcc * hor;
   vec3 lit = Lo + amb + emis;
   if (u_isFloor != 0) {
     float dist = length(v_w - u_cam);
@@ -700,6 +758,7 @@ bool Renderer::buildPrograms() {
         auto u = [&](const char* n) { return glGetUniformLocation(p, n); };
         L.vp = u("u_vp"); L.model = u("u_model"); L.nrm = u("u_nrm"); L.joints = u("u_joints"); L.skinned = u("u_skinned");
         L.tex = u("u_tex"); L.texMR = u("u_texMR"); L.texN = u("u_texN"); L.texE = u("u_texE"); L.texO = u("u_texO"); L.shadow = u("u_shadow"); L.shadowRaw = u("u_shadowRaw"); L.casFar = u("u_casFar"); L.casUv = u("u_casUv"); L.nCas = u("u_nCas"); L.camFwd = u("u_camFwd"); L.shRange = u("u_shRange");
+        L.texB = u("u_texB"); L.bloodMode = u("u_bloodMode"); L.blood = u("u_blood"); L.bloodCol = u("u_bloodCol"); L.bloodOrg = u("u_bloodOrg");
         L.hasTex = u("u_hasTex"); L.hasMR = u("u_hasMR"); L.hasN = u("u_hasN"); L.hasE = u("u_hasE"); L.hasO = u("u_hasO");
         L.alphaMode = u("u_alphaMode"); L.cutoff = u("u_cutoff"); L.metal = u("u_metal"); L.rough = u("u_rough"); L.nScale = u("u_nScale");
         L.emis = u("u_emis"); L.tint = u("u_tint"); L.useVC = u("u_useVC");
@@ -860,6 +919,8 @@ void Renderer::release() {
     rawSampler_ = 0;
     for (int k = 0; k < 3; k++) { if (shadowFboL_[k]) glDeleteFramebuffers(1, &shadowFboL_[k]); shadowFboL_[k] = 0; }
     if (shadowTex_) glDeleteTextures(1, &shadowTex_);
+    for (auto& kv : imgCache_) kv.second.release();
+    imgCache_.clear();
     if (whiteTex_) glDeleteTextures(1, &whiteTex_);
     if (emptyVao_) glDeleteVertexArrays(1, &emptyVao_);
     shadowFbo_ = shadowTex_ = whiteTex_ = emptyVao_ = 0;
@@ -1223,6 +1284,28 @@ void Renderer::shadowPass(Scene& sc, const FrameLights& fl, int pass, Mat4& ligh
     glDisable(GL_POLYGON_OFFSET_FILL);
 }
 
+// Картинки с диска (маска крови, сменные текстуры): декодируются один раз, неудача тоже запоминается.
+GLuint Renderer::imageTexture(const std::string& path, bool srgb) {
+    auto it = imgCache_.find(path);
+    if (it != imgCache_.end()) return it->second.id;
+    Texture t;
+    t.srgb = srgb;
+    {
+        std::ifstream f(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        Image im;
+        std::string err;
+        if (!data.empty() && decodeImage(data.data(), data.size(), im, &err) && im.w > 0 && im.h > 0 && im.w <= 8192 && im.h <= 8192) {
+            t.w = im.w; t.h = im.h; t.rgba = std::move(im.rgba);
+            t.upload();
+            t.rgba.clear(); t.rgba.shrink_to_fit();
+        }
+    }
+    GLuint id = t.id;
+    imgCache_[path] = std::move(t);
+    return id;
+}
+
 // ============================================================ отрисовка объектов
 void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
     // порядок для прозрачных: дальние сначала
@@ -1267,11 +1350,16 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                 glUniformMatrix4fv(L.model, 1, GL_FALSE, M.m);
                 glUniform1i(L.skinned, skinned ? 1 : 0);
                 bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
+                GLuint baseId = tex ? m.textures[md.texture].id : 0;
+                if (tex && o.swapTex >= 0 && md.texture == o.swapTex && o.texNow >= 1 && o.texNow <= (int)o.texSlots.size()) {
+                    GLuint alt = imageTexture(o.texSlots[(size_t)o.texNow - 1], true);  // смена текстуры по ключу
+                    if (alt) baseId = alt;
+                }
                 glUniform1i(L.hasTex, tex ? 1 : 0);
                 glUniform1i(L.alphaMode, md.alphaMode);
                 glUniform1f(L.cutoff, md.alphaCutoff);
                 glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, tex ? m.textures[md.texture].id : whiteTex_);
+                glBindTexture(GL_TEXTURE_2D, tex ? baseId : whiteTex_);
                 if (pass != 0) {
                     Mat4 inv = inverse(M);
                     float n3[9];
@@ -1297,6 +1385,22 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                         glUniform3f(L.emis, md.emissive[0], md.emissive[1], md.emissive[2]);
                     }
                     glUniform1f(L.nScale, md.normalScale);
+                    {   // кровь на одежде
+                        const BloodSettings& bl = o.blood;
+                        int mode = 0;
+                        if (!o.glass && tex && o.bloodNow > 0.002f && (bl.target < 0 || bl.target == md.texture)) mode = 1;
+                        GLuint maskId = 0;
+                        if (mode && !bl.maskPath.empty()) { maskId = imageTexture(bl.maskPath, false); if (maskId) mode = 2; }
+                        glUniform1i(L.bloodMode, mode);
+                        if (mode) {
+                            glUniform4f(L.blood, o.bloodNow, bl.scale, bl.seed, bl.dry);
+                            glUniform3f(L.bloodCol, bl.color[0], bl.color[1], bl.color[2]);
+                            glUniform3f(L.bloodOrg, bl.ox, bl.oy, bl.gloss);
+                        }
+                        glActiveTexture(GL_TEXTURE7);
+                        glBindTexture(GL_TEXTURE_2D, maskId ? maskId : whiteTex_);
+                        glActiveTexture(GL_TEXTURE0);
+                    }
                     glUniform1i(L.glass, o.glass ? 1 : 0);
                     if (o.glass) {
                         glUniform4f(L.tint, o.color[0], o.color[1], o.color[2], o.glassAlpha);
@@ -1430,7 +1534,7 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glUniform1f(L_.shadowSoft, r.shadowSoft);
     glUniform1f(L_.pass, (float)pass);
     glUniform1f(L_.outScale, outScale_);
-    glUniform1i(L_.tex, 0); glUniform1i(L_.texMR, 1); glUniform1i(L_.texN, 2); glUniform1i(L_.texE, 3); glUniform1i(L_.texO, 4); glUniform1i(L_.shadow, 5);
+    glUniform1i(L_.tex, 0); glUniform1i(L_.texMR, 1); glUniform1i(L_.texN, 2); glUniform1i(L_.texE, 3); glUniform1i(L_.texO, 4); glUniform1i(L_.shadow, 5); glUniform1i(L_.texB, 7);
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
     glActiveTexture(GL_TEXTURE6);

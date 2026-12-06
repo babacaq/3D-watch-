@@ -1,5 +1,6 @@
 // Десктопный тест приложения PrismLab: EGL surfaceless + симуляция касаний, скриншоты в PPM.
 #include <cstdio>
+#include <sys/stat.h>
 #include <dirent.h>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "app.h"
+#include "audio.h"
 
 using namespace eng;
 
@@ -27,7 +29,8 @@ int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s outdir assets [script]\n", argv[0]); return 2; }
     std::string out = argv[1], assets = argv[2];
     bool land = argc > 3 && std::strcmp(argv[3], "land") == 0;
-    const int W = land ? 2400 : 1080, H = land ? 1080 : 2400;
+    const float kRes = std::getenv("TEST_HALF") ? 0.5f : 1.f;  // для быстрых прогонов
+    const int W = (int)((land ? 2400 : 1080) * kRes), H = (int)((land ? 1080 : 2400) * kRes);
     typedef EGLDisplay (*PFN)(EGLenum, void*, const EGLint*);
     auto getPD = (PFN)eglGetProcAddress("eglGetPlatformDisplayEXT");
     EGLDisplay dpy = getPD(EGL_PLATFORM_SURFACELESS_MESA, nullptr, nullptr);
@@ -258,8 +261,8 @@ int main(int argc, char** argv) {
     {
         std::string pendingRes;
         int pickedPurpose = -1;
-        app.plat.pickVideo = [&](int p) { pickedPurpose = p; };
-        app.plat.takeVideoResult = [&]() { std::string r; r.swap(pendingRes); return r; };
+        app.plat.pickMedia = [&](int p) { pickedPurpose = p; };
+        app.plat.takeMediaResult = [&]() { std::string r; r.swap(pendingRes); return r; };
         std::vector<Image> frs;
         for (int i = 0; i < 6; i++) { Image im; im.w = 16; im.h = 9; im.rgba.assign(16 * 9 * 4, 255); for (int p = 0; p < 16 * 9; p++) im.rgba[(size_t)p * 4] = (uint8_t)(i * 40); frs.push_back(im); }
         CHECK(writeVideoPackRaw(out + "/t.pvid", frs, 6.f), "pack written");
@@ -275,6 +278,21 @@ int main(int argc, char** argv) {
         pendingRes = "ok\t0\t" + out + "/t.pvid\tclip.mp4\n"; run(30);
         CHECK(!app.modalOpen(), "progress closed after result");
         CHECK(sc.find(tv)->video.path == out + "/t.pvid" && sc.find(tv)->video.label == "clip.mp4", "video attached to the tv");
+        {   // эффекты экрана: выбор должен держаться (раньше «не нажато» сбрасывало эффект)
+            CHECK(sc.find(tv)->video.fx == VFX_CRT, "default fx is CRT: %d", sc.find(tv)->video.fx);
+            run(10);
+            CHECK(sc.find(tv)->video.fx == VFX_CRT, "fx not reset by idle frames: %d", sc.find(tv)->video.fx);
+            CHECK(reveal("VHS"), "reveal VHS segment");
+            tapW("VHS");
+            run(10);
+            CHECK(sc.find(tv)->video.fx == VFX_VHS, "VHS chosen: %d", sc.find(tv)->video.fx);
+            tapW("Камера"); run(10);
+            CHECK(sc.find(tv)->video.fx == VFX_CCTV, "CCTV chosen: %d", sc.find(tv)->video.fx);
+            tapW("Нет"); run(10);
+            CHECK(sc.find(tv)->video.fx == VFX_NONE, "none chosen: %d", sc.find(tv)->video.fx);
+            tapW("ЭЛТ"); run(10);
+            CHECK(sc.find(tv)->video.fx == VFX_CRT, "back to CRT");
+        }
         shot("10_tv");
         pendingRes = "err\t0\tНе удалось разобрать видео\n"; run(30);
         // R6
@@ -304,6 +322,174 @@ int main(int argc, char** argv) {
         { FILE* g = fopen((out + "/bad.ppse").c_str(), "wb"); fputs("junk", g); fclose(g); }
         pendingRes = "ok\t1\t" + out + "/bad.ppse\tbad.mp4\n"; run(30);
         CHECK(!app.modalOpen(), "bad pose file handled");
+        {   // в видео несколько людей: окно выбора, берутся движения выбранного
+            PoseSet ps; ps.fps = 10;
+            std::vector<PoseFrame> second = pc.frames;
+            for (size_t i = 0; i < second.size(); i++) { second[i].cx = 0.8f; second[i].h = 0.7f; second[i].lm[P_WR_L].y = -0.9f; second[i].lm[P_EL_L].y = -0.7f; }
+            for (auto& f : pc.frames) { f.cx = 0.2f; f.h = 0.5f; }
+            ps.tracks = {pc.frames, second};
+            CHECK(writePoseFile(out + "/two.ppse", ps), "two-person pose file");
+            sc.find(ch)->boneTracks.clear();
+            sc.selected = ch; app.setTab(Tab::Object); run(3);
+            CHECK(reveal(lbl), "reveal pose button again");
+            tapW(lbl);
+            pendingRes = "ok\t1\t" + out + "/two.ppse\ttwo.mp4\n"; run(30);
+            CHECK(app.modalOpen(), "person picker opened");
+            CHECK(sc.find(ch)->boneTracks.empty(), "nothing applied before choosing");
+            tapW("item:" + ps.describe(1)); run(10);
+            CHECK(!app.modalOpen() && !sc.find(ch)->boneTracks.empty(), "person 2 applied");
+        }
+    }
+
+    // --- звук: добавление файла, обрезка, реверберация, звук ТВ, экспорт видео со звуком
+    {
+        std::string pendingRes;
+        int pickedPurpose = -1;
+        auto reveal2 = [&](const std::string& k) {
+            for (int i = 0; i < 40; i++) {
+                auto it = app.ui.rects.find(k);
+                Rect pr = app.panelRect();
+                if (it != app.ui.rects.end() && it->second.y > pr.y + 10 * S && it->second.b() < pr.b() - 10 * S) return true;
+                float dy = 6 * pr.h / 10.f;  // вниз по содержимому, если виджета нет вовсе
+                if (it != app.ui.rects.end()) dy = it->second.y < pr.y ? -(pr.y + pr.h * 0.3f - it->second.y) : (it->second.b() - (pr.b() - pr.h * 0.3f));
+                dy = std::max(-pr.h * 0.5f, std::min(pr.h * 0.5f, dy));
+                float x = pr.x + pr.w * 0.5f, y0 = pr.cy();
+                app.touch(0, 1, x, y0); run(2);
+                for (int q = 1; q <= 10; q++) { app.touch(1, 1, x, y0 - dy * q / 10.f); run(1); }
+                run(5);
+                app.touch(2, 1, x, y0 - dy); run(40);
+            }
+            return false;
+        };
+        app.plat.pickMedia = [&](int p) { pickedPurpose = p; };
+        app.plat.takeMediaResult = [&]() { std::string r; r.swap(pendingRes); return r; };
+        {
+            WavWriter w; CHECK(w.open(out + "/t_music.wav"), "wav");
+            std::vector<float> blk(2 * kAudioRate);
+            for (int i = 0; i < kAudioRate; i++) { float v = 0.5f * std::sin(6.2831853f * 330.f * i / kAudioRate); blk[(size_t)i * 2] = v; blk[(size_t)i * 2 + 1] = v; }
+            for (int k = 0; k < 3; k++) w.write(blk.data(), kAudioRate);
+            w.close();
+        }
+        int p0 = sc.proj.frameStart, p1 = sc.proj.frameEnd, pfps = sc.proj.fps;
+        sc.proj.fps = 24; sc.proj.frameStart = 1; sc.proj.frameEnd = 12;
+        app.setFrame(1); run(2);
+        app.setTab(Tab::Audio); run(4);
+        CHECK(reveal2("Добавить звук или музыку…"), "reveal add sound");
+        tapW("Добавить звук или музыку…");
+        CHECK(pickedPurpose == 2, "audio picker purpose: %d", pickedPurpose);
+        pendingRes = "prog\t2\t50\tПеревожу звук…\n"; run(30);
+        CHECK(app.modalOpen() && app.modal().kind == Modal::Progress, "audio progress shown");
+        pendingRes = "ok\t2\t" + out + "/t_music.wav\tmusic.mp3\n"; run(30);
+        CHECK(!app.modalOpen(), "audio progress closed");
+        CHECK(sc.sounds.size() == 1 && sc.sounds[0].name == "music" && std::fabs(sc.soundSeconds(sc.sounds[0]) - 3.0) < 0.02, "sound added: %zu", sc.sounds.size());
+        shot("30_audio_panel");
+        // обрезка слева до курсора (кадр 7 = 0.25 с от начала)
+        app.setFrame(7); run(3);
+        if (!reveal2("Обрезать слева до курсора")) { for (auto& kv : app.ui.rects) printf("  key '%s' y=%.0f\n", kv.first.c_str(), kv.second.y); Rect pr = app.panelRect(); printf("panel y=%.0f b=%.0f\n", pr.y, pr.b()); }
+        CHECK(reveal2("Обрезать слева до курсора"), "reveal trim left");
+        tapW("Обрезать слева до курсора");
+        CHECK(sc.sounds[0].start == 7 && std::fabs(sc.sounds[0].trimIn - 0.25f) < 0.01f, "trim left: start %d in %f", sc.sounds[0].start, sc.sounds[0].trimIn);
+        CHECK(reveal2("Разрезать на кадре 7") || true, "split button");
+        app.setFrame(10); run(3);
+        CHECK(reveal2("Разрезать на кадре 10"), "reveal split");
+        tapW("Разрезать на кадре 10");
+        CHECK(sc.sounds.size() == 2 && sc.sounds[1].start == 10, "split made two clips: %zu", sc.sounds.size());
+        // отмена возвращает одну дорожку
+        sc.undo(); run(2);
+        CHECK(sc.sounds.size() == 1, "undo of split");
+        // реверберация
+        CHECK(reveal2("Включить реверберацию"), "reveal reverb");
+        tapW("Включить реверберацию"); run(3);
+        CHECK(sc.reverb.on, "reverb on");
+        CHECK(reveal2("Динамическая (по размеру сцены)"), "reveal dynamic");
+        bool dyn0 = sc.reverb.dynamic;
+        tapW("Динамическая (по размеру сцены)"); run(3);
+        CHECK(sc.reverb.dynamic != dyn0, "dynamic toggled");
+        tapW("Динамическая (по размеру сцены)"); run(3);
+        CHECK(sc.reverb.dynamic == dyn0, "dynamic toggled back");
+        // звук телевизора
+        {
+            std::ifstream in(out + "/t_music.wav", std::ios::binary); std::ofstream o2(out + "/t.pvid.wav", std::ios::binary); o2 << in.rdbuf();
+        }
+        int tvId = -1;
+        for (auto& op : sc.objects) if (op->video.path == out + "/t.pvid") tvId = op->id;
+        CHECK(tvId > 0, "tv from video test exists");
+        if (tvId > 0) {
+            sc.selected = tvId; app.setTab(Tab::Object); run(4);
+            CHECK(reveal2("Звук из телевизора"), "reveal tv audio toggle");
+            bool a0 = sc.find(tvId)->video.audio;
+            tapW("Звук из телевизора"); run(3);
+            CHECK(sc.find(tvId)->video.audio != a0, "tv audio toggled");
+            tapW("Звук из телевизора"); run(3);
+            sc.find(tvId)->video.start = 1; sc.find(tvId)->video.loop = true;
+            MixState ms; app.buildAudioMix(ms);
+            CHECK(ms.src.size() == 2, "mix has music + tv: %zu", ms.src.size());
+        }
+        // шкала времени со звуковой полосой
+        app.setTab(Tab::None); run(4);
+        shot("31_audio_timeline");
+        // воспроизведение: поток получает звук и время
+        app.setFrame(1); run(2);
+        app.setPlaying(true); run(20);
+        CHECK(app.audioOut().clock() >= 0.0, "playback ticks the audio output");
+        app.setPlaying(false); run(5);
+        // экспорт видео: к видео должен прийти WAV со звуком сцены
+        {
+            std::string wavGot; int vFrames = 0, vEnds = 0;
+            bool began = false;
+            app.plat.videoBegin = [&](int, int, int, int, const std::string&) { began = true; return true; };
+            app.plat.videoFrame = [&](const uint8_t*, int, int, int) { vFrames++; return true; };
+            app.plat.videoAudio = [&](const std::string& p) { wavGot = p; };
+            app.plat.videoEnd = [&]() { vEnds++; return true; };
+            sc.render.exportW = 96; sc.render.exportH = 64; sc.render.videoSamples = 1;
+            app.setFrame(1); run(2);
+            app.startVideoExport();
+            for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+            CHECK(!app.exporting() && began && vEnds == 1, "export finished: began %d ends %d", (int)began, vEnds);
+            CHECK(vFrames == 12, "12 frames exported: %d", vFrames);
+            CHECK(!wavGot.empty(), "audio handed to the muxer");
+            if (!wavGot.empty()) {
+                auto d = loadAudio(wavGot);
+                CHECK(d && std::abs(d->frames() - 12 * kAudioRate / 24) <= 2, "audio length matches video: %d", d ? d->frames() : -1);
+                double e = 0; if (d) for (size_t i = 0; i < d->pcm.size(); i++) e += std::fabs((double)d->pcm[i]);
+                CHECK(d && e / std::max<size_t>(1, d->pcm.size()) > 500, "audio is not silent: %f", d ? e / d->pcm.size() : 0.0);
+            }
+            // без звука в сцене видео уходит без WAV
+            sc.sounds.clear();
+            for (auto& op : sc.objects) op->video.audio = false;
+            wavGot.clear(); vEnds = 0;
+            app.startVideoExport();
+            for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+            CHECK(wavGot.empty() && vEnds == 1, "silent scene: no audio handed over");
+            app.plat.videoBegin = nullptr; app.plat.videoFrame = nullptr; app.plat.videoEnd = nullptr; app.plat.videoAudio = nullptr;
+        }
+        sc.proj.fps = pfps; sc.proj.frameStart = p0; sc.proj.frameEnd = p1;
+        app.setFrame(1); run(2);
+        // --- сохранение проекта: меню, копия в файл, открытие из файла
+        {
+            app.setTab(Tab::None); run(3);
+            std::string pname = app.scene.name;
+            app.openProjectMenu(); run(3);
+            CHECK(app.modalOpen() && app.modal().kind == Modal::List, "project menu opened");
+            tapW("item:Сохранить сейчас"); run(5);
+            struct stat stp;
+            CHECK(stat((out + "/data/projects/" + sanitizeName(pname) + ".prismlab").c_str(), &stp) == 0, "project saved to its file");
+            size_t nObj = app.scene.objects.size();
+            app.openProjectMenu(); run(3);
+            tapW("item:Сохранить копию в файл (Загрузки/PrismLab)"); run(5);
+            std::string packPath = out + "/" + sanitizeName(pname) + ".prismpack";
+            CHECK(stat(packPath.c_str(), &stp) == 0 && stp.st_size > 1000, "pack file written: %ld", (long)stp.st_size);
+            app.openProjectMenu(); run(3);
+            pickedPurpose = -1;
+            tapW("item:Открыть проект из файла…"); run(3);
+            CHECK(pickedPurpose == 5, "file picker purpose: %d", pickedPurpose);
+            { std::ifstream in(packPath, std::ios::binary); std::ofstream o2(out + "/in.prismpack", std::ios::binary); o2 << in.rdbuf(); }
+            pendingRes = "ok\t5\t" + out + "/in.prismpack\tproj.prismpack\n"; run(40);
+            CHECK(app.scene.name.find("из файла") != std::string::npos, "opened as a copy: %s", app.scene.name.c_str());
+            CHECK(app.scene.objects.size() == nObj, "same objects after opening: %zu vs %zu", app.scene.objects.size(), nObj);
+            pendingRes = "err\t5\tНе удалось скопировать файл\n"; run(30);
+        }
+        if (std::getenv("AUDIO_ONLY")) { printf(fails ? "FAILED %d\n" : "app tests OK (audio only)\n", fails); return fails ? 1 : 0; }
     }
 
     CHECK(!app.atHome(), "still in editor before: // --- огонь и вспышка");

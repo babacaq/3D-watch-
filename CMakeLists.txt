@@ -11,6 +11,7 @@ find_library(EGLLIB NAMES EGL libEGL.so.1)
 find_package(ZLIB REQUIRED)
 
 add_executable(physics_test tests/physics_test.cpp engine/physics.cpp)
+add_executable(audio_test tests/audio_test.cpp engine/audio.cpp)
 add_executable(import_test tests/import_test.cpp ${ENGINE_SRC})
 add_executable(scene_test tests/scene_test.cpp ${ENGINE_SRC})
 add_executable(render_test tests/render_test.cpp ${ENGINE_SRC})

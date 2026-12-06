@@ -127,6 +127,7 @@ public class MainActivity extends NativeActivity {
     public boolean videoBegin(int w, int h, int fps, int mbps, String name) { return video.begin(w, h, fps, mbps, name); }
     public boolean videoFrame(java.nio.ByteBuffer rgba, int w, int h, int index) { return video.frame(rgba, w, h, index); }
     public boolean videoEnd() { return video.end(); }
+    public void videoAudio(String wavPath) { video.attachAudio(wavPath); }
     public void videoCancel() { video.cancel(); }
 
     /** Из C++: версия приложения (versionName из сборки). */
@@ -173,15 +174,15 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    /** Из C++: выбрать видеофайл. purpose: 0 - для экрана/телевизора, 1 - движения для R6. */
-    public void pickVideo(final int purpose) {
+    /** Из C++: выбрать файл. purpose: 0 - видео для экрана/ТВ, 1 - видео с движениями для R6, 2 - звук/музыка, 3 - картинка (маска крови), 4 - картинка (текстура). */
+    public void pickMedia(final int purpose) {
         runOnUiThread(() -> {
-            if (videoBusy) { Toast.makeText(this, "Предыдущее видео ещё разбирается", Toast.LENGTH_SHORT).show(); return; }
+            if (videoBusy) { Toast.makeText(this, "Предыдущий файл ещё обрабатывается", Toast.LENGTH_SHORT).show(); return; }
             try {
                 videoPurpose = purpose;
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType("video/*");
+                i.setType(purpose == VideoJobs.PURPOSE_AUDIO ? "audio/*" : (purpose == VideoJobs.PURPOSE_FILE ? "*/*" : (purpose >= VideoJobs.PURPOSE_IMAGE_MASK ? "image/*" : "video/*")));
                 startActivityForResult(i, REQ_VIDEO);
             } catch (Exception e) {
                 Toast.makeText(this, "Не удалось открыть выбор видео", Toast.LENGTH_LONG).show();
@@ -190,7 +191,7 @@ public class MainActivity extends NativeActivity {
     }
 
     /** Из C++: строки о ходе и итоге разбора видео (см. VideoJobs) или null. */
-    public synchronized String takeVideoResult() {
+    public synchronized String takeMediaResult() {
         if (videoResults.isEmpty()) return null;
         StringBuilder sb = new StringBuilder();
         for (String p : videoResults) sb.append(p).append('\n');
@@ -211,14 +212,18 @@ public class MainActivity extends NativeActivity {
         new Thread(() -> {
             File base = getExternalFilesDir(null);
             if (base == null) base = getFilesDir();
-            File dir = new File(base, purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : "poses");
+            File dir = new File(base, purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : (purpose == VideoJobs.PURPOSE_POSE ? "poses" : (purpose == VideoJobs.PURPOSE_AUDIO ? "audio" : (purpose == VideoJobs.PURPOSE_FILE ? "imports" : "images"))));
             if (!dir.mkdirs() && !dir.isDirectory()) { postVideoLine("err\t" + purpose + "\tНет места для файлов"); return; }
             String stem = label.replaceAll("[^A-Za-z0-9._-]", "_");
             if (stem.length() > 40) stem = stem.substring(0, 40);
-            File out = new File(dir, System.currentTimeMillis() + "_" + stem + (purpose == VideoJobs.PURPOSE_SCREEN ? ".pvid" : ".ppse"));
-            postVideoLine("prog\t" + purpose + "\t0\tЧитаю видео…");
+            String ext = purpose == VideoJobs.PURPOSE_SCREEN ? ".pvid" : (purpose == VideoJobs.PURPOSE_POSE ? ".ppse" : (purpose == VideoJobs.PURPOSE_AUDIO ? ".wav" : (purpose == VideoJobs.PURPOSE_FILE ? ".prismpack" : "")));
+            if (purpose == VideoJobs.PURPOSE_IMAGE_MASK || purpose == VideoJobs.PURPOSE_IMAGE_TEX) ext = stem.toLowerCase().endsWith(".jpg") || stem.toLowerCase().endsWith(".jpeg") ? ".jpg" : ".png";
+            File out = new File(dir, System.currentTimeMillis() + "_" + stem + ext);
+            postVideoLine("prog\t" + purpose + "\t0\tЧитаю файл…");
             if (purpose == VideoJobs.PURPOSE_SCREEN) VideoJobs.packVideo(this, uri, label, out, this::postVideoLine);
-            else VideoJobs.extractPoseFromVideo(this, uri, label, out, this::postVideoLine);
+            else if (purpose == VideoJobs.PURPOSE_POSE) VideoJobs.extractPoseFromVideo(this, uri, label, out, this::postVideoLine);
+            else if (purpose == VideoJobs.PURPOSE_AUDIO) AudioJobs.decodeToWav(this, uri, label, out, this::postVideoLine);
+            else VideoJobs.copyImage(this, uri, label, out, purpose, this::postVideoLine);
         }, "video-job").start();
     }
 

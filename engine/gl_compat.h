@@ -98,6 +98,7 @@ typedef ptrdiff_t GLintptr;
 #define GL_TEXTURE4 0x84C4
 #define GL_TEXTURE5 0x84C5
 #define GL_TEXTURE6 0x84C6
+#define GL_TEXTURE7 0x84C7
 #define GL_MAX_TEXTURE_SIZE 0x0D33
 #define GL_ONE_MINUS_DST_ALPHA 0x0305
 #define GL_DST_ALPHA 0x0304
@@ -183,6 +184,8 @@ void glDeleteSamplers(GLsizei n, const GLuint* samplers);
 void glBindSampler(GLuint unit, GLuint sampler);
 void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
+void glTexParameterf(GLenum target, GLenum pname, GLfloat param);
+void glGetFloatv(GLenum pname, GLfloat* data);
 void glDeleteTextures(GLsizei n, const GLuint* t);
 
 void glGenFramebuffers(GLsizei n, GLuint* f);

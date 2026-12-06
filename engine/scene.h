@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "audio.h"
 #include "animator.h"
 #include "math3d.h"
 #include "model.h"
@@ -128,7 +129,26 @@ struct VideoSettings {
     float fxAmount = 0.7f;
     float glow = 1.6f;    // яркость свечения экрана
     bool spill = true;    // экран подсвечивает комнату цветом картинки
+    bool audio = true;    // звук из видео (если он есть в файле) идёт из телевизора
+    float audioVol = 1.f;
+    float audioSend = 0.3f;     // сколько звука телевизора уходит в реверберацию
+    bool audioSpatial = true;   // громкость и панорама зависят от положения телевизора относительно камеры
 };
+
+// Кровь на одежде: параметр bloodProgress (0..1) ставится ключами на шкале; шейдер смешивает текстуру одежды с маской крови.
+struct BloodSettings {
+    float progress = 0.f;      // значение, пока нет ключей
+    float color[3] = {0.24f, 0.007f, 0.011f};
+    float scale = 3.f;         // размер пятен
+    float seed = 1.f;          // другой рисунок пятен
+    float ox = 0.5f, oy = 0.5f;  // откуда расходится кровь (на развёртке текстуры)
+    float dry = 0.1f;          // 0 - свежая, блестящая; 1 - тёмная, засохшая
+    float gloss = 0.85f;       // блеск свежей крови
+    std::string maskPath;      // PNG с брызгами (канал R); пусто - процедурная маска
+    int target = -1;           // индекс текстуры модели, на которую ложится кровь; -1 - на все с текстурой
+};
+struct ScalarKey { int frame = 1; float v = 0.f; int ease = 1; };  // ease: 0 линейно, 1 плавно, 2 ступенькой
+struct TexKey { int frame = 1; int slot = 0; };                    // slot 0 - исходная текстура, 1.. - из texSlots
 
 struct Object {
     int id = 0;
@@ -153,6 +173,13 @@ struct Object {
     float glassAlpha = 0.16f;   // прозрачность стекла (0 — почти невидимое)
     VideoSettings video;        // у телевизора / видео-экрана
     float videoAvg[3] = {0, 0, 0};  // средний цвет кадра (для подсветки); не сохраняется
+    BloodSettings blood;
+    std::vector<ScalarKey> bloodKeys;
+    float bloodNow = 0.f;       // значение bloodProgress на текущем кадре
+    std::vector<std::string> texSlots;  // картинки для смены текстуры (PNG/JPG)
+    std::vector<TexKey> texKeys;
+    int swapTex = -1;           // какая текстура модели заменяется
+    int texNow = 0;             // выбранный слот на текущем кадре
     float videoOn = 0.f;        // экран включён на этом кадре
     long long videoSig = -2;    // что сейчас залито в текстуру
 
@@ -197,6 +224,38 @@ struct Object {
 enum class Weather { None = 0, Rain = 1, Snow = 2, Fog = 3, Storm = 4, Sand = 5 };
 struct WeatherKey { int frame = 1; float amount = 1.f; };
 struct TodKey { int frame = 1; float hours = 12.f; };  // время суток, часы; между ключами время идёт вперёд (18 -> 6 через ночь)
+
+// Звуковая дорожка: файл (WAV, Java переводит mp3/m4a/ogg), положение на шкале, обрезка, громкость, фейды.
+struct SoundClip {
+    int id = 0;
+    std::string name, path;
+    int start = 1;                  // кадр, с которого звучит
+    float trimIn = 0.f;             // обрезка слева, с файла
+    float trimOut = 0.f;            // конец куска, с файла; 0 - до конца файла
+    float volume = 1.f, fadeIn = 0.f, fadeOut = 0.f;
+    bool loop = false;              // повторять до конца сцены
+    bool mute = false;
+    float send = 0.3f;              // сколько звука уходит в реверберацию
+    bool spatial = false;           // звук «из точки»: объект object (громкость и панорама относительно камеры)
+    int object = -1;
+};
+
+// Реверберация проекта. dynamic: размер и время затухания берутся из размеров сцены, а доля отражений растёт с расстоянием до источника.
+struct ReverbSettings {
+    bool on = false;
+    bool dynamic = true;
+    float room = 0.5f;      // 0..1 размер комнаты (если не dynamic)
+    float decay = 1.6f;     // время затухания, с (если не dynamic)
+    float damping = 0.5f;
+    float wet = 0.35f;
+    float predelay = 0.02f;
+    float width = 1.f;
+};
+
+struct AudioListener {
+    Vec3 pos{0, 1.5f, 5.f};
+    Vec3 right{1, 0, 0};
+};
 
 struct RenderSettings {
     float exposure = 0.f;  // EV
@@ -251,6 +310,9 @@ public:
     int selected = -1;
     int activeCamera = -1;
     std::string name = "Untitled";
+    std::vector<SoundClip> sounds;
+    ReverbSettings reverb;
+    float masterVolume = 1.f;
     bool autoKey = false;
     std::function<std::unique_ptr<Model>(const std::string& source)> modelLoader;  // для загрузки проекта
 
@@ -264,6 +326,7 @@ public:
     int addModel(std::unique_ptr<Model> m, const std::string& source, const std::string& name);
     int addPrimitive(const std::string& kind);  // cube, sphere, plane, cylinder, cone, r6
     // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
+    void evalMaterialKeys(float f);   // bloodProgress и смена текстуры на кадре f
     int applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err = nullptr, float follow = 0.8f);  // follow 1 = без сглаживания
     static std::unique_ptr<Model> primitiveModel(const std::string& kind, std::string* title = nullptr);
     void setWorld(int id, const Mat4& W);       // положение в мире (с учётом родителя), с ключами
@@ -278,6 +341,19 @@ public:
     int duplicate(int id);
     void remove(int id);
     void rename(int id, const std::string& name);
+
+    // ---- звук ----
+    int addSound(const std::string& path, const std::string& name);
+    SoundClip* findSound(int id);
+    const SoundClip* findSound(int id) const;
+    void removeSound(int id);
+    int splitSound(int id, int frame);                 // разрезать дорожку на кадре; возвращает id второй половины или -1
+    double soundSeconds(const SoundClip& c) const;     // длительность куска на шкале (для цикла - до конца сцены)
+    double fileSeconds(const SoundClip& c) const;      // длина файла
+    bool hasAudio() const;                             // есть ли что слушать (дорожки или звук телевизоров)
+    void buildMix(MixState& st, const AudioListener& l) const;  // положение источников берётся с текущего вычисленного кадра
+    void roomEstimate(float& rt60, float& size) const;  // динамическая реверберация: по габаритам сцены
+    double frameSeconds(float frame) const { return (frame - 1.f) / (double)std::max(1, proj.fps); }
 
     // ---- вычисление кадра ----
     void evaluate(float frame);
@@ -403,6 +479,7 @@ private:
 
     float frame_ = 1.f;
     int nextId_ = 1;
+    int nextSoundId_ = 1;
     Particles fx_;
     std::map<std::string, std::unique_ptr<VideoPack>> packs_;
     int simFrame_ = -1000000;

@@ -95,6 +95,10 @@ void Scene::clear() {
     redo_.clear();
     proj = ProjectSettings();
     render = RenderSettings();
+    sounds.clear();
+    reverb = ReverbSettings();
+    masterVolume = 1.f;
+    nextSoundId_ = 1;
     name = "Untitled";
     resetEffects();
     frame_ = 1.f;
@@ -257,6 +261,32 @@ void Scene::updateVideos(float f) {
     }
 }
 
+void Scene::evalMaterialKeys(float f) {
+    for (auto& op : objects) {
+        Object& o = *op;
+        if (o.bloodKeys.empty()) o.bloodNow = o.blood.progress;
+        else {
+            const auto& k = o.bloodKeys;
+            if (f <= (float)k.front().frame) o.bloodNow = k.front().v;
+            else if (f >= (float)k.back().frame) o.bloodNow = k.back().v;
+            else {
+                size_t i = 0;
+                while (i + 1 < k.size() && (float)k[i + 1].frame <= f) i++;
+                const ScalarKey &a = k[i], &b = k[std::min(i + 1, k.size() - 1)];
+                float t = b.frame > a.frame ? (f - (float)a.frame) / (float)(b.frame - a.frame) : 1.f;
+                if (a.ease == 2) t = 0.f;
+                else if (a.ease == 1) t = t * t * (3.f - 2.f * t);
+                o.bloodNow = a.v + (b.v - a.v) * t;
+            }
+        }
+        o.bloodNow = std::max(0.f, std::min(1.f, o.bloodNow));
+        o.texNow = 0;
+        int best = -1000000;
+        for (const TexKey& k : o.texKeys) if ((float)k.frame <= f && k.frame >= best) { best = k.frame; o.texNow = k.slot; }
+        if (o.texNow < 0 || o.texNow > (int)o.texSlots.size()) o.texNow = 0;
+    }
+}
+
 int Scene::addGlass() {
     int id = addPrimitive("cube");
     Object* o = find(id);
@@ -375,6 +405,7 @@ int Scene::duplicate(int id) {
     o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
     o->model = s->model; o->fit = s->fit; o->matOverride = s->matOverride;
     o->video = s->video;
+    o->blood = s->blood; o->bloodKeys = s->bloodKeys; o->texSlots = s->texSlots; o->texKeys = s->texKeys; o->swapTex = s->swapTex;
     if (s->type == ObjType::Model && s->model >= 0 && s->model < (int)models.size() && models[(size_t)s->model].source.rfind("prim:t", 0) == 0 || (s->model >= 0 && s->model < (int)models.size() && models[(size_t)s->model].source == "prim:screen")) {
         ModelEntry ne;  // у каждого экрана своя текстура кадра
         ne.source = models[(size_t)s->model].source;
@@ -751,6 +782,7 @@ void Scene::evaluate(float f) {
             }
         }
     }
+    evalMaterialKeys(f);
     if (!baking_) updateVideos(f);
 }
 
@@ -1249,6 +1281,22 @@ std::string Scene::toJson() const {
     o.key("exportW"); o.num(r.exportW); o.raw(","); o.key("exportH"); o.num(r.exportH); o.raw(",");
     o.key("stillSamples"); o.num(r.stillSamples); o.raw(","); o.key("videoSamples"); o.num(r.videoSamples); o.raw(","); o.key("videoBitrate"); o.num(r.videoBitrateMbps);
     o.raw("},");
+    o.key("master"); o.num(masterVolume); o.raw(",");
+    o.key("reverb"); o.raw("{"); o.key("on"); o.raw(reverb.on ? "true," : "false,"); o.key("dyn"); o.raw(reverb.dynamic ? "true," : "false,");
+    o.key("room"); o.num(reverb.room); o.raw(","); o.key("decay"); o.num(reverb.decay); o.raw(","); o.key("damp"); o.num(reverb.damping); o.raw(",");
+    o.key("wet"); o.num(reverb.wet); o.raw(","); o.key("pre"); o.num(reverb.predelay); o.raw(","); o.key("width"); o.num(reverb.width); o.raw("},");
+    o.key("nextSound"); o.num(nextSoundId_); o.raw(",");
+    o.key("sounds"); o.raw("[");
+    for (size_t i = 0; i < sounds.size(); i++) {
+        const SoundClip& c = sounds[i];
+        if (i) o.raw(",");
+        o.raw("{"); o.key("id"); o.num(c.id); o.raw(","); o.key("name"); o.str(c.name); o.raw(","); o.key("path"); o.str(c.path); o.raw(",");
+        o.key("start"); o.num(c.start); o.raw(","); o.key("in"); o.num(c.trimIn); o.raw(","); o.key("out"); o.num(c.trimOut); o.raw(",");
+        o.key("vol"); o.num(c.volume); o.raw(","); o.key("fi"); o.num(c.fadeIn); o.raw(","); o.key("fo"); o.num(c.fadeOut); o.raw(",");
+        o.key("loop"); o.raw(c.loop ? "true," : "false,"); o.key("mute"); o.raw(c.mute ? "true," : "false,"); o.key("send"); o.num(c.send); o.raw(",");
+        o.key("spatial"); o.raw(c.spatial ? "true," : "false,"); o.key("obj"); o.num(c.object); o.raw("}");
+    }
+    o.raw("],");
     o.key("objects"); o.raw("[");
     for (size_t i = 0; i < objects.size(); i++) {
         const Object& b = *objects[i];
@@ -1295,7 +1343,22 @@ std::string Scene::toJson() const {
             o.key("video"); o.raw("{"); o.key("path"); o.str(v.path); o.raw(","); o.key("label"); o.str(v.label); o.raw(",");
             o.key("start"); o.num(v.start); o.raw(","); o.key("loop"); o.raw(v.loop ? "true," : "false,"); o.key("speed"); o.num(v.speed); o.raw(",");
             o.key("fx"); o.num(v.fx); o.raw(","); o.key("fxAmount"); o.num(v.fxAmount); o.raw(","); o.key("glow"); o.num(v.glow); o.raw(",");
-            o.key("spill"); o.raw(v.spill ? "true" : "false"); o.raw("},");
+            o.key("spill"); o.raw(v.spill ? "true," : "false,");
+            o.key("audio"); o.raw(v.audio ? "true," : "false,"); o.key("aVol"); o.num(v.audioVol); o.raw(","); o.key("aSend"); o.num(v.audioSend); o.raw(","); o.key("aSpatial"); o.raw(v.audioSpatial ? "true" : "false"); o.raw("},");
+        }
+        if (b.type == ObjType::Model && (b.blood.progress > 0.f || !b.bloodKeys.empty() || !b.blood.maskPath.empty() || !b.texSlots.empty() || !b.texKeys.empty() || b.swapTex >= 0 || b.blood.target != -1)) {
+            const BloodSettings& bl = b.blood;
+            o.key("blood"); o.raw("{"); o.key("p"); o.num(bl.progress); o.raw(",");
+            o.key("color"); o.raw("["); o.num(bl.color[0]); o.raw(","); o.num(bl.color[1]); o.raw(","); o.num(bl.color[2]); o.raw("],");
+            o.key("scale"); o.num(bl.scale); o.raw(","); o.key("seed"); o.num(bl.seed); o.raw(","); o.key("ox"); o.num(bl.ox); o.raw(","); o.key("oy"); o.num(bl.oy); o.raw(",");
+            o.key("dry"); o.num(bl.dry); o.raw(","); o.key("gloss"); o.num(bl.gloss); o.raw(","); o.key("mask"); o.str(bl.maskPath); o.raw(","); o.key("target"); o.num(bl.target); o.raw(",");
+            o.key("keys"); o.raw("[");
+            for (size_t i = 0; i < b.bloodKeys.size(); i++) { if (i) o.raw(","); o.num(b.bloodKeys[i].frame); o.raw(","); o.num(b.bloodKeys[i].v); o.raw(","); o.num(b.bloodKeys[i].ease); }
+            o.raw("],"); o.key("swapTex"); o.num(b.swapTex); o.raw(","); o.key("slots"); o.raw("[");
+            for (size_t i = 0; i < b.texSlots.size(); i++) { if (i) o.raw(","); o.str(b.texSlots[i]); }
+            o.raw("],"); o.key("texKeys"); o.raw("[");
+            for (size_t i = 0; i < b.texKeys.size(); i++) { if (i) o.raw(","); o.num(b.texKeys[i].frame); o.raw(","); o.num(b.texKeys[i].slot); }
+            o.raw("]},");
         }
         o.key("light"); o.num((int)b.light); o.raw(","); o.key("lcolor"); o.arr3(b.lcolor); o.raw(","); o.key("energy"); o.num(b.energy); o.raw(","); o.key("lradius"); o.num(b.lradius); o.raw(","); o.key("spotAngle"); o.num(b.spotAngle); o.raw(","); o.key("spotSoft"); o.num(b.spotSoft); o.raw(","); o.key("beam"); o.num(b.beam); o.raw(",");
         o.key("fov"); o.num(b.fovDeg); o.raw(",");
@@ -1381,6 +1444,20 @@ bool Scene::applyScene(const Json& j, std::string* err) {
             o->video.start = vj["start"].integer(1); o->video.loop = jbool(vj["loop"], true); o->video.speed = (float)vj["speed"].number(1);
             o->video.fx = std::max(0, std::min((int)VFX_COUNT - 1, vj["fx"].integer(1))); o->video.fxAmount = (float)vj["fxAmount"].number(0.7);
             o->video.glow = (float)vj["glow"].number(1.6); o->video.spill = jbool(vj["spill"], true);
+            o->video.audio = jbool(vj["audio"], true); o->video.audioVol = (float)vj["aVol"].number(1); o->video.audioSend = (float)vj["aSend"].number(0.3); o->video.audioSpatial = jbool(vj["aSpatial"], true);
+        }
+        {
+            const Json& bj = b["blood"];
+            BloodSettings& bl = o->blood;
+            bl.progress = (float)bj["p"].number(0); jarr3(bj["color"], bl.color);
+            bl.scale = (float)bj["scale"].number(3); bl.seed = (float)bj["seed"].number(1); bl.ox = (float)bj["ox"].number(0.5); bl.oy = (float)bj["oy"].number(0.5);
+            bl.dry = (float)bj["dry"].number(0.1); bl.gloss = (float)bj["gloss"].number(0.85); bl.target = bj["target"].integer(-1);
+            if (bj["mask"].type == Json::Str) bl.maskPath = bj["mask"].string();
+            for (size_t i = 0; i + 2 < bj["keys"].size(); i += 3) { ScalarKey k; k.frame = bj["keys"][i].integer(1); k.v = (float)bj["keys"][i + 1].number(0); k.ease = bj["keys"][i + 2].integer(1); o->bloodKeys.push_back(k); }
+            std::sort(o->bloodKeys.begin(), o->bloodKeys.end(), [](const ScalarKey& a, const ScalarKey& c) { return a.frame < c.frame; });
+            o->swapTex = bj["swapTex"].integer(-1);
+            for (size_t i = 0; i < bj["slots"].size(); i++) if (bj["slots"][i].type == Json::Str) o->texSlots.push_back(bj["slots"][i].string());
+            for (size_t i = 0; i + 1 < bj["texKeys"].size(); i += 2) { TexKey k; k.frame = bj["texKeys"][i].integer(1); k.slot = bj["texKeys"][i + 1].integer(0); o->texKeys.push_back(k); }
         }
         o->glass = jbool(b["glass"], false); o->glassAlpha = (float)b["glassAlpha"].number(0.16); o->fxTarget = b["fxTarget"].integer(-1);
         o->light = (LightKind)b["light"].integer(1);
@@ -1455,6 +1532,32 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     render.exportW = r["exportW"].integer(d.exportW); render.exportH = r["exportH"].integer(d.exportH);
     render.stillSamples = r["stillSamples"].integer(d.stillSamples); render.videoSamples = r["videoSamples"].integer(d.videoSamples);
     render.videoBitrateMbps = r["videoBitrate"].integer(d.videoBitrateMbps);
+    masterVolume = (float)j["master"].number(1);
+    {
+        const Json& rv = j["reverb"];
+        ReverbSettings d;
+        reverb.on = jbool(rv["on"], d.on); reverb.dynamic = jbool(rv["dyn"], d.dynamic);
+        reverb.room = (float)rv["room"].number(d.room); reverb.decay = (float)rv["decay"].number(d.decay); reverb.damping = (float)rv["damp"].number(d.damping);
+        reverb.wet = (float)rv["wet"].number(d.wet); reverb.predelay = (float)rv["pre"].number(d.predelay); reverb.width = (float)rv["width"].number(d.width);
+        sounds.clear();
+        const Json& sj = j["sounds"];
+        for (size_t i = 0; i < sj.size(); i++) {
+            const Json& e = sj[i];
+            SoundClip c;
+            c.id = e["id"].integer(0);
+            if (e["name"].type == Json::Str) c.name = e["name"].string();
+            if (e["path"].type == Json::Str) c.path = e["path"].string();
+            c.start = e["start"].integer(1); c.trimIn = (float)e["in"].number(0); c.trimOut = (float)e["out"].number(0);
+            c.volume = (float)e["vol"].number(1); c.fadeIn = (float)e["fi"].number(0); c.fadeOut = (float)e["fo"].number(0);
+            c.loop = jbool(e["loop"], false); c.mute = jbool(e["mute"], false); c.send = (float)e["send"].number(0.3);
+            c.spatial = jbool(e["spatial"], false); c.object = e["obj"].integer(-1);
+            if (c.id <= 0) c.id = nextSoundId_++;
+            sounds.push_back(c);
+        }
+        int mx = 0;
+        for (auto& c : sounds) mx = std::max(mx, c.id);
+        nextSoundId_ = std::max(j["nextSound"].integer(1), mx + 1);
+    }
     frame_ = (float)j["frame"].number(proj.frameStart);
     resetEffects();
     evaluate(frame_);

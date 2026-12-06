@@ -16,7 +16,7 @@
 
 namespace eng {
 
-static bool readWhole(const std::string& path, std::vector<uint8_t>& out) {
+bool readWhole(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     out.assign(std::istreambuf_iterator<char>(f), {});
@@ -162,7 +162,7 @@ std::vector<std::string> App::listProjects() const {
     return out;
 }
 
-static std::string sanitizeName(const std::string& s) {
+std::string sanitizeName(const std::string& s) {
     std::string o;
     for (char c : s) {
         if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') o += '_';
@@ -448,6 +448,7 @@ void App::frame(double now) {
         return;
     }
     advancePlayback(dt_);
+    audioTick();
     if (!playing_ && exp_.kind == Export::None && scene.frame() != (float)(int)std::lround(frameF_)) scene.evaluate((float)(int)std::lround(frameF_));
 
     renderViewport();
@@ -1108,6 +1109,7 @@ void App::startVideoExport() {
 }
 
 void App::finishExport(bool ok, const std::string& msg) {
+    audioExportEnd(false);
     gotoFrame(exp_.savedFrame);
     scene.resetEffects();
     scene.simulateTo(exp_.savedFrame);
@@ -1147,8 +1149,10 @@ void App::stepExport() {
         exp_.begun = true;
         scene.resetEffects();
         scene.simulateTo(exp_.first);
+        audioExportBegin();
     }
     if (exp_.frame > exp_.last) {
+        audioExportEnd(true);
         bool ok = plat.videoEnd ? plat.videoEnd() : false;
         finishExport(ok, ok ? "Видео сохранено в галерею (Movies/PrismLab)" : "Не удалось завершить видео");
         return;
@@ -1158,6 +1162,7 @@ void App::stepExport() {
     View v = Renderer::cameraView(*cam, (float)w / h);
     if (!renderer.renderStill(scene, v, w, h, rs.videoSamples, rgba)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Не удалось отрисовать кадр"); return; }
     if (!plat.videoFrame(rgba.data(), w, h, exp_.index)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Ошибка кодера видео"); return; }
+    audioExportFrame(exp_.index);
     exp_.index++;
     exp_.frame++;
 }
