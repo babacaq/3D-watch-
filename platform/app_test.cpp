@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -504,6 +505,32 @@ int main(int argc, char** argv) {
                 tapW("item:Открыть проект из файла…"); run(3);
                 pendingRes = "ok\t5\t" + junk + "\tjunk\n"; run(40);
                 CHECK(app.scene.name == nm && app.scene.objects.size() == before, "junk json rejected");
+            }
+            // проект с устаревшим путём к модели: файл должен найтись по имени в папке приложения
+            {
+                std::string base, src;
+                for (const auto& m : app.scene.models) if (m.source.rfind("prim:", 0) != 0 && !m.source.empty()) { src = m.source; break; }
+                if (!src.empty()) {
+                    base = src.substr(src.find_last_of('/') + 1);
+                    mkdir((out + "/data/models").c_str(), 0755);
+                    { std::ifstream in(src, std::ios::binary); std::ofstream o2(out + "/data/models/" + base, std::ios::binary); o2 << in.rdbuf(); }
+                    std::string txt; { std::ifstream in(out + "/data/projects/Старый проект.prismlab", std::ios::binary); std::stringstream ss; ss << in.rdbuf(); txt = ss.str(); }
+                    size_t at = txt.find(src);
+                    CHECK(at != std::string::npos, "model path present in project json");
+                    if (at != std::string::npos) txt.replace(at, src.size(), "/old/phone/files/models/" + base);
+                    { std::ofstream o2(out + "/data/projects/Перенос.prismlab", std::ios::binary); o2 << txt; }
+                    CHECK(app.openProject("Перенос"), "open moved project");
+                    int missing = 0;
+                    for (const auto& m : app.scene.models) if (m.model && m.model->name == "(не найдена)") missing++;
+                    CHECK(missing == 0, "moved model found by name: missing=%d", missing);
+                    std::string txt2 = txt; size_t a2 = txt2.find("/old/phone/files/models/" + base);
+                    if (a2 != std::string::npos) txt2.replace(a2, 24 + base.size(), "/old/phone/files/models/нет_такого.glb");
+                    { std::ofstream o2(out + "/data/projects/Пропажа.prismlab", std::ios::binary); o2 << txt2; }
+                    CHECK(app.openProject("Пропажа"), "open project with lost model");
+                    missing = 0;
+                    for (const auto& m : app.scene.models) if (m.model && m.model->name == "(не найдена)") missing++;
+                    CHECK(missing >= 1, "lost model reported as missing: %d", missing);
+                }
             }
             pendingRes = "err\t5\tНе удалось скопировать файл\n"; run(30);
         }

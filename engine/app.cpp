@@ -24,6 +24,31 @@ bool readWhole(const std::string& path, std::vector<uint8_t>& out) {
 }
 static std::string dirOf(const std::string& p) { size_t i = p.find_last_of('/'); return i == std::string::npos ? "" : p.substr(0, i + 1); }
 static std::string baseOf(const std::string& p) { size_t i = p.find_last_of('/'); return i == std::string::npos ? p : p.substr(i + 1); }
+
+// Поиск файла по имени в папке (на глубину depth): нужен, когда проект переехал и абсолютные пути моделей устарели.
+static std::string findByName(const std::string& dir, const std::string& base, int depth) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return "";
+    std::string found;
+    std::vector<std::string> subs;
+    while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        if (n == base) { found = dir + "/" + n; break; }
+        if (depth > 0) subs.push_back(n);
+    }
+    closedir(d);
+    if (!found.empty()) return found;
+    for (const std::string& n : subs) {
+        struct stat st;
+        std::string sub = dir + "/" + n;
+        if (stat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            found = findByName(sub, base, depth - 1);
+            if (!found.empty()) return found;
+        }
+    }
+    return "";
+}
 static std::string stemOf(const std::string& p) { std::string b = baseOf(p); size_t i = b.find_last_of('.'); return i == std::string::npos ? b : b.substr(0, i); }
 
 static Mat4 axisAngle(Vec3 n, float a) {
@@ -74,9 +99,22 @@ bool App::initGL(int w, int h, float density) {
     if (!ui.g.init()) { ENG_LOG("ui init failed"); return false; }
     scene.modelLoader = [this](const std::string& src) -> std::unique_ptr<Model> {
         std::vector<uint8_t> data;
-        if (!readWhole(src, data)) return nullptr;
+        std::string path = src;
+        if (!readWhole(path, data)) {
+            // файла нет по старому пути (проект перенесли с другой версии/телефона): ищем такой же по имени рядом
+            std::string base = baseOf(src), hit;
+            const std::string roots[] = {plat.dataDir + "/models", plat.dataDir + "/imported", plat.dataDir,
+                                         "/storage/emulated/0/Download/PrismLab", "/storage/emulated/0/Download", "/storage/emulated/0/3D"};
+            for (const std::string& r : roots) {
+                if (r.empty()) continue;
+                hit = findByName(r, base, r == plat.dataDir ? 3 : 2);
+                if (!hit.empty() && readWhole(hit, data)) { path = hit; break; }
+                hit.clear();
+            }
+            if (hit.empty()) return nullptr;
+        }
         std::string err;
-        return importModel(baseOf(src), data.data(), data.size(), makeReader(dirOf(src)), &err);
+        return importModel(baseOf(path), data.data(), data.size(), makeReader(dirOf(path)), &err);
     };
     scene.evaluate(1.f);
     gl_ = true;
@@ -203,6 +241,17 @@ bool App::openProject(const std::string& name) {
     scene.resetEffects();
     scene.simulateTo(scene.proj.frameStart);
     target_ = {0, 0.9f, 0}; yaw_ = 0.55f; pitch_ = 0.32f; dist_ = 7.5f;
+    {   // сообщаем, каких моделей не хватает, чтобы было понятно, что докопировать
+        std::string miss; int nm = 0;
+        for (const auto& m : scene.models) {
+            if (m.source.rfind("prim:", 0) == 0 || (m.model && m.model->name != "(не найдена)")) continue;
+            if (nm++ < 3) miss += (miss.empty() ? "" : ", ") + baseOf(m.source);
+        }
+        if (nm > 0) {
+            toast("Открыт «" + name + "», но не найдены модели (" + std::to_string(nm) + "): " + miss + ". Скопируйте их в папку приложения");
+            return true;
+        }
+    }
     toast("Открыт проект «" + name + "»");
     return true;
 }
