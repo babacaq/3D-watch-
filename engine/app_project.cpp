@@ -1,4 +1,5 @@
 // Сохранение проекта: сейчас, переименование, копия в файл (.prismpack) и открытие такого файла.
+#include <cstring>
 #include <sys/stat.h>
 
 #include <cstdio>
@@ -63,11 +64,36 @@ void App::exportProjectPack() {
 bool App::importProjectPack(const std::string& path) {
     std::vector<uint8_t> data;
     if (!readWhole(path, data)) { toast("Не удалось прочитать файл проекта"); return false; }
-    std::string dest = plat.dataDir + "/imported/" + std::to_string((long long)std::time(nullptr)) + "_" + std::to_string(importCounter_++);
-    mkdir(plat.dataDir.c_str(), 0755);
-    mkdir((plat.dataDir + "/imported").c_str(), 0755);
     std::string json, pname, err;
-    if (!unpackProject(data, dest, json, pname, &err)) { toast("Не удалось открыть проект: " + err); return false; }
+    // Старые проекты (до Update6) - обычный файл «<имя>.prismlab» с JSON внутри, а не архив .prismpack.
+    // Принимаем и их: модели и текстуры в них берутся по прежним путям (папка приложения), если они там есть.
+    size_t k = 0;
+    if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) k = 3;
+    while (k < data.size() && (data[k] == ' ' || data[k] == '\n' || data[k] == '\r' || data[k] == '\t')) k++;
+    if (k < data.size() && data[k] == '{') {
+        json.assign((const char*)data.data() + k, data.size() - k);
+        if (json.find("\"objects\"") == std::string::npos || json.find("\"proj\"") == std::string::npos) {
+            toast("Не удалось открыть проект: файл не похож на проект PrismLab");
+            return false;
+        }
+        // имя берём из имени файла: «1733_Мой проект.prismlab.prismpack» -> «Мой проект»
+        std::string b = path;
+        size_t sl = b.find_last_of('/');
+        if (sl != std::string::npos) b = b.substr(sl + 1);
+        size_t dg = 0;
+        while (dg < b.size() && b[dg] >= '0' && b[dg] <= '9') dg++;
+        if (dg > 0 && dg < b.size() && b[dg] == '_') b = b.substr(dg + 1);
+        for (const char* ext : {".prismpack", ".prismlab", ".json"}) {
+            size_t el = std::strlen(ext);
+            if (b.size() > el && b.compare(b.size() - el, el, ext) == 0) b.resize(b.size() - el);
+        }
+        pname = b;
+    } else {
+        std::string dest = plat.dataDir + "/imported/" + std::to_string((long long)std::time(nullptr)) + "_" + std::to_string(importCounter_++);
+        mkdir(plat.dataDir.c_str(), 0755);
+        mkdir((plat.dataDir + "/imported").c_str(), 0755);
+        if (!unpackProject(data, dest, json, pname, &err)) { toast("Не удалось открыть проект: " + err); return false; }
+    }
     // свободное имя: «Имя», «Имя (из файла)», «Имя (из файла 2)»…
     std::string base = sanitizeName(pname.empty() ? "Проект из файла" : pname), name = base;
     for (int i = 1; i < 1000; i++) {

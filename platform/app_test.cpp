@@ -487,6 +487,24 @@ int main(int argc, char** argv) {
             pendingRes = "ok\t5\t" + out + "/in.prismpack\tproj.prismpack\n"; run(40);
             CHECK(app.scene.name.find("из файла") != std::string::npos, "opened as a copy: %s", app.scene.name.c_str());
             CHECK(app.scene.objects.size() == nObj, "same objects after opening: %zu vs %zu", app.scene.objects.size(), nObj);
+            // старый проект: обычный JSON-файл «<имя>.prismlab» (до Update6) тоже открывается
+            {
+                std::string oldPath = out + "/data/projects/" + sanitizeName(pname) + ".prismlab";
+                std::string oldCopy = out + "/1733000000_Старый проект.prismlab.prismpack";
+                { std::ifstream in(oldPath, std::ios::binary); std::ofstream o2(oldCopy, std::ios::binary); o2 << in.rdbuf(); }
+                app.openProjectMenu(); run(3);
+                tapW("item:Открыть проект из файла…"); run(3);
+                pendingRes = "ok\t5\t" + oldCopy + "\tx.prismlab\n"; run(40);
+                CHECK(app.scene.name.find("Старый проект") != std::string::npos, "old plain project opened: %s", app.scene.name.c_str());
+                CHECK(app.scene.objects.size() == nObj, "old project objects: %zu vs %zu", app.scene.objects.size(), nObj);
+                std::string junk = out + "/junk.prismpack";
+                { std::ofstream o2(junk, std::ios::binary); o2 << "{\"hello\": 1}"; }
+                size_t before = app.scene.objects.size(); std::string nm = app.scene.name;
+                app.openProjectMenu(); run(3);
+                tapW("item:Открыть проект из файла…"); run(3);
+                pendingRes = "ok\t5\t" + junk + "\tjunk\n"; run(40);
+                CHECK(app.scene.name == nm && app.scene.objects.size() == before, "junk json rejected");
+            }
             pendingRes = "err\t5\tНе удалось скопировать файл\n"; run(30);
         }
         if (std::getenv("AUDIO_ONLY")) { printf(fails ? "FAILED %d\n" : "app tests OK (audio only)\n", fails); return fails ? 1 : 0; }

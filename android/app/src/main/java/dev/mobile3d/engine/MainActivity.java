@@ -214,7 +214,7 @@ public class MainActivity extends NativeActivity {
             if (base == null) base = getFilesDir();
             File dir = new File(base, purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : (purpose == VideoJobs.PURPOSE_POSE ? "poses" : (purpose == VideoJobs.PURPOSE_AUDIO ? "audio" : (purpose == VideoJobs.PURPOSE_FILE ? "imports" : "images"))));
             if (!dir.mkdirs() && !dir.isDirectory()) { postVideoLine("err\t" + purpose + "\tНет места для файлов"); return; }
-            String stem = label.replaceAll("[^A-Za-z0-9._-]", "_");
+            String stem = purpose == VideoJobs.PURPOSE_FILE ? label.replaceAll("[^\\p{L}\\p{N}._ -]", "_") : label.replaceAll("[^A-Za-z0-9._-]", "_");
             if (stem.length() > 40) stem = stem.substring(0, 40);
             String ext = purpose == VideoJobs.PURPOSE_SCREEN ? ".pvid" : (purpose == VideoJobs.PURPOSE_POSE ? ".ppse" : (purpose == VideoJobs.PURPOSE_AUDIO ? ".wav" : (purpose == VideoJobs.PURPOSE_FILE ? ".prismpack" : "")));
             if (purpose == VideoJobs.PURPOSE_IMAGE_MASK || purpose == VideoJobs.PURPOSE_IMAGE_TEX) ext = stem.toLowerCase().endsWith(".jpg") || stem.toLowerCase().endsWith(".jpeg") ? ".jpg" : ".png";
