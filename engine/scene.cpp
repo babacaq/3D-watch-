@@ -8,6 +8,7 @@
 #include "geometry.h"
 #include "json.h"
 #include "physics.h"
+#include "ui.h"
 
 namespace eng {
 
@@ -160,6 +161,43 @@ std::unique_ptr<Model> Scene::primitiveModel(const std::string& kindIn, std::str
     std::string title = "Куб";
     if (kind == "tv" || kind == "screen") return makeVideoScreenModel(kind == "tv", titleOut);
     if (kind == "r6") { if (titleOut) *titleOut = "Персонаж R6"; return makeR6Model(); }
+    if (kind.rfind("text:", 0) == 0 && kind.size() >= 12 && kind[11] == ':') {  // text:RRGGBB:строка
+        uint32_t rgb = (uint32_t)std::strtoul(kind.substr(5, 6).c_str(), nullptr, 16);
+        std::string txt = kind.substr(12);
+        std::vector<uint8_t> px;
+        int tw = 0, th = 0;
+        if (!renderTextImage(txt, 2, rgb, px, tw, th)) { px.assign(16, 255); tw = th = 2; }
+        float hgt = 0.5f, wid = hgt * (float)tw / (float)std::max(1, th);
+        MeshData md;
+        float X[4] = {-wid * 0.5f, wid * 0.5f, wid * 0.5f, -wid * 0.5f}, Y[4] = {hgt * 0.5f, hgt * 0.5f, -hgt * 0.5f, -hgt * 0.5f}, U[4] = {0, 1, 1, 0}, V[4] = {0, 0, 1, 1};
+        for (int i = 0; i < 4; i++) {
+            Vertex vx;
+            std::memset(&vx, 0, sizeof vx);
+            vx.p[0] = X[i]; vx.p[1] = Y[i]; vx.p[2] = 0.f;
+            vx.n[2] = 1.f;
+            vx.uv[0] = U[i]; vx.uv[1] = V[i];
+            vx.c[0] = vx.c[1] = vx.c[2] = vx.c[3] = 255;
+            vx.w[0] = 1.f;
+            md.verts.push_back(vx);
+        }
+        md.indices = {0, 2, 1, 0, 3, 2};
+        md.doubleSided = true;
+        md.alphaMode = 2;
+        md.roughness = 0.9f; md.metallic = 0.f;
+        md.texture = 0; md.texEmissive = 0;
+        md.emissive[0] = md.emissive[1] = md.emissive[2] = 0.9f;
+        md.name = "text";
+        Texture t;
+        t.w = tw; t.h = th; t.rgba = std::move(px); t.srgb = true;
+        m->textures.push_back(std::move(t));
+        Node n; n.name = "Надпись"; n.meshes.push_back(0);
+        m->nodes.push_back(n);
+        m->meshes.push_back(std::move(md));
+        m->name = "Надпись";
+        m->finalize();
+        if (titleOut) *titleOut = "Надпись";
+        return m;
+    }
     if (kind == "cube") addBox(md, {0, 0, 0}, {0.5f, 0.5f, 0.5f}, white, -1);
     else if (kind == "sphere") { addSphere(md, {0, 0, 0}, {0.5f, 0.5f, 0.5f}, white, -1, 40, 24); title = "Сфера"; }
     else if (kind == "plane") { addBox(md, {0, 0, 0}, {1.5f, 0.01f, 1.5f}, white, -1); title = "Плоскость"; }
@@ -187,6 +225,49 @@ int Scene::addPrimitive(const std::string& kind) {
     Object* o = find(id);
     if (o) { o->t = {0, lift, 0}; o->matOverride = kind != "r6"; evaluate(frame_); }
     return id;
+}
+
+static std::string textSource(const std::string& text, uint32_t rgb) {
+    char hx[8];
+    std::snprintf(hx, sizeof hx, "%06X", rgb & 0xFFFFFFu);
+    return std::string("prim:text:") + hx + ":" + text;
+}
+
+int Scene::addText(const std::string& text, uint32_t rgb) {
+    std::string src = textSource(text, rgb), title;
+    auto m = primitiveModel(src, &title);
+    int id = addModel(std::move(m), src, title);
+    Object* o = find(id);
+    if (o) { o->t = {0, 0.6f, 0}; o->matOverride = false; evaluate(frame_); }
+    return id;
+}
+
+bool Scene::isText(const Object& o) const {
+    return o.type == ObjType::Model && o.model >= 0 && o.model < (int)models.size() && models[(size_t)o.model].source.rfind("prim:text:", 0) == 0;
+}
+
+uint32_t Scene::textColor(const Object& o) const {
+    if (!isText(o)) return 0xFFFFFF;
+    return (uint32_t)std::strtoul(models[(size_t)o.model].source.substr(10, 6).c_str(), nullptr, 16);
+}
+
+std::string Scene::textOf(const Object& o) const {
+    if (!isText(o) || models[(size_t)o.model].source.size() < 17) return "";
+    return models[(size_t)o.model].source.substr(17);
+}
+
+bool Scene::setText(int id, const std::string& text, uint32_t rgb) {
+    Object* o = find(id);
+    if (!o || !isText(*o)) return false;
+    std::string src = textSource(text.empty() ? " " : text, rgb), title;
+    auto m = primitiveModel(src, &title);
+    ModelEntry& e = models[(size_t)o->model];
+    if (e.model) e.model->release();
+    for (auto& op : objects) if (op->model == o->model) op->anim.reset();  // аниматор держит указатель на старую модель
+    e.model = std::move(m);
+    e.source = src;
+    evaluate(frame_);
+    return true;
 }
 
 int Scene::addVideoScreen(bool tv) {
@@ -637,7 +718,7 @@ void Scene::evalAnimation(Object& o, float f) {
     o.anim->deltas.clear();
     o.anim->ovrMat = nullptr;
     o.anim->ovrHas = nullptr;
-    if (!ragOff_ && o.rag.enabled && f >= (float)o.rag.start) {  // рэгдолл: кости ведёт физика
+    if (!ragOff_ && physWindow(o.rag.enabled, o.rag.start, o.rag.end, f)) {  // рэгдолл: кости ведёт физика
         auto it = rag_.find(o.id);
         if (it != rag_.end() && !it->second.mats.empty()) {
             int i = (int)std::lround(f) - it->second.first;
@@ -693,7 +774,7 @@ Mat4 Scene::worldOf(Object& o, float f, std::vector<char>& state) {
             attachedNow = true;
         }
     }
-    if (attachedNow && !secOff_ && o.sec.enabled) {  // инерция предмета на кости
+    if (attachedNow && !secOff_ && physWindow(o.sec.enabled, o.sec.start, o.sec.end, f)) {  // инерция предмета на кости
         auto it = sec_.find(o.id);
         if (it != sec_.end() && !it->second.q.empty()) {
             int i = (int)std::lround(f) - it->second.first;
@@ -705,7 +786,7 @@ Mat4 Scene::worldOf(Object& o, float f, std::vector<char>& state) {
             }
         }
     }
-    if (!physOff_ && o.type == ObjType::Model && o.phys.enabled && o.phys.kind == 0 && f >= (float)o.phys.start) {
+    if (!physOff_ && o.type == ObjType::Model && o.phys.kind == 0 && physWindow(o.phys.enabled, o.phys.start, o.phys.end, f)) {
         auto it = phys_.mats.find(o.id);
         if (it != phys_.mats.end() && !it->second.empty()) {
             int i = (int)std::lround(f) - o.phys.start;
@@ -775,7 +856,7 @@ void Scene::evaluate(float f) {
     if (!baking_) {
         for (auto& o : objects) {
             if (o->type != ObjType::Model) continue;
-            if (o->cloth.enabled && !clothOff_) applyCloth(*o, f);
+            if (physWindow(o->cloth.enabled, o->cloth.start, o->cloth.end, f) && !clothOff_) applyCloth(*o, f);
             else if (o->clothRt) {  // ткань выключена: возвращаем обычный меш (GL-объекты есть только у уже нарисованных)
                 for (auto& m : o->clothRt->meshes) m.release();
                 o->clothRt.reset();
@@ -1007,20 +1088,20 @@ uint64_t Scene::physSignature() const {
         for (const auto& tr : o.boneTracks) for (const auto& k : tr.keys) { hmix(h, (uint32_t)tr.node); hmix(h, (uint32_t)k.frame); hv(h, k.t); hf(h, k.r.x); hf(h, k.r.y); hf(h, k.r.z); hf(h, k.r.w); hmix(h, (uint32_t)k.ease); }
         const PhysProps& p = o.phys;
         hmix(h, p.enabled ? 1u : 0u); hmix(h, (uint32_t)p.kind); hmix(h, (uint32_t)p.shape); hf(h, p.mass); hf(h, p.bounce); hf(h, p.friction);
-        hmix(h, (uint32_t)p.start); hmix(h, p.inherit ? 1u : 0u); hv(h, p.vel); hv(h, p.spin);
+        hmix(h, (uint32_t)p.start); hmix(h, (uint32_t)p.end); hmix(h, p.inherit ? 1u : 0u); hv(h, p.vel); hv(h, p.spin);
         const RagdollProps& rg = o.rag;
-        hmix(h, rg.enabled ? 1u : 0u); hmix(h, (uint32_t)rg.start); hf(h, rg.mass); hf(h, rg.friction); hf(h, rg.bounce); hf(h, rg.limit); hf(h, rg.thick); hmix(h, rg.inherit ? 1u : 0u); hv(h, rg.push);
+        hmix(h, rg.enabled ? 1u : 0u); hmix(h, (uint32_t)rg.start); hmix(h, (uint32_t)rg.end); hf(h, rg.mass); hf(h, rg.friction); hf(h, rg.bounce); hf(h, rg.limit); hf(h, rg.thick); hmix(h, rg.inherit ? 1u : 0u); hv(h, rg.push);
         const SecondaryProps& sc = o.sec;
-        hmix(h, sc.enabled ? 1u : 0u); hf(h, sc.stiffness); hf(h, sc.damping); hf(h, sc.gravity); hf(h, sc.amount);
+        hmix(h, sc.enabled ? 1u : 0u); hmix(h, (uint32_t)sc.start); hmix(h, (uint32_t)sc.end); hf(h, sc.stiffness); hf(h, sc.damping); hf(h, sc.gravity); hf(h, sc.amount);
         const ClothProps& cl = o.cloth;
-        hmix(h, cl.enabled ? 1u : 0u); hmix(h, (uint32_t)cl.pinSide); hf(h, cl.pin); hf(h, cl.stiffness); hf(h, cl.shape); hf(h, cl.damping); hf(h, cl.gravity); hf(h, cl.wind); hf(h, cl.windDir); for (int mi : cl.meshes) hmix(h, (uint32_t)mi + 7u);
+        hmix(h, cl.enabled ? 1u : 0u); hmix(h, (uint32_t)cl.start); hmix(h, (uint32_t)cl.end); hmix(h, (uint32_t)cl.pinSide); hf(h, cl.pin); hf(h, cl.stiffness); hf(h, cl.shape); hf(h, cl.damping); hf(h, cl.gravity); hf(h, cl.wind); hf(h, cl.windDir); hmix(h, cl.collide ? 1u : 0u); hf(h, cl.margin); for (int mi : cl.meshes) hmix(h, (uint32_t)mi + 7u);
         if (o.type == ObjType::Effect) { hmix(h, (uint32_t)o.fxStart); hf(h, o.fxPower); hf(h, o.fxScale); hmix(h, o.fxPush ? 1u : 0u); hmix(h, (uint32_t)o.fxTarget); }
     }
     return h;
 }
 
 bool Scene::physicsActive(const Object& o, float f) const {
-    return o.type == ObjType::Model && o.phys.enabled && o.phys.kind == 0 && f >= (float)o.phys.start;
+    return o.type == ObjType::Model && o.phys.kind == 0 && physWindow(o.phys.enabled, o.phys.start, o.phys.end, f);
 }
 
 bool Scene::boxOfObject(const Object& o, Vec3& centerW, Quat& q, Vec3& half, Vec3& localC) const {
@@ -1367,18 +1448,18 @@ std::string Scene::toJson() const {
         o.key("fxVar"); o.num(b.fxVariant); o.raw(","); o.key("fxPower"); o.num(b.fxPower); o.raw(","); o.key("fxPush"); o.raw(b.fxPush ? "true," : "false,");
         o.key("phys"); o.raw("{"); o.key("on"); o.raw(b.phys.enabled ? "true," : "false,"); o.key("kind"); o.num(b.phys.kind); o.raw(",");
         o.key("shape"); o.num(b.phys.shape); o.raw(","); o.key("mass"); o.num(b.phys.mass); o.raw(","); o.key("bounce"); o.num(b.phys.bounce); o.raw(",");
-        o.key("fric"); o.num(b.phys.friction); o.raw(","); o.key("start"); o.num(b.phys.start); o.raw(","); o.key("inherit"); o.raw(b.phys.inherit ? "true," : "false,");
+        o.key("fric"); o.num(b.phys.friction); o.raw(","); o.key("start"); o.num(b.phys.start); o.raw(","); o.key("end"); o.num(b.phys.end); o.raw(","); o.key("inherit"); o.raw(b.phys.inherit ? "true," : "false,");
         o.key("vel"); o.vec(b.phys.vel); o.raw(","); o.key("spin"); o.vec(b.phys.spin); o.raw("},");
-        o.key("rag"); o.raw("{"); o.key("on"); o.raw(b.rag.enabled ? "true," : "false,"); o.key("start"); o.num(b.rag.start); o.raw(",");
+        o.key("rag"); o.raw("{"); o.key("on"); o.raw(b.rag.enabled ? "true," : "false,"); o.key("start"); o.num(b.rag.start); o.raw(","); o.key("end"); o.num(b.rag.end); o.raw(",");
         o.key("mass"); o.num(b.rag.mass); o.raw(","); o.key("fric"); o.num(b.rag.friction); o.raw(","); o.key("bounce"); o.num(b.rag.bounce); o.raw(",");
         o.key("limit"); o.num(b.rag.limit); o.raw(","); o.key("thick"); o.num(b.rag.thick); o.raw(","); o.key("inherit"); o.raw(b.rag.inherit ? "true," : "false,");
         o.key("push"); o.vec(b.rag.push); o.raw("},");
-        o.key("sec"); o.raw("{"); o.key("on"); o.raw(b.sec.enabled ? "true," : "false,"); o.key("stiff"); o.num(b.sec.stiffness); o.raw(",");
+        o.key("sec"); o.raw("{"); o.key("on"); o.raw(b.sec.enabled ? "true," : "false,"); o.key("start"); o.num(b.sec.start); o.raw(","); o.key("end"); o.num(b.sec.end); o.raw(","); o.key("stiff"); o.num(b.sec.stiffness); o.raw(",");
         o.key("damp"); o.num(b.sec.damping); o.raw(","); o.key("grav"); o.num(b.sec.gravity); o.raw(","); o.key("amount"); o.num(b.sec.amount); o.raw("},");
-        o.key("cloth"); o.raw("{"); o.key("on"); o.raw(b.cloth.enabled ? "true," : "false,"); o.key("pinSide"); o.num(b.cloth.pinSide); o.raw(",");
+        o.key("cloth"); o.raw("{"); o.key("on"); o.raw(b.cloth.enabled ? "true," : "false,"); o.key("start"); o.num(b.cloth.start); o.raw(","); o.key("end"); o.num(b.cloth.end); o.raw(","); o.key("pinSide"); o.num(b.cloth.pinSide); o.raw(",");
         o.key("pin"); o.num(b.cloth.pin); o.raw(","); o.key("stiff"); o.num(b.cloth.stiffness); o.raw(","); o.key("shape"); o.num(b.cloth.shape); o.raw(",");
         o.key("damp"); o.num(b.cloth.damping); o.raw(","); o.key("grav"); o.num(b.cloth.gravity); o.raw(","); o.key("wind"); o.num(b.cloth.wind); o.raw(",");
-        o.key("windDir"); o.num(b.cloth.windDir); o.raw(","); o.key("parts"); o.raw("["); for (size_t q = 0; q < b.cloth.meshes.size(); q++) { if (q) o.raw(","); o.num(b.cloth.meshes[q]); } o.raw("]},");
+        o.key("windDir"); o.num(b.cloth.windDir); o.raw(","); o.key("collide"); o.raw(b.cloth.collide ? "true," : "false,"); o.key("margin"); o.num(b.cloth.margin); o.raw(","); o.key("parts"); o.raw("["); for (size_t q = 0; q < b.cloth.meshes.size(); q++) { if (q) o.raw(","); o.num(b.cloth.meshes[q]); } o.raw("]},");
         o.key("bones"); o.raw("[");
         for (size_t k = 0; k < b.boneTracks.size(); k++) {
             const BoneTrack& tr = b.boneTracks[k];
@@ -1471,22 +1552,22 @@ bool Scene::applyScene(const Json& j, std::string* err) {
             const Json& pj = b["phys"];
             o->phys.enabled = jbool(pj["on"], false); o->phys.kind = pj["kind"].integer(0); o->phys.shape = pj["shape"].integer(0);
             o->phys.mass = (float)pj["mass"].number(1); o->phys.bounce = (float)pj["bounce"].number(0.3); o->phys.friction = (float)pj["fric"].number(0.6);
-            o->phys.start = pj["start"].integer(1); o->phys.inherit = jbool(pj["inherit"], true);
+            o->phys.start = pj["start"].integer(1); o->phys.end = pj["end"].integer(0); o->phys.inherit = jbool(pj["inherit"], true);
             o->phys.vel = jvec(pj["vel"]); o->phys.spin = jvec(pj["spin"]);
         }
         {
             const Json& rj = b["rag"];
-            o->rag.enabled = jbool(rj["on"], false); o->rag.start = rj["start"].integer(1); o->rag.mass = (float)rj["mass"].number(60);
+            o->rag.enabled = jbool(rj["on"], false); o->rag.start = rj["start"].integer(1); o->rag.end = rj["end"].integer(0); o->rag.mass = (float)rj["mass"].number(60);
             o->rag.friction = (float)rj["fric"].number(0.8); o->rag.bounce = (float)rj["bounce"].number(0.05); o->rag.limit = (float)rj["limit"].number(70);
             o->rag.thick = (float)rj["thick"].number(1); o->rag.inherit = jbool(rj["inherit"], true); o->rag.push = jvec(rj["push"]);
             const Json& sj = b["sec"];
-            o->sec.enabled = jbool(sj["on"], false); o->sec.stiffness = (float)sj["stiff"].number(40); o->sec.damping = (float)sj["damp"].number(5);
+            o->sec.enabled = jbool(sj["on"], false); o->sec.start = sj["start"].integer(0); o->sec.end = sj["end"].integer(0); o->sec.stiffness = (float)sj["stiff"].number(40); o->sec.damping = (float)sj["damp"].number(5);
             o->sec.gravity = (float)sj["grav"].number(0.5); o->sec.amount = (float)sj["amount"].number(1);
             const Json& cj = b["cloth"];
-            o->cloth.enabled = jbool(cj["on"], false); o->cloth.pinSide = cj["pinSide"].integer(0); o->cloth.pin = (float)cj["pin"].number(0.12);
+            o->cloth.enabled = jbool(cj["on"], false); o->cloth.start = cj["start"].integer(0); o->cloth.end = cj["end"].integer(0); o->cloth.pinSide = cj["pinSide"].integer(0); o->cloth.pin = (float)cj["pin"].number(0.12);
             o->cloth.stiffness = (float)cj["stiff"].number(0.8); o->cloth.shape = (float)cj["shape"].number(0.12); o->cloth.damping = (float)cj["damp"].number(0.03);
             o->cloth.meshes.clear(); for (size_t q = 0; q < cj["parts"].size(); q++) o->cloth.meshes.push_back(cj["parts"][q].integer(0));
-            o->cloth.gravity = (float)cj["grav"].number(1); o->cloth.wind = (float)cj["wind"].number(0); o->cloth.windDir = (float)cj["windDir"].number(0);
+            o->cloth.gravity = (float)cj["grav"].number(1); o->cloth.wind = (float)cj["wind"].number(0); o->cloth.windDir = (float)cj["windDir"].number(0); o->cloth.collide = jbool(cj["collide"], true); o->cloth.margin = (float)cj["margin"].number(0.008);
             for (size_t k = 0; k < b["bones"].size(); k++) {
                 const Json& e = b["bones"][k];
                 BoneTrack tr; tr.node = e["n"].integer(-1);

@@ -53,6 +53,9 @@ enum class Icon {
     Camera, Sun, Bulb, Cube, Flame, Menu, ChevDown, ChevUp, Close, Link, Unlink, Film, Image, Check, Bone, Snap, Lock, Folder, Save, Gear, Smoke, Bolt, Sparks, Model, Ball, Drop, Home, Back, Layers, Dots3, Rig, Palette, PrevKey, NextKey, Glass, Moon, Sound
 };
 
+// Растеризует надпись шрифтом интерфейса в RGBA-картинку (для 3D-надписей). scale - во сколько раз крупнее кегля атласа.
+bool renderTextImage(const std::string& s, int scale, uint32_t rgb, std::vector<uint8_t>& rgba, int& w, int& h);
+
 class Gfx {
 public:
     bool init();

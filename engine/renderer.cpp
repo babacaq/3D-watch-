@@ -319,6 +319,38 @@ void main(){
 )";
 
 
+static const char* kMaskFS = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv; in vec4 v_c;
+uniform sampler2D u_tex; uniform int u_hasTex; uniform int u_alphaMode; uniform float u_cutoff;
+out vec4 o;
+void main(){
+  if (u_alphaMode == 1) { float a = v_c.a * (u_hasTex != 0 ? texture(u_tex, v_uv).a : 1.0); if (a < u_cutoff) discard; }
+  o = vec4(1.0);
+}
+)";
+// Контур выбранной модели по силуэту: только внешняя кромка, без внутренних линий.
+static const char* kOutlineFS = R"(#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 v_uv; out vec4 o;
+uniform sampler2D u_mask; uniform vec2 u_texel; uniform float u_rad; uniform vec3 u_col;
+void main(){
+  float c = texture(u_mask, v_uv).r;
+  if (c > 0.97) discard;                       // внутри силуэта линий нет
+  float m = 0.0;
+  for (int k = 1; k <= 3; k++) {
+    float r = u_rad * float(k) / 3.0;
+    for (int i = 0; i < 12; i++) {
+      float a = 6.2831853 * (float(i) + 0.5 * float(k & 1)) / 12.0;
+      m = max(m, texture(u_mask, v_uv + vec2(cos(a), sin(a)) * u_texel * r).r);
+    }
+  }
+  float al = clamp(m * 1.15 - c * 0.5, 0.0, 1.0);
+  if (al < 0.01) discard;
+  o = vec4(u_col, al);
+}
+)";
+
 static const char* kWeatherVS = R"(#version 300 es
 precision highp float;
 uniform mat4 u_vp; uniform vec3 u_cam, u_right, u_up; uniform float u_time, u_wind; uniform int u_kind;
@@ -752,6 +784,9 @@ bool Renderer::buildPrograms() {
     tone_ = compile(kFullVS, kToneFS, "tone");
     fxaa_ = compile(kFullVS, kFxaaFS, "fxaa");
     acc_ = compile(kFullVS, kAccFS, "acc");
+    maskP_ = compile(kDepthVS, kMaskFS, "mask");
+    outlineP_ = compile(kFullVS, kOutlineFS, "outline");
+    if (!maskP_ || !outlineP_) return false;
     if (!pbr_ || !depthP_ || !sky_ || !ssao_ || !blur_ || !down_ || !up_ || !tone_ || !fxaa_ || !acc_) return false;
     auto locs = [](GLuint p) {
         Locs L;
@@ -770,6 +805,7 @@ bool Renderer::buildPrograms() {
     };
     L_ = locs(pbr_);
     dL_ = locs(depthP_);
+    mL_ = locs(maskP_);
     return true;
 }
 
@@ -912,9 +948,10 @@ void Renderer::release() {
     freeSet(rt_); freeSet(st_);
     floorMesh_.release();
     lines_.release();
-    GLuint progs[] = {pbr_, depthP_, beam_, weatherP_, sky_, ssao_, blur_, down_, up_, tone_, fxaa_, acc_};
+    GLuint progs[] = {pbr_, depthP_, beam_, weatherP_, sky_, ssao_, blur_, down_, up_, tone_, fxaa_, acc_, maskP_, outlineP_};
     for (GLuint p : progs) if (p) glDeleteProgram(p);
-    pbr_ = depthP_ = beam_ = weatherP_ = sky_ = ssao_ = blur_ = down_ = up_ = tone_ = fxaa_ = acc_ = 0;
+    pbr_ = depthP_ = beam_ = weatherP_ = sky_ = ssao_ = blur_ = down_ = up_ = tone_ = fxaa_ = acc_ = maskP_ = outlineP_ = 0;
+    freeTarget(mask_);
     if (rawSampler_) glDeleteSamplers(1, &rawSampler_);
     rawSampler_ = 0;
     for (int k = 0; k < 3; k++) { if (shadowFboL_[k]) glDeleteFramebuffers(1, &shadowFboL_[k]); shadowFboL_[k] = 0; }
@@ -1625,8 +1662,7 @@ void Renderer::buildOverlay(Scene& sc, const View& v, const Overlay& ov) {
         Vec3 pos = transformPoint(o.world, {0, 0, 0});
         Vec3 ax = normalize(transformDir(o.world, {1, 0, 0})), ay = normalize(transformDir(o.world, {0, 1, 0})), az = normalize(transformDir(o.world, {0, 0, 1}));
         if (o.type == ObjType::Model) {
-            Vec3 lo, hi;
-            if (sel && ov.selection && sc.localBox(o, lo, hi)) box(o.world * o.fit, lo, hi, orange, 1.8f * px);
+            (void)box;   // обводка модели теперь по силуэту (outlinePass), а не рамкой
             if (sel && ov.bones && o.anim) {
                 const Model& m = *sc.models[o.model].model;
                 const float cyan[4] = {0.25f, 0.9f, 1.f, 0.95f};
@@ -1861,7 +1897,105 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     glDisable(GL_DEPTH_TEST);
     fullscreen();
     glEnable(GL_DEPTH_TEST);
+    if (ov.selection) outlinePass(sc, v, rw, rh, targetFbo, r, scale);
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+}
+
+// Оранжевая обводка выбранной 3D-модели по силуэту: маска (белый силуэт) -> внешняя кромка шейдером.
+void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale) {
+    Object* o = sc.find(sc.selected);
+    if (!o || o->type != ObjType::Model || !o->visibleNow || o->model < 0 || o->model >= (int)sc.models.size() || !sc.models[o->model].model || !o->anim) return;
+    Mat4 vp = v.proj * v.view;
+    // экранный прямоугольник модели: обводку и маску считаем только в нём
+    int sx0 = 0, sy0 = 0, sx1 = r.w, sy1 = r.h;
+    float rad = std::max(1.6f, 2.3f * pixelScale_ * scale);
+    {
+        Vec3 lo, hi;
+        if (sc.localBox(*o, lo, hi)) {
+            float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
+            bool ok = true;
+            Mat4 M = o->world * o->fit;
+            for (int i = 0; i < 8 && ok; i++) {
+                Vec3 p = transformPoint(M, {(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z});
+                float cx = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12];
+                float cy = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13];
+                float cw = vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15];
+                if (cw < 0.05f) { ok = false; break; }
+                float nx = (cx / cw * 0.5f + 0.5f) * r.w, ny = (cy / cw * 0.5f + 0.5f) * r.h;
+                mnx = std::min(mnx, nx); mxx = std::max(mxx, nx); mny = std::min(mny, ny); mxy = std::max(mxy, ny);
+            }
+            if (ok) {
+                float mg = rad / scale + 6.f;
+                sx0 = std::max(0, (int)std::floor(mnx - mg)); sy0 = std::max(0, (int)std::floor(mny - mg));
+                sx1 = std::min(r.w, (int)std::ceil(mxx + mg)); sy1 = std::min(r.h, (int)std::ceil(mxy + mg));
+                if (sx1 <= sx0 || sy1 <= sy0) return;   // модель целиком вне кадра
+            }
+        }
+    }
+    if (mask_.w != rw || mask_.h != rh || !mask_.fbo) {
+        freeTarget(mask_);
+        if (!makeTarget(mask_, rw, rh, GL_RGBA8, false, true)) { freeTarget(mask_); return; }
+    }
+    // 1) маска силуэта
+    glBindFramebuffer(GL_FRAMEBUFFER, mask_.fbo);
+    glViewport(0, 0, rw, rh);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
+    glUseProgram(maskP_);
+    glUniformMatrix4fv(mL_.vp, 1, GL_FALSE, vp.m);
+    glUniform1i(mL_.tex, 0);
+    const Model& m = *sc.models[o->model].model;
+    Mat4 base = o->world * o->fit;
+    int lastSkin = -2;
+    for (int ni : m.order)
+        for (int mi : m.nodes[ni].meshes) {
+            const MeshData* mp = &m.meshes[mi];
+            if (o->clothRt && (size_t)mi < o->clothRt->meshes.size() && !o->clothRt->meshes[(size_t)mi].verts.empty()) {
+                MeshData& cm = o->clothRt->meshes[(size_t)mi];
+                if (!cm.vao) cm.upload(); else if (cm.stale) cm.updateVerts();
+                mp = &cm;
+            }
+            const MeshData& md = *mp;
+            Mat4 M;
+            bool skinned = md.skin >= 0 && md.skin < (int)o->anim->jointMat.size();
+            if (skinned) {
+                M = base;
+                if (lastSkin != md.skin) {
+                    const auto& jm = o->anim->jointMat[md.skin];
+                    glUniformMatrix4fv(mL_.joints, (GLsizei)std::min<size_t>(jm.size(), kMaxJoints), GL_FALSE, jm[0].m);
+                    lastSkin = md.skin;
+                }
+            } else M = md.modelSpace ? base : base * o->anim->world[ni];
+            glUniformMatrix4fv(mL_.model, 1, GL_FALSE, M.m);
+            glUniform1i(mL_.skinned, skinned ? 1 : 0);
+            bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
+            glUniform1i(mL_.hasTex, tex ? 1 : 0);
+            glUniform1i(mL_.alphaMode, md.alphaMode);
+            glUniform1f(mL_.cutoff, md.alphaCutoff);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, tex ? m.textures[md.texture].id : whiteTex_);
+            md.draw();
+        }
+    // 2) внешняя кромка поверх готового кадра
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(r.x, r.y, r.w, r.h);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(r.x + sx0, r.y + sy0, sx1 - sx0, sy1 - sy0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(outlineP_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, mask_.color);
+    glUniform1i(glGetUniformLocation(outlineP_, "u_mask"), 0);
+    glUniform2f(glGetUniformLocation(outlineP_, "u_texel"), 1.f / rw, 1.f / rh);
+    glUniform1f(glGetUniformLocation(outlineP_, "u_rad"), rad);
+    glUniform3f(glGetUniformLocation(outlineP_, "u_col"), 1.f, 0.55f, 0.08f);
+    fullscreen();
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
 }
 
 bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba) {

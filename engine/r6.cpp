@@ -322,6 +322,121 @@ RigRest restOf(const Model& m) {
 
 }  // namespace
 
+namespace {
+struct OneEuro {
+    bool have = false;
+    float x = 0.f, dx = 0.f;
+    static float alpha(float cutoff, float dt) { float tau = 1.f / (6.2831853f * cutoff); return 1.f / (1.f + tau / dt); }
+    float filter(float v, float dt, float minCut, float beta) {
+        if (!have) { have = true; x = v; dx = 0.f; return x; }
+        float rawD = (v - x) / dt;
+        dx += alpha(1.f, dt) * (rawD - dx);
+        float cut = minCut + beta * std::fabs(dx);
+        x += alpha(cut, dt) * (v - x);
+        return x;
+    }
+};
+}  // namespace
+
+PoseClip smoothPoseClip(const PoseClip& in, float follow) {
+    PoseClip out = in;
+    const size_t n = out.frames.size();
+    if (n == 0) return out;
+    const float dt = 1.f / std::max(1.f, in.fps);
+    follow = std::max(0.f, std::min(1.f, follow));
+
+    // 1) левая и правая стороны не должны «перескакивать» от кадра к кадру
+    static const int armsL[] = {11, 13, 15, 17, 19, 21}, armsR[] = {12, 14, 16, 18, 20, 22};
+    static const int legsL[] = {23, 25, 27, 29, 31}, legsR[] = {24, 26, 28, 30, 32};
+    static const int faceL[] = {1, 2, 3, 7, 9}, faceR[] = {4, 5, 6, 8, 10};
+    struct Grp { const int* a; const int* b; int n; };
+    const Grp groups[3] = {{armsL, armsR, 6}, {legsL, legsR, 5}, {faceL, faceR, 5}};
+    const PoseFrame* prev = nullptr;
+    for (size_t i = 0; i < n; i++) {
+        PoseFrame& f = out.frames[i];
+        if (!f.valid) continue;
+        if (prev) {
+            auto cost = [&](const Grp& g, bool swapped) {
+                float c = 0.f, w = 0.f;
+                for (int k = 0; k < g.n; k++) {
+                    const PoseLandmark &pa = prev->lm[g.a[k]], &pb = prev->lm[g.b[k]];
+                    const PoseLandmark &ca = f.lm[swapped ? g.b[k] : g.a[k]], &cb = f.lm[swapped ? g.a[k] : g.b[k]];
+                    float va = std::min(pa.vis, ca.vis), vb = std::min(pb.vis, cb.vis);
+                    if (va > 0.3f) { c += va * length(Vec3(ca.x - pa.x, ca.y - pa.y, ca.z - pa.z)); w += va; }
+                    if (vb > 0.3f) { c += vb * length(Vec3(cb.x - pb.x, cb.y - pb.y, cb.z - pb.z)); w += vb; }
+                }
+                return w > 0.5f ? c / w : -1.f;
+            };
+            // сначала всё тело целиком (человек развернулся спиной - модель путает стороны сразу везде), затем отдельные группы
+            float cn = 0.f, cs = 0.f;
+            int cnt = 0;
+            for (int gi = 0; gi < 2; gi++) {
+                float a = cost(groups[gi], false), b = cost(groups[gi], true);
+                if (a < 0.f || b < 0.f) continue;
+                cn += a; cs += b; cnt++;
+            }
+            auto swapGroup = [&](const Grp& g) { for (int k = 0; k < g.n; k++) std::swap(f.lm[g.a[k]], f.lm[g.b[k]]); };
+            if (cnt == 2 && cn > 0.12f && cs < 0.55f * cn) { swapGroup(groups[0]); swapGroup(groups[1]); swapGroup(groups[2]); }
+            else for (int gi = 0; gi < 3; gi++) {
+                float a = cost(groups[gi], false), b = cost(groups[gi], true);
+                if (a > 0.12f && b >= 0.f && b < 0.5f * a) swapGroup(groups[gi]);
+            }
+        }
+        prev = &f;
+    }
+
+    // 2) короткие дыры (человек потерян на 1-6 кадров) закрываются линейно
+    {
+        long lastValid = -1;
+        for (size_t i = 0; i < n; i++) {
+            if (!out.frames[i].valid) continue;
+            if (lastValid >= 0 && (long)i - lastValid > 1 && (long)i - lastValid <= 7) {
+                const PoseFrame &A = out.frames[(size_t)lastValid], &B = out.frames[i];
+                for (long k = lastValid + 1; k < (long)i; k++) {
+                    float t = (float)(k - lastValid) / (float)((long)i - lastValid);
+                    PoseFrame& f = out.frames[(size_t)k];
+                    for (int j = 0; j < kPoseLandmarks; j++) {
+                        f.lm[j].x = A.lm[j].x + (B.lm[j].x - A.lm[j].x) * t;
+                        f.lm[j].y = A.lm[j].y + (B.lm[j].y - A.lm[j].y) * t;
+                        f.lm[j].z = A.lm[j].z + (B.lm[j].z - A.lm[j].z) * t;
+                        f.lm[j].vis = std::min(A.lm[j].vis, B.lm[j].vis);
+                    }
+                    f.cx = A.cx + (B.cx - A.cx) * t; f.cy = A.cy + (B.cy - A.cy) * t; f.h = A.h + (B.h - A.h) * t;
+                    f.valid = true;
+                }
+            }
+            lastValid = (long)i;
+        }
+    }
+
+    // 3) выбросы и дрожь
+    if (follow >= 0.999f) return out;
+    const float minCut = 0.4f + 4.0f * follow * follow * follow;
+    const float beta = 0.9f;
+    const float jump = 12.f * dt;  // быстрее 12 м/с точка двигаться не может
+    OneEuro fl[kPoseLandmarks][3];
+    PoseLandmark last[kPoseLandmarks];
+    bool haveLast[kPoseLandmarks] = {false};
+    for (size_t i = 0; i < n; i++) {
+        PoseFrame& f = out.frames[i];
+        if (!f.valid) { for (auto& a : fl) for (auto& e : a) e.have = false; for (bool& h : haveLast) h = false; continue; }
+        for (int j = 0; j < kPoseLandmarks; j++) {
+            PoseLandmark& l = f.lm[j];
+            if (haveLast[j]) {
+                float d = length(Vec3(l.x - last[j].x, l.y - last[j].y, l.z - last[j].z));
+                if (l.vis < 0.25f || (d > jump && l.vis < 0.9f)) {  // неуверенная или невозможная точка: держим прежнюю
+                    l.x = last[j].x; l.y = last[j].y; l.z = last[j].z;
+                }
+            }
+            l.x = fl[j][0].filter(l.x, dt, minCut, beta);
+            l.y = fl[j][1].filter(l.y, dt, minCut, beta);
+            l.z = fl[j][2].filter(l.z, dt, minCut * 0.6f, beta * 0.7f);  // глубина у MediaPipe шумнее всего
+            last[j] = l; haveLast[j] = true;
+        }
+    }
+    return out;
+}
+
 int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err, float follow) {
     follow = std::max(0.1f, std::min(1.f, follow));
     Object* o = find(id);
@@ -336,6 +451,7 @@ int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::stri
         return 0;
     }
     if (clip.frames.empty()) { if (err) *err = "В видео не нашлось поз"; return 0; }
+    const PoseClip smoothed = smoothPoseClip(clip, follow);
 
     const RigRest rest = restOf(mdl);
     const size_t N = mdl.nodes.size();
@@ -395,8 +511,8 @@ int Scene::applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::stri
     float prevY = 0.f;
     const float ratio = (float)std::max(1, proj.fps) / std::max(1.f, clip.fps);
     int keyed = 0, last = startFrame;
-    for (size_t i = 0; i < clip.frames.size(); i++) {
-        const PoseFrame& fr = clip.frames[i];
+    for (size_t i = 0; i < smoothed.frames.size(); i++) {
+        const PoseFrame& fr = smoothed.frames[i];
         if (!fr.valid) continue;
         R6Pose p;
         if (!retargetPoseToR6(fr.lm, p)) continue;

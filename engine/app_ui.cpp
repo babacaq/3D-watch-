@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "app.h"
+#include "image.h"
 #include "log.h"
 
 namespace eng {
@@ -68,8 +69,28 @@ Rect App::cell(const Rect& r, int i, int n, float gapDp) {
     return Rect(r.x + i * (w + g), r.y, w, r.h);
 }
 
+ScrollState& App::scrollOf(Tab t) {
+    switch (t) {
+        case Tab::Scene: return scrollScene_;
+        case Tab::Object: return scrollObj_;
+        case Tab::Bones: return scrollBones_;
+        case Tab::Physics: return scrollPhys_;
+        case Tab::Fx: return scrollFx_;
+        case Tab::Anim: return scrollAnim_;
+        case Tab::Audio: return scrollAudio_;
+        default: return scrollRender_;
+    }
+}
+
 void App::sectionLabel(const std::string& s) {
     form_.y += ui.dp(4);
+    if (!jumpTo_.empty() && s.compare(0, jumpTo_.size(), jumpTo_) == 0) {  // переход из нижней панели к нужному разделу
+        ScrollState& sc = scrollOf(tab_);
+        float want = rPanel_.y + 44 * ui.S + 6 * ui.S;
+        sc.off = std::max(0.f, sc.off + (form_.y - want));
+        sc.vel = 0.f;
+        jumpHit_ = true;
+    }
     Rect r = row(22);
     ui.label(r, s, 12, theme::accent2, 0);
     ui.g.rect(Rect(r.x, r.b() + ui.dp(1), r.w, ui.dp(1)), theme::line, 0);
@@ -208,6 +229,7 @@ void App::addItem(int i) {
         case 21: id = scene.addVideoScreen(true); break;
         case 22: id = scene.addVideoScreen(false); break;
         case 23: id = scene.addPrimitive("r6"); break;
+        case 24: id = scene.addText("Текст", 0xFFFFFF); break;
     }
     uploadPending();
     if (id >= 0) {
@@ -234,13 +256,14 @@ void App::addItem(int i) {
 void App::drawTopBar() {
     Gfx& g = ui.g;
     float S = ui.S;
-    g.rect(rTop_, theme::panel, 0);
-    g.rect(Rect(0, rTop_.b() - 1, rTop_.w, 1), theme::line, 0);
-    float pad = 8 * S, bs = (land_ ? 40 : 44) * S, y = rTop_.y + (rTop_.h - bs) * 0.5f;
-    if (ui.iconBtn(Rect(pad, y, bs, bs), Icon::Home, false, nullptr, true)) { goHome(); return; }
+    g.rect(rTop_, theme::bg, 0);
+    float pad = 8 * S, bs = (land_ ? 40 : 46) * S, y = rTop_.y + (rTop_.h - bs) * 0.5f;
+    auto pill = [&](const Rect& r) { g.rect(r, theme::panel, 14 * S); g.stroke(r, theme::line, 14 * S, 1.f * S); };
+    // справа налево: Экспорт, отмена/повтор
     float xr = rTop_.r() - pad;
-    Rect exp(xr - (land_ ? 108 : 92) * S, y, (land_ ? 108 : 92) * S, bs);
-    if (ui.button(exp, "Экспорт", 1, 14)) {
+    Rect exp(xr - (land_ ? 126 : 118) * S, y, (land_ ? 126 : 118) * S, bs);
+    pill(exp.inset(-2 * S));
+    if (ui.button(exp, "", 1, 14)) {
         int n = scene.proj.frameEnd - scene.proj.frameStart + 1;
         pickList("Экспорт из камеры",
                  {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
@@ -252,16 +275,34 @@ void App::drawTopBar() {
                  },
                  {Icon::Image, Icon::Film, Icon::Rig, Icon::Gear});
     }
-    xr = exp.x - 6 * S;
-    Rect rd(xr - bs, y, bs, bs), ud(rd.x - bs - 4 * S, y, bs, bs);
+    {
+        // иконка «выгрузить» и подпись (на синей кнопке)
+        float ix = exp.x + 14 * S, iy = exp.cy();
+        g.line(ix + 10 * S, iy + 8 * S, ix + 10 * S, iy - 9 * S, 2.2f * S, theme::onAccent);
+        g.line(ix + 10 * S, iy - 9 * S, ix + 4 * S, iy - 3 * S, 2.2f * S, theme::onAccent);
+        g.line(ix + 10 * S, iy - 9 * S, ix + 16 * S, iy - 3 * S, 2.2f * S, theme::onAccent);
+        g.line(ix + 2 * S, iy + 2 * S, ix + 2 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
+        g.line(ix + 18 * S, iy + 2 * S, ix + 18 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
+        g.line(ix + 2 * S, iy + 11 * S, ix + 18 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
+        g.text("Экспорт", exp.x + 40 * S, exp.cy() + 5.5f * S, 15 * S, theme::onAccent);
+    }
+    xr = exp.x - 10 * S;
+    Rect ur(xr - bs * 2 - 10 * S, y, bs * 2 + 10 * S, bs);
+    pill(ur);
+    Rect ud(ur.x + 2 * S, y, bs, bs), rd(ud.r() + 4 * S, y, bs, bs);
     Col dim = theme::textDim;
     if (ui.iconBtn(rd, Icon::Redo, false, scene.canRedo() ? nullptr : &dim, false)) { if (scene.redo()) { scene.resetEffects(); scene.simulateTo(curFrame()); } }
     if (ui.iconBtn(ud, Icon::Undo, false, scene.canUndo() ? nullptr : &dim, false)) { if (scene.undo()) { scene.resetEffects(); scene.simulateTo(curFrame()); } }
-    // имя проекта
-    float nx = pad + bs + 8 * S, nw = ud.x - nx - 6 * S;
-    std::string nm = (scene.name.empty() || scene.name == "Untitled") ? "Без названия" : scene.name;
+    // слева: домой + логотип + имя проекта в одной плашке
+    Rect left(pad, y, ur.x - pad - 10 * S, bs);
+    pill(left);
+    if (ui.iconBtn(Rect(left.x + 2 * S, y, bs, bs), Icon::Home, false, nullptr, true)) { goHome(); return; }
+    Rect lg(left.x + bs + 6 * S, y + 8 * S, bs - 16 * S, bs - 16 * S);
+    drawPrismLogo(g, lg, 1.f);
+    float nx = lg.r() + 8 * S, nw = left.r() - nx - 6 * S;
+    std::string nm = (scene.name.empty() || scene.name == "Untitled") ? "PrismLab" : scene.name;
     Rect nr(nx, y, std::max(40 * S, nw), bs);
-    g.textIn(nr, g.fit(nm, 16 * S, nr.w - 8 * S), 16 * S, theme::text, 1);
+    g.textIn(nr, g.fit(nm, 16 * S, nr.w - 8 * S), 16 * S, theme::text, 0);
     if (ui.button(nr, "", 3, 16)) projectMenu();
 }
 
@@ -310,8 +351,9 @@ void App::drawBoneOverlay() {
                 float dx = sx - px, dy = sy - py, len = std::hypot(dx, dy);
                 if (len > 1.f) {
                     bool selB = n == selBone_;
-                    Col c = selB ? theme::orange : Col(0.3f, 0.85f, 1.f, 0.9f);
-                    g.line(px, py, sx, sy, (selB ? 1.6f : 1.1f) * S, c.alpha(selB ? 0.8f : 0.45f));
+                    Col c = selB ? theme::orange : Col(1.f, 1.f, 1.f, 1.f);
+                    g.line(px, py, sx, sy, (selB ? 2.4f : 1.6f) * S, Col(0.f, 0.f, 0.f, 0.35f));   // тёмная подложка: белая линия читается на любом фоне
+                    g.line(px, py, sx, sy, (selB ? 1.8f : 1.1f) * S, c.alpha(selB ? 0.95f : 0.9f));
                 }
             }
         }
@@ -324,7 +366,7 @@ void App::drawBoneOverlay() {
         bool any = false;
         for (auto& tr : o->boneTracks) if (tr.node == n && !tr.keys.empty()) any = true;
         float r = (sel ? 8.f : 4.2f) * S;
-        Col fill = sel ? theme::orange : (keyed ? theme::keyCol : (any ? Col(1.f, 0.85f, 0.4f, 0.95f) : Col(0.25f, 0.85f, 1.f, 0.95f)));
+        Col fill = sel ? theme::orange : (keyed ? theme::keyCol : (any ? Col(1.f, 0.85f, 0.4f, 0.95f) : Col(1.f, 1.f, 1.f, 0.98f)));
         g.circle(sx, sy, r + 1.2f * S, Col(0.02f, 0.02f, 0.03f, sel ? 0.85f : 0.55f));
         g.circle(sx, sy, r, sel ? fill : fill.alpha(0.8f));
         if (sel) g.ring(sx, sy, r + 6 * S, 1.8f * S, theme::orange.alpha(0.9f));
@@ -356,6 +398,20 @@ void App::drawViewportOverlay() {
     } else {
         drawBoneOverlay();
     }
+    if (placeFx_ >= 0) {  // подсказка режима установки эффекта
+        const Object* fx = scene.find(placeFx_);
+        if (!fx) placeFx_ = -1;
+        else {
+            std::string msg = "Коснитесь модели — сюда встанет «" + fx->name + "»";
+            float fs = 13 * S, w = g.textWidth(msg, fs) + 100 * S, h = 38 * S;
+            Rect r(rVP_.x + (rVP_.w - w) * 0.5f, rVP_.y + 8 * S, w, h);
+            g.rect(r, theme::popup, 12 * S);
+            g.stroke(r, theme::accent, 12 * S, 1.5f * S);
+            g.text(msg, r.x + 14 * S, r.y + 24 * S, fs, theme::text);
+            Rect cb(r.r() - 78 * S, r.y + 4 * S, 72 * S, h - 8 * S);
+            if (ui.button(cb, "Отмена", 0, 12)) placeFx_ = -1;
+        }
+    }
     float bs = (land_ ? 40 : 46) * S, gap = 6 * S;
     int maxRows = std::max(1, (int)((rVP_.h - 16 * S) / (bs + gap)));
     auto slot = [&](bool left, int k) {
@@ -374,6 +430,10 @@ void App::drawViewportOverlay() {
         Rect sr = slot(true, 3);
         g.rect(sr, back, 10 * S);
         if (ui.iconBtn(sr, Icon::Snap, snap_, nullptr, snap_)) snap_ = !snap_;
+    }    {
+        Rect mr = slot(true, 4);
+        g.rect(mr, back, 10 * S);
+        if (ui.iconBtn(mr, Icon::Menu, false, nullptr, false)) mainMenu();
     }
     int k = 0;
     auto side = [&](Icon icn, bool act, const Col* tint = nullptr) {
@@ -875,6 +935,11 @@ void App::drawTimeline() {
         for (auto& k : scene.render.weatherKeys) wr.fr.push_back(k.frame);
         rows.push_back(wr);
     }
+    if (sel && sel->type == ObjType::Model) {   // окна физики по ключам вкл/выкл
+        static const char* nm[4] = {"Физика: тело", "Физика: рэгдолл", "Физика: ткань", "Физика: инерция"};
+        bool on[4] = {sel->phys.enabled && sel->phys.kind == 0, sel->rag.enabled, sel->cloth.enabled, sel->sec.enabled};
+        for (int q = 0; q < 4; q++) if (on[q]) { TLRow pr; pr.kind = 10; pr.node = q; pr.name = nm[q]; rows.push_back(pr); }
+    }
     for (const SoundClip& sk : scene.sounds) { TLRow ar; ar.kind = 9; ar.node = sk.id; ar.name = "Звук: " + sk.name; rows.push_back(ar); }
     float contentH = rows.size() * rowH;
     g.rect(rowsView, theme::widget.alpha(0.45f), 6 * S);
@@ -947,6 +1012,15 @@ void App::drawTimeline() {
                 if (selc) { g.rect(Rect(bar.x, bar.y, 3 * S, bar.h), Col(1, 1, 1, 0.95f), 1 * S); if (!sk->loop) g.rect(Rect(bar.r() - 3 * S, bar.y, 3 * S, bar.h), Col(1, 1, 1, 0.95f), 1 * S); }
                 audBars.push_back({sk->id, bar, Rect(bar.x - 8 * S, bar.y - 4 * S, 22 * S, bar.h + 8 * S), Rect(bar.r() - 14 * S, bar.y - 4 * S, 22 * S, bar.h + 8 * S), !sk->loop});
             }
+        } else if (r.kind == 10) {
+            int st = r.node == 0 ? sel->phys.start : r.node == 1 ? sel->rag.start : r.node == 2 ? sel->cloth.start : sel->sec.start;
+            int en = r.node == 0 ? sel->phys.end : r.node == 1 ? sel->rag.end : r.node == 2 ? sel->cloth.end : sel->sec.end;
+            static const Col pc[4] = {Col(0.95f, 0.6f, 0.2f, 1.f), Col(0.8f, 0.4f, 0.95f, 1.f), Col(0.3f, 0.85f, 0.8f, 1.f), Col(0.9f, 0.85f, 0.3f, 1.f)};
+            float x0 = fxp((float)st), x1 = fxp((float)(en > 0 ? en : scene.proj.frameEnd));
+            Rect pb(x0, cy - 6 * S, std::max(6.f * S, x1 - x0), 12 * S);
+            g.rect(pb, pc[r.node].alpha(0.55f), 4 * S);
+            g.rect(Rect(x0 - 1.5f * S, cy - 9 * S, 3 * S, 18 * S), Col(0.4f, 1.f, 0.5f, 1.f), 1 * S);            // ключ «вкл»
+            if (en > 0) g.rect(Rect(x1 - 1.5f * S, cy - 9 * S, 3 * S, 18 * S), Col(1.f, 0.4f, 0.4f, 1.f), 1 * S);  // ключ «выкл»
         } else if (r.kind == 3) {
             float x0 = fxp((float)sel->fxStart), x1 = fxp((float)sel->fxEnd);
             barR = Rect(x0, cy - 7 * S, std::max(10.f * S, x1 - x0), 14 * S);
@@ -1007,6 +1081,7 @@ void App::drawTimeline() {
                 else if (r.kind == 0) selBone_ = -1;
                 else if (r.kind == 2) selBone_ = r.node;
                 else if (r.kind == 9) { selSound_ = r.node; tab_ = Tab::Audio; }
+                else if (r.kind == 10) tab_ = Tab::Physics;
             }
         }
         bool bar = haveBar && sel;
@@ -1160,40 +1235,112 @@ void App::drawTimeline() {
 }
 
 // ============================================================ нижняя панель инструментов
+namespace {
+struct SubTab { const char* name; Tab tab; const char* anchor; Icon icon; };
+struct Category { const char* name; Icon icon; std::vector<SubTab> subs; };
+const std::vector<Category>& categories() {
+    static const std::vector<Category> c = {
+        {"Модели", Icon::Cube, {{"Список", Tab::Scene, "", Icon::Layers}, {"Объект", Tab::Object, "Положение", Icon::Move}, {"Материал", Tab::Object, "Материал", Icon::Palette},
+                                {"Кости", Tab::Bones, "", Icon::Rig}, {"Физика", Tab::Physics, "", Icon::Ball}, {"Эффекты", Tab::Fx, "", Icon::Flame}, {"Анимация", Tab::Anim, "", Icon::Film}}},
+        {"Небо", Icon::Sun, {{"Небо", Tab::Render, "Небо и время суток", Icon::Sun}, {"Погода", Tab::Render, "Погода", Icon::Drop}, {"Свет и тени", Tab::Render, "Свет и тени", Icon::Bulb},
+                             {"Окружение", Tab::Render, "Окружение", Icon::Image}, {"Цвет", Tab::Render, "Цвет и плёнка", Icon::Palette}, {"Экспорт", Tab::Render, "Формат кадра и видео", Icon::Save}}},
+        {"Камера", Icon::Camera, {{"Камера", Tab::Object, "Камера", Icon::Camera}, {"Положение", Tab::Object, "Положение", Icon::Move}, {"Анимация", Tab::Anim, "", Icon::Film}, {"Кадр", Tab::Render, "Формат кадра и видео", Icon::Image}}},
+        {"Свет", Icon::Bulb, {{"Свет", Tab::Object, "Свет", Icon::Bulb}, {"Положение", Tab::Object, "Положение", Icon::Move}, {"Тени", Tab::Render, "Свет и тени", Icon::Moon}, {"Анимация", Tab::Anim, "", Icon::Film}}},
+        {"Медиа", Icon::Film, {{"Звук", Tab::Audio, "", Icon::Sound}, {"Видео на экране", Tab::Object, "Видео на экране", Icon::Film}, {"Движения с видео", Tab::Object, "Движения с видео", Icon::Rig}}},
+        {"Текст", Icon::Image, {{"Надпись", Tab::Object, "Надпись", Icon::Image}, {"Положение", Tab::Object, "Положение", Icon::Move}, {"Анимация", Tab::Anim, "", Icon::Film}}},
+    };
+    return c;
+}
+}  // namespace
+
+void App::openSub(int c, int s) {
+    const auto& cats = categories();
+    if (c < 0 || c >= (int)cats.size() || s < 0 || s >= (int)cats[(size_t)c].subs.size()) return;
+    cat_ = c; sub_ = s;
+    const SubTab& st = cats[(size_t)c].subs[(size_t)s];
+    tab_ = st.tab;
+    jumpTo_ = st.anchor;
+    jumpTries_ = 4; jumpHit_ = false;
+    if (tab_ == Tab::Bones) showBones_ = true;
+    if (jumpTo_.empty()) scrollOf(tab_).off = 0;
+}
+
+// Меню ☰: быстрый переход к разделам и добавление объектов
+void App::mainMenu() {
+    pickList("Меню",
+             {"Добавить объект", "Модели и объекты", "Материалы", "Текстуры по ключам", "Физика", "Рендер и экспорт", "Настройки сцены", "Главное меню"},
+             [this](int i) {
+                 switch (i) {
+                     case 0: openAddMenu(); break;
+                     case 1: openSub(0, 0); break;
+                     case 2: openSub(0, 2); break;
+                     case 3: cat_ = 0; sub_ = 1; tab_ = Tab::Object; jumpTo_ = "Смена текстуры по ключам"; jumpTries_ = 4; jumpHit_ = false; break;
+                     case 4: openSub(0, 4); break;
+                     case 5: openSub(1, 5); break;
+                     case 6: openSub(1, 3); break;
+                     case 7: goHome(); break;
+                     default: break;
+                 }
+             },
+             {Icon::Plus, Icon::Layers, Icon::Palette, Icon::Image, Icon::Ball, Icon::Film, Icon::Gear, Icon::Home});
+}
+
+void App::openCategory(int c) {
+    const auto& cats = categories();
+    if (c < 0 || c >= (int)cats.size()) return;
+    // повторное касание раздела закрывает панель
+    if (cat_ == c && tab_ != Tab::None) { tab_ = Tab::None; return; }
+    cat_ = c; sub_ = 0;
+    if (c == 2 || c == 3) {  // камера и свет: выбрать существующую или создать новую
+        Object* sel = scene.find(scene.selected);
+        bool ok = sel && sel->type == (c == 2 ? ObjType::Camera : ObjType::Light);
+        if (!ok) {
+            int found = -1;
+            if (c == 2 && scene.find(scene.activeCamera)) found = scene.activeCamera;
+            for (auto& op : scene.objects) if (found < 0 && op->type == (c == 2 ? ObjType::Camera : ObjType::Light)) found = op->id;
+            if (found >= 0) scene.selected = found;
+            else addItem(c == 2 ? 8 : 6);
+        }
+    }
+    if (c == 5) {  // текст: выбрать надпись или создать новую
+        Object* sel = scene.find(scene.selected);
+        if (!(sel && scene.isText(*sel))) {
+            int found = -1;
+            for (auto& op : scene.objects) if (found < 0 && scene.isText(*op)) found = op->id;
+            if (found >= 0) scene.selected = found;
+            else addItem(24);
+        }
+    }
+    openSub(c, 0);
+}
+
 void App::drawTabs() {
     Gfx& g = ui.g;
     float S = ui.S;
     g.rect(rTab_, theme::panel, 0);
     if (land_) g.rect(Rect(rTab_.x, rTab_.y, 1, rTab_.h), theme::line, 0);
     else g.rect(Rect(0, rTab_.y, rTab_.w, 1), theme::line, 0);
-    struct T { Tab t; Icon i; const char* n; };
-    static const T tabs[] = {
-        {Tab::None, Icon::Plus, "Добавить"}, {Tab::Scene, Icon::Layers, "Сцена"}, {Tab::Object, Icon::Move, "Объект"},
-        {Tab::Bones, Icon::Rig, "Кости"},    {Tab::Physics, Icon::Ball, "Физика"}, {Tab::Fx, Icon::Flame, "Эффекты"},
-        {Tab::Anim, Icon::Film, "Анимация"}, {Tab::Audio, Icon::Sound, "Звук"}, {Tab::Render, Icon::Palette, "Рендер"}};
-    const int N = 9;
-    float iw = land_ ? rTab_.w : std::max(80 * S, rTab_.w / N), ih = land_ ? 74 * S : rTab_.h;
-    float total = land_ ? ih * N : iw * N;
-    ScrollState& sc = scrollBar_;
+    const auto& cats = categories();
+    const int N = (int)cats.size();
+    float iw = land_ ? rTab_.w : rTab_.w / N, ih = land_ ? rTab_.h / N : rTab_.h;
     ui.zone(rTab_);
-    ui.beginScroll(rTab_, sc, total, !land_);
     for (int i = 0; i < N; i++) {
-        Rect r = land_ ? Rect(rTab_.x, rTab_.y + i * ih - sc.off, iw, ih) : Rect(rTab_.x + i * iw - sc.off, rTab_.y, iw, ih);
-        bool act = tabs[i].t != Tab::None && tab_ == tabs[i].t;
-        if (i == 0) {
-            Rect b = r.inset(8 * S, 10 * S);
-            if (ui.button(b, "", 1, 12)) openAddMenu();
-            g.icon(Icon::Plus, Rect(b.cx() - 13 * S, b.y + 6 * S, 26 * S, 26 * S), theme::onAccent);
-            g.textIn(Rect(b.x, b.y + b.h * 0.62f, b.w, b.h * 0.3f), "Добавить", 11.5f * S, theme::onAccent, 1);
+        Rect r = land_ ? Rect(rTab_.x, rTab_.y + i * ih, iw, ih) : Rect(rTab_.x + i * iw, rTab_.y, iw, ih);
+        bool act = tab_ != Tab::None && cat_ == i;
+        if (i == 5) {  // «Текст»: крупная буква вместо значка
+            bool tap = false;
+            ui.listRow(r, false, &tap);
+            Col c = act ? theme::accent2 : theme::textDim;
+            g.textIn(Rect(r.x, r.y + r.h * 0.14f, r.w, r.h * 0.5f), "T", 27 * S, c, 1);
+            g.textIn(Rect(r.x, r.y + r.h * 0.62f, r.w, r.h * 0.3f), cats[(size_t)i].name, 11.5f * S, c, 1);
+            if (act) g.rect(Rect(r.cx() - 24 * S, land_ ? r.y + 4 * S : r.y, 48 * S, 3 * S), theme::accent2, 1.5f * S);
+            if (tap) openCategory(i);
             continue;
         }
-        if (ui.iconLabelBtn(r, tabs[i].i, tabs[i].n, act, 11.5f)) {
-            tab_ = act ? Tab::None : tabs[i].t;
-            if (tab_ == Tab::Bones) showBones_ = true;
-        }
+        if (ui.iconLabelBtn(r, cats[(size_t)i].icon, cats[(size_t)i].name, act, 11.5f)) openCategory(i);
+        if (act) g.rect(Rect(r.cx() - 24 * S, land_ ? r.y + 4 * S : r.y, 48 * S, 3 * S), theme::accent2, 1.5f * S);
     }
-    ui.endScroll();
-    contentBar_ = total;
+    contentBar_ = 0;
 }
 
 static const char* tabTitle(Tab t) {
@@ -1219,8 +1366,35 @@ void App::drawPanel() {
     else g.rect(Rect(0, rPanel_.y, rPanel_.w, 1), theme::line, 0);
     ui.zone(rPanel_);  // панель перекрывает вьюпорт
     float hh = 44 * S;
-    g.text(tabTitle(tab_), rPanel_.x + 16 * S, rPanel_.y + hh * 0.5f + 7 * S, 18 * S, theme::text);
     if (ui.iconBtn(Rect(rPanel_.r() - 44 * S, rPanel_.y + 2 * S, 40 * S, 40 * S), Icon::ChevDown, false, nullptr, false)) { tab_ = Tab::None; return; }
+    {   // вкладки свойств выбранного раздела: «Объект · Материал · Кости · Физика …» (листаются вбок)
+        const auto& cats = categories();
+        const Category& cat = cats[(size_t)std::max(0, std::min(cat_, (int)cats.size() - 1))];
+        // вкладка подсвечивается по текущей панели, если раздел и панель разошлись (меню ☰, переход из других мест)
+        int act = -1;
+        for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_ && (int)i == sub_) act = (int)i;
+        if (act < 0) for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_) { act = (int)i; break; }
+        Rect strip(rPanel_.x, rPanel_.y + 3 * S, rPanel_.w - 48 * S, hh - 6 * S);
+        float x = 0, gap = 6 * S;
+        std::vector<float> wd;
+        float total = 8 * S;
+        for (const SubTab& st : cat.subs) { float w = g.textWidth(st.name, 14 * S) + 24 * S + (st.icon == Icon::Plus ? 0 : 20 * S); wd.push_back(w); total += w + gap; }
+        ScrollState& ss = scrollSub_;
+        ui.beginScroll(strip, ss, total, true);
+        x = strip.x + 8 * S - ss.off;
+        for (size_t i = 0; i < cat.subs.size(); i++) {
+            Rect b(x, strip.y + 2 * S, wd[i], strip.h - 4 * S);
+            x += wd[i] + gap;
+            bool a = (int)i == act, tap = false;
+            ui.listRow(b, false, &tap);
+            g.rect(b, a ? theme::accent : theme::widget, 12 * S);
+            if (!a) g.stroke(b, theme::line, 12 * S, 1.f * S);
+            g.icon(cat.subs[i].icon, Rect(b.x + 8 * S, b.cy() - 8 * S, 16 * S, 16 * S), a ? theme::onAccent : theme::textDim);
+            g.text(cat.subs[i].name, b.x + 30 * S, b.cy() + 5 * S, 14 * S, a ? theme::onAccent : theme::text);
+            if (tap) openSub(cat_, (int)i);
+        }
+        ui.endScroll();
+    }
     Rect content(rPanel_.x, rPanel_.y + hh, rPanel_.w, rPanel_.h - hh);
     switch (tab_) {
         case Tab::Scene: panelScene(content); break;
@@ -1233,6 +1407,9 @@ void App::drawPanel() {
         case Tab::Render: panelRender(content); break;
         default: break;
     }
+    // раздела нет в панели - не переносим на другую; найденный повторяем несколько кадров, пока известна высота содержимого
+    if (!jumpHit_ || --jumpTries_ <= 0) { jumpTo_.clear(); jumpTries_ = 0; }
+    jumpHit_ = false;
 }
 
 // ============================================================ панель «Сцена»
@@ -1337,6 +1514,34 @@ void App::panelObject(const Rect& r) {
         ui.g.icon(typeIcon(*o), Rect(h.x, h.y + 2 * S, 26 * S, 26 * S), theme::accent2);
         ui.g.text(ui.g.fit(o->name, 17 * S, h.w - 40 * S), h.x + 36 * S, h.cy() + 6 * S, 17 * S, theme::text);
 
+        if (scene.isText(*o)) {
+            sectionLabel("Надпись");
+            Rect tb = row(46);
+            std::string cur = scene.textOf(*o);
+            if (ui.button(tb, "Текст: " + ui.g.fit(cur, 14 * S, tb.w - 130 * S), 1, 14)) {
+                editText("Текст надписи", cur, [this, id](const std::string& t) {
+                    Object* ob = scene.find(id);
+                    if (!ob || t.empty()) return;
+                    scene.pushUndo();
+                    scene.setText(id, t, scene.textColor(*ob));
+                    uploadPending();
+                });
+            }
+            static const uint32_t cols[8] = {0xFFFFFF, 0xFFD23D, 0xFF5A4D, 0xFF3E8A, 0x4DA3FF, 0x2DE2E6, 0x4DF0A8, 0x111111};
+            Rect cr = row(44);
+            float cw = cr.w / 8.f;
+            uint32_t curC = scene.textColor(*o);
+            for (int i = 0; i < 8; i++) {
+                Rect c(cr.x + i * cw + 3 * S, cr.y + 3 * S, cw - 6 * S, cr.h - 6 * S);
+                bool tap = false;
+                ui.listRow(c, false, &tap);
+                ui.g.rect(c, Col::hex(cols[i]), 10 * S);
+                ui.g.stroke(c, curC == cols[i] ? theme::accent2 : theme::line, 10 * S, (curC == cols[i] ? 3.f : 1.f) * S);
+                if (tap) { scene.pushUndo(); scene.setText(id, scene.textOf(*o), cols[i]); uploadPending(); }
+            }
+            Rect hint = row(34);
+            ui.label(hint, "Надпись — плоскость с текстом: её можно двигать, вращать, масштабировать, прицеплять к костям и анимировать ключами.", 11, theme::textDim, 0);
+        }
         transformRows(*o);
 
         if (o->type == ObjType::Model && o->model >= 0 && o->model < (int)scene.models.size() && scene.models[o->model].source.compare(0, 5, "prim:") != 0) {
@@ -1428,11 +1633,31 @@ void App::panelObject(const Rect& r) {
             Rect l = row(24);
             ui.g.icon(Icon::Link, Rect(l.x, l.y, 22 * S, 22 * S), theme::accent2);
             ui.g.text(ui.g.fit(desc, 13 * S, l.w - 30 * S), l.x + 28 * S, l.cy() + 5 * S, 13 * S, theme::text);
+            {
+                int nAtt = 0, nDet = 0;
+                for (auto& k : o->parents) { if (k.parent >= 0) nAtt++; else nDet++; }
+                bool permanent = nDet == 0 && nAtt == 1 && o->parents.front().frame <= scene.proj.frameStart;
+                Rect ml = row(34);
+                ui.label(ml, permanent ? "Режим: Parent — предмет приклеен на всю сцену. Чтобы он отпускался, нажмите «Бросить / отцепить» на нужном кадре." :
+                                         "Режим: Child Of — связь включается и выключается по кадрам (события ниже).", 11.5f, theme::textDim, 0);
+            }
             Rect b = row(42);
             if (ui.button(cell(b, 0, 2), "Отцепить (кадр " + std::to_string(cf) + ")", 2, 13)) {
                 scene.pushUndo();
                 if (scene.detach(id, cf)) toast("Отцеплено: предмет останется на месте и продолжит двигаться сам");
                 scene.resetEffects(); scene.simulateTo(cf);
+            }
+            if (o->type == ObjType::Model) {
+                Rect bt = row(40);
+                if (ui.button(bt, "Бросить: отцепить + физика с этого кадра", 0, 12.5f)) {
+                    scene.pushUndo();
+                    if (scene.detach(id, cf)) {
+                        o->phys.enabled = true; o->phys.kind = 0; o->phys.start = cf; o->phys.end = 0;
+                        scene.bakePhysics();
+                        toast("Брошено: с кадра " + std::to_string(cf) + " предмет падает по физике");
+                    }
+                    scene.resetEffects(); scene.simulateTo(cf);
+                }
             }
             if (ui.button(cell(b, 1, 2), "Сменить прицеп…", 0, 13)) attachFlow(id);
             Rect b2 = row(38);
@@ -1452,6 +1677,19 @@ void App::panelObject(const Rect& r) {
                     ui.label(l, "Сейчас кадр " + std::to_string(cf) + ": предмет ещё не прицеплен (прицеп с кадра " + std::to_string(first) + "). Перейдите дальше по шкале или прицепите заново «с начала».", 11.5f, theme::orange, 0);
                 else
                     ui.label(l, "На этом кадре предмет отцеплен (см. события ниже).", 11.5f, theme::orange, 0);
+                // последний родитель: «взять снова» с текущего кадра, не выбирая заново
+                int lastPar = -1, lastNode = -1;
+                for (auto& k : o->parents) if (k.parent >= 0 && k.frame <= cf) { lastPar = k.parent; lastNode = k.node; }
+                if (lastPar < 0) for (auto& k : o->parents) if (k.parent >= 0) { lastPar = k.parent; lastNode = k.node; break; }
+                if (lastPar >= 0 && scene.find(lastPar)) {
+                    Rect bt = row(40);
+                    if (ui.button(bt, "Взять снова (Child Of с кадра " + std::to_string(cf) + ")", 1, 12.5f)) {
+                        scene.pushUndo();
+                        int pid2 = lastPar, nd2 = lastNode;
+                        if (scene.attach(id, pid2, nd2, cf, false, -1)) toast("Связь включена с кадра " + std::to_string(cf));
+                        scene.resetEffects(); scene.simulateTo(cf);
+                    }
+                }
             }
             Rect b = row(42);
             if (ui.button(b, "Прицепить к кости…", 1, 14)) attachFlow(id);
@@ -1513,16 +1751,18 @@ void App::attachFlow(int id) {
             } else toast("Нельзя прицепить: получится замкнутая цепочка");
             scene.resetEffects(); scene.simulateTo(f);
         };
-        auto askWhen = [this, doAttach](int node, bool snap) {
+        // Два режима, как в Blender: Parent (намертво на всю сцену) и Child Of (связь включается и выключается в нужный момент).
+        auto askMode = [this, doAttach](int node, bool snap) {
             int f = curFrame(), f0 = scene.proj.frameStart;
             if (f <= f0) { doAttach(node, snap, -1); return; }
-            pickList("С какого кадра предмет в руке",
-                     {"С начала анимации (кадр " + std::to_string(f0) + ") — рекомендуется", "Только с текущего кадра (" + std::to_string(f) + ")"},
-                     [doAttach, node, snap, f0](int q) { doAttach(node, snap, q == 0 ? f0 : -1); }, {Icon::Link, Icon::Snap});
+            pickList("Режим прицепа",
+                     {"Parent — намертво, на всю сцену (с кадра " + std::to_string(f0) + ")",
+                      "Child Of — только с кадра " + std::to_string(f) + " (потом можно отцепить: взял со стола → выстрел → бросил)"},
+                     [doAttach, node, snap, f0](int q) { doAttach(node, snap, q == 0 ? f0 : -1); }, {Icon::Link, Icon::Key});
         };
-        auto askSnap = [this, askWhen](int node) {
+        auto askSnap = [this, askMode](int node) {
             pickList("Где будет предмет", {"Оставить как сейчас (смещение сохранится)", "Поставить точно в точку кости"},
-                     [askWhen, node](int q) { askWhen(node, q == 1); }, {Icon::Link, Icon::Bone});
+                     [askMode, node](int q) { askMode(node, q == 1); }, {Icon::Link, Icon::Bone});
         };
         if (nodes.empty()) askSnap(-1);
         else pickList("К какой кости прицепить", nn, [askSnap, nodes, bodyIdx](int q) { askSnap(q == bodyIdx ? -1 : nodes[q]); });
@@ -2035,7 +2275,7 @@ void App::drawKeyboard() {
 }
 
 void App::drawModal() {
-    if (modal_.kind == Modal::None) return;
+    if (modal_.kind == Modal::None) { if (!personTex_.empty()) freePersonTex(); return; }
     Gfx& g = ui.g;
     float S = ui.S;
     Rect full(0, 0, (float)W_, (float)H_);
@@ -2060,7 +2300,8 @@ void App::drawModal() {
     }
     if (modal_.kind == Modal::List) {
         int n = (int)modal_.items.size();
-        float rowH = 48 * S;
+        const bool withPics = !modal_.pics.empty();
+        float rowH = (withPics ? 104 : 48) * S;
         float ch = std::min(H_ * 0.78f, 64 * S + n * (rowH + 4 * S) + 64 * S);
         Rect card((W_ - cw) * 0.5f, (H_ - ch) * 0.5f, cw, ch);
         g.rect(card, theme::panel, 16 * S);
@@ -2077,7 +2318,26 @@ void App::drawModal() {
             ui.listRow(rr, false, &tap);
             if (ui.record) ui.rects.emplace("item:" + modal_.items[i], rr);
             float tx = rr.x + 14 * S;
+            if (withPics && i < (int)modal_.pics.size() && modal_.pics[(size_t)i]) {
+                // фото человека: вписывается в рамку 88x88 без искажения
+                Rect fr(rr.x + 8 * S, rr.y + 8 * S, 88 * S, rr.h - 16 * S);
+                g.rect(fr, theme::thumb, 8 * S);
+                float asp = i < (int)modal_.picAspect.size() && modal_.picAspect[(size_t)i] > 0.05f ? modal_.picAspect[(size_t)i] : 1.f;
+                float iw = fr.w, ih = fr.w / asp;
+                if (ih > fr.h) { ih = fr.h; iw = fr.h * asp; }
+                g.image((GLuint)modal_.pics[(size_t)i], Rect(fr.x + (fr.w - iw) * 0.5f, fr.y + (fr.h - ih) * 0.5f, iw, ih), 1.f);
+                g.stroke(fr, theme::line, 8 * S, 1.f * S);
+                tx = fr.r() + 12 * S;
+            } else
             if (i < (int)modal_.icons.size()) { g.icon(modal_.icons[i], Rect(rr.x + 10 * S, rr.y + 10 * S, 28 * S, 28 * S), theme::accent2); tx = rr.x + 50 * S; }
+            if (withPics) {  // «Человек 2: …» - заголовок и пояснение в две строки
+                std::string it = modal_.items[i];
+                size_t cpos = it.find(": ");
+                std::string head = cpos == std::string::npos ? it : it.substr(0, cpos);
+                std::string rest = cpos == std::string::npos ? "" : it.substr(cpos + 2);
+                g.text(g.fit(head, 16 * S, rr.r() - tx - 8 * S), tx, rr.y + 38 * S, 16 * S, theme::text);
+                g.text(g.fit(rest, 12.5f * S, rr.r() - tx - 8 * S), tx, rr.y + 62 * S, 12.5f * S, theme::textDim);
+            } else
             ui.label(Rect(tx, rr.y, rr.r() - tx - 8 * S, rr.h), modal_.items[i], 15, theme::text, 0);
             if (tap) pick = i;
         }
@@ -2301,6 +2561,19 @@ void App::poseSection(Object& o) {
     ui.label(hint, "Нужен человек в кадре целиком, лицом к камере, лучше без резких поворотов. Видео до 20 секунд. Руки и ноги у R6 жёсткие, поэтому сгибы локтей и коленей не передаются; приседание и наклон тела передаются. Ключи ставятся на кости, их можно править вручную.", 11, theme::textDim, 0);
 }
 
+static bool readAllFile(const std::string& path, std::vector<uint8_t>& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 16 * 1024 * 1024) { std::fclose(f); return false; }
+    out.resize((size_t)n);
+    size_t got = std::fread(out.data(), 1, (size_t)n, f);
+    std::fclose(f);
+    return got == (size_t)n;
+}
+
 void App::applyPoseFile(int objId, const std::string& path, const std::string& label) {
     auto set = std::make_shared<PoseSet>();
     if (!loadPoseFile(path, *set)) { toast("Не удалось прочитать позы из видео"); return; }
@@ -2320,7 +2593,31 @@ void App::applyPoseFile(int objId, const std::string& path, const std::string& l
     // в видео несколько людей: даём выбрать, чьи движения брать
     std::vector<std::string> names;
     for (int t = 0; t < set->count(); t++) names.push_back(set->describe(t));
-    pickList("В видео несколько людей. Чьи движения перенести?", names, [apply](int i) { if (i >= 0) apply(i); });
+    // у каждого человека - фото (вырезка из кадра видео, её сохраняет разбор видео рядом с файлом поз: <файл>.p<N>.png)
+    freePersonTex();
+    std::vector<unsigned> pics(names.size(), 0);
+    std::vector<float> asp(names.size(), 1.f);
+    bool anyPic = false;
+    for (size_t t = 0; t < names.size(); t++) {
+        std::vector<uint8_t> d;
+        if (!readAllFile(path + ".p" + std::to_string(t) + ".png", d)) continue;
+        Image im;
+        if (!decodeImage(d.data(), d.size(), im) || im.w < 8 || im.h < 8) continue;
+        downscaleToMax(im, 256);
+        std::vector<uint8_t> rgb((size_t)im.w * im.h * 3);
+        for (int i = 0; i < im.w * im.h; i++) { rgb[(size_t)i * 3] = im.rgba[(size_t)i * 4]; rgb[(size_t)i * 3 + 1] = im.rgba[(size_t)i * 4 + 1]; rgb[(size_t)i * 3 + 2] = im.rgba[(size_t)i * 4 + 2]; }
+        pics[t] = Gfx::makeTexture(rgb.data(), im.w, im.h);
+        asp[t] = (float)im.w / (float)im.h;
+        personTex_.push_back(pics[t]);
+        anyPic = true;
+    }
+    pickList("В видео несколько людей. Кого перенести? Выберите по фото", names, [this, apply](int i) { freePersonTex(); if (i >= 0) apply(i); });
+    if (anyPic) { modal_.pics = pics; modal_.picAspect = asp; }
+}
+
+void App::freePersonTex() {
+    for (unsigned t : personTex_) { GLuint g = t; glDeleteTextures(1, &g); }
+    personTex_.clear();
 }
 
 }  // namespace eng

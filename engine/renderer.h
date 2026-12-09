@@ -119,6 +119,7 @@ private:
     void drawSky(Scene& sc, const View& v, const FrameLights& fl);
     void drawBeams(const FrameLights& fl, const View& v);
     void buildOverlay(Scene& sc, const View& v, const Overlay& ov);
+    void outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale);
     void ssaoPass(TargetSet& s, const View& v, int pass, float strength);
     void bloomPass(TargetSet& s, GLuint srcTex, float threshold);
     void tonemap(TargetSet& s, GLuint hdrTex, bool useAo, GLuint dstFbo, RectI r, Scene& sc, bool fxaa);
@@ -128,7 +129,9 @@ private:
     bool ready_ = false, hdrFloat_ = true;
     float outScale_ = 1.f, inScale_ = 1.f;
     GLuint pbr_ = 0, depthP_ = 0, beam_ = 0, sky_ = 0, ssao_ = 0, blur_ = 0, down_ = 0, up_ = 0, tone_ = 0, fxaa_ = 0, acc_ = 0;
-    Locs L_, dL_;
+    Locs L_, dL_, mL_;
+    GLuint maskP_ = 0, outlineP_ = 0;
+    Target mask_;
     GLuint emptyVao_ = 0;
     GLuint weatherP_ = 0;
     GLuint shadowTex_ = 0, shadowFbo_ = 0, rawSampler_ = 0;  // shadowTex_ - массив глубины (слой на каскад)

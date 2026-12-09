@@ -287,6 +287,77 @@ static uint32_t nextCp(const std::string& s, size_t& i) {
     return '?';
 }
 
+bool renderTextImage(const std::string& text, int scale, uint32_t rgb, std::vector<uint8_t>& rgba, int& W, int& H) {
+    static std::vector<uint8_t> atlas;
+    if (atlas.empty()) {
+        atlas.resize((size_t)kFontAtlasW * kFontAtlasH);
+        uLongf dl = atlas.size();
+        if (uncompress(atlas.data(), &dl, kFontZ, kFontZSize) != Z_OK) { atlas.clear(); return false; }
+    }
+    scale = std::max(1, std::min(6, scale));
+    auto glyphOf = [&](uint32_t code) {
+        for (int i = 0; i < kGlyphCount; i++) if ((uint32_t)kGlyphs[i].code == code) return i;
+        for (int i = 0; i < kGlyphCount; i++) if (kGlyphs[i].code == '?') return i;
+        return -1;
+    };
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        for (char c : text) { if (c == '\n') { lines.push_back(cur); cur.clear(); } else cur += c; }
+        lines.push_back(cur);
+        if (lines.size() > 6) lines.resize(6);
+    }
+    std::vector<std::vector<int>> gl(lines.size());
+    std::vector<float> lw(lines.size(), 0.f);
+    float maxW = 1.f;
+    for (size_t li = 0; li < lines.size(); li++) {
+        for (size_t i = 0; i < lines[li].size();) {
+            int gi = glyphOf(nextCp(lines[li], i));
+            if (gi < 0) continue;
+            gl[li].push_back(gi);
+            lw[li] += kGlyphs[gi].adv * scale;
+        }
+        maxW = std::max(maxW, lw[li]);
+    }
+    const float lineH = kFontSize * 1.25f * scale, pad = 6.f * scale, base = 34.f * scale;
+    W = (int)std::ceil(maxW + pad * 2);
+    H = (int)std::ceil(lineH * lines.size() + pad * 2);
+    if (W > 4096 || H > 4096) return false;
+    rgba.assign((size_t)W * H * 4, 0);
+    for (size_t i = 0; i < rgba.size(); i += 4) { rgba[i] = (uint8_t)(rgb >> 16); rgba[i + 1] = (uint8_t)(rgb >> 8); rgba[i + 2] = (uint8_t)rgb; }
+    auto samp = [&](float u, float v) {  // билинейно из атласа
+        u = std::max(0.f, std::min((float)kFontAtlasW - 1.001f, u - 0.5f)); v = std::max(0.f, std::min((float)kFontAtlasH - 1.001f, v - 0.5f));
+        int x0 = (int)u, y0 = (int)v;
+        float fx = u - x0, fy = v - y0;
+        auto at = [&](int x, int y) { return (float)atlas[(size_t)y * kFontAtlasW + (size_t)x]; };
+        return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+    };
+    for (size_t li = 0; li < lines.size(); li++) {
+        float cx = pad + (maxW - lw[li]) * 0.5f, by = pad + li * lineH + base;
+        for (int gi : gl[li]) {
+            const GlyphInfo& g = kGlyphs[gi];
+            if (g.w > 0) {
+                int px0 = (int)std::floor(cx + g.xoff * scale), py0 = (int)std::floor(by + g.yoff * scale);
+                int pw = g.w * scale, ph = g.h * scale;
+                for (int y = 0; y < ph; y++) {
+                    int dy = py0 + y;
+                    if (dy < 0 || dy >= H) continue;
+                    for (int x = 0; x < pw; x++) {
+                        int dx = px0 + x;
+                        if (dx < 0 || dx >= W) continue;
+                        float a = samp(g.x + (x + 0.5f) / scale, g.y + (y + 0.5f) / scale) / 255.f;
+                        a = std::max(0.f, std::min(1.f, (a - 0.5f) * 1.35f + 0.5f));
+                        uint8_t& dst = rgba[((size_t)dy * W + dx) * 4 + 3];
+                        dst = std::max(dst, (uint8_t)std::lround(a * 255.f));
+                    }
+                }
+            }
+            cx += g.adv * scale;
+        }
+    }
+    return true;
+}
+
 float Gfx::textWidth(const std::string& s, float size) const {
     float k = size / kFontSize, w = 0;
     for (size_t i = 0; i < s.size();) {

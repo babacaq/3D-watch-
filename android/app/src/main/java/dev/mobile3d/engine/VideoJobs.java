@@ -150,6 +150,7 @@ final class VideoJobs {
 
     static final int MAX_TRACKS = 4;
     private static final int REC = 3 + 33 * 4;  // cx, cy, h + 33 точек по (x, y, z, видимость)
+    private static final int REC_X = REC + 5;     // в памяти к записи добавлены: рамка человека (minX, maxX, minY, maxY) и уверенность
 
     /**
      * Читает всех найденных людей: для каждого {cx, cy, h, 33 x (x, y, z, vis)}, где точки - pose_world_landmarks (метры),
@@ -168,7 +169,7 @@ final class VideoJobs {
             Object first = wl.get(k);
             if (!(first instanceof List) || ((List<?>) first).size() < 33) continue;
             List<?> p = (List<?>) first;
-            float[] rec = new float[REC];
+            float[] rec = new float[REC_X];
             for (int j = 0; j < 33; j++) {
                 Object l = p.get(j);
                 Class<?> c = l.getClass();
@@ -178,18 +179,30 @@ final class VideoJobs {
                 rec[3 + j * 4 + 3] = asFloat(c.getMethod("visibility").invoke(l), 1f);
             }
             rec[0] = 0.5f; rec[1] = 0.5f; rec[2] = 0f;
+            rec[REC] = 0.25f; rec[REC + 1] = 0.75f; rec[REC + 2] = 0.1f; rec[REC + 3] = 0.9f;
+            {   // уверенность: средняя видимость ключевых точек корпуса
+                float sv = 0;
+                int[] kp = {0, 11, 12, 23, 24, 25, 26};
+                for (int j : kp) sv += rec[3 + j * 4 + 3];
+                rec[REC + 4] = sv / kp.length;
+            }
             if (flat instanceof List && k < ((List<?>) flat).size() && ((List<?>) flat).get(k) instanceof List) {
                 List<?> q = (List<?>) ((List<?>) flat).get(k);
                 if (q.size() >= 33) {
-                    float sx = 0, sy = 0, minY = 1e9f, maxY = -1e9f;
+                    float sx = 0, sy = 0, minY = 1e9f, maxY = -1e9f, minX = 1e9f, maxX = -1e9f;
                     int[] core = {11, 12, 23, 24};
                     for (int j = 0; j < 33; j++) {
                         Object l = q.get(j);
                         Class<?> c = l.getClass();
                         float y = asFloat(c.getMethod("y").invoke(l), 0.5f);
+                        float x = asFloat(c.getMethod("x").invoke(l), 0.5f);
                         minY = Math.min(minY, y);
                         maxY = Math.max(maxY, y);
+                        minX = Math.min(minX, x);
+                        maxX = Math.max(maxX, x);
                     }
+                    rec[REC] = Math.max(0f, minX); rec[REC + 1] = Math.min(1f, maxX);
+                    rec[REC + 2] = Math.max(0f, minY); rec[REC + 3] = Math.min(1f, maxY);
                     for (int j : core) {
                         Object l = q.get(j);
                         Class<?> c = l.getClass();
@@ -204,6 +217,124 @@ final class VideoJobs {
             out.add(rec);
         }
         return out;
+    }
+
+    /** Площадь рамки и пересечение двух рамок (minX, maxX, minY, maxY в записи с индекса REC). */
+    private static float boxIou(float[] a, float[] b) {
+        float ix = Math.max(0f, Math.min(a[REC + 1], b[REC + 1]) - Math.max(a[REC], b[REC]));
+        float iy = Math.max(0f, Math.min(a[REC + 3], b[REC + 3]) - Math.max(a[REC + 2], b[REC + 2]));
+        float inter = ix * iy;
+        float aa = Math.max(1e-6f, (a[REC + 1] - a[REC]) * (a[REC + 3] - a[REC + 2]));
+        float bb = Math.max(1e-6f, (b[REC + 1] - b[REC]) * (b[REC + 3] - b[REC + 2]));
+        return inter / (aa + bb - inter);
+    }
+
+    /** MediaPipe с несколькими людьми нередко выдаёт двух «людей» на одном теле: из перекрывающихся оставляем более уверенного. */
+    private static List<float[]> dedupeDetections(List<float[]> in) {
+        List<float[]> out = new ArrayList<>();
+        List<float[]> sorted = new ArrayList<>(in);
+        java.util.Collections.sort(sorted, (x, y) -> Float.compare(y[REC + 4] * y[2], x[REC + 4] * x[2]));
+        for (float[] e : sorted) {
+            boolean dup = false;
+            for (float[] o : out) {
+                float iou = boxIou(e, o);
+                float dx = e[0] - o[0], dy = e[1] - o[1];
+                float near = (float) Math.sqrt(dx * dx + dy * dy);
+                if (iou > 0.45f || near < 0.25f * Math.max(e[2], o[2])) { dup = true; break; }
+            }
+            if (!dup) out.add(e);
+        }
+        return out;
+    }
+
+    /** Если человек на этом кадре виден лучше, чем на прошлых, запоминает вырезку кадра с ним (для окна выбора). */
+    private static void offerThumb(Bitmap[] thumb, float[] score, int t, Bitmap bm, float[] e) {
+        float sc = e[REC + 4] * e[2];
+        if (e[2] < 0.12f || sc <= score[t] * 1.15f) return;
+        try {
+            int W = bm.getWidth(), H = bm.getHeight();
+            float w = e[REC + 1] - e[REC], h = e[REC + 3] - e[REC + 2];
+            float mx = w * 0.25f + 0.02f, my = h * 0.12f + 0.02f;
+            int x0 = Math.max(0, Math.min(W - 2, (int) ((e[REC] - mx) * W)));
+            int x1 = Math.max(x0 + 1, Math.min(W, (int) ((e[REC + 1] + mx) * W)));
+            int y0 = Math.max(0, Math.min(H - 2, (int) ((e[REC + 2] - my) * H)));
+            int y1 = Math.max(y0 + 1, Math.min(H, (int) ((e[REC + 3] + my) * H)));
+            if (x1 - x0 < 16 || y1 - y0 < 16) return;
+            Bitmap c = Bitmap.createBitmap(bm, x0, y0, x1 - x0, y1 - y0);
+            if (c == bm) c = bm.copy(Bitmap.Config.ARGB_8888, false);
+            int side = Math.max(c.getWidth(), c.getHeight());
+            if (side > 240) {
+                float k = 240f / side;
+                Bitmap sc2 = Bitmap.createScaledBitmap(c, Math.max(8, Math.round(c.getWidth() * k)), Math.max(8, Math.round(c.getHeight() * k)), true);
+                if (sc2 != c) c.recycle();
+                c = sc2;
+            }
+            if (thumb[t] != null) thumb[t].recycle();
+            thumb[t] = c;
+            score[t] = sc;
+        } catch (Throwable ignored) { /* фото не получилось - не страшно */ }
+    }
+
+    private static int firstOf(float[][] r, int n) { for (int i = 0; i < n; i++) if (r[i] != null) return i; return -1; }
+    private static int lastOf(float[][] r, int n) { for (int i = n - 1; i >= 0; i--) if (r[i] != null) return i; return -1; }
+
+    /**
+     * Склейка дорожек. Человек, пропавший на секунду и появившийся рядом, - тот же человек (дорожки не пересекаются по времени).
+     * Две дорожки, которые почти всё время лежат друг на друге рамками, - один и тот же человек: лишняя помечается dead.
+     */
+    private static void mergeTracks(float[][][] rec, Bitmap[] thumb, float[] tscore, boolean[] dead, int nt, int n) {
+        boolean again = true;
+        while (again) {
+            again = false;
+            for (int a = 0; a < nt && !again; a++) {
+                if (dead[a]) continue;
+                int aLast = lastOf(rec[a], n);
+                if (aLast < 0) continue;
+                for (int b = 0; b < nt && !again; b++) {
+                    if (b == a || dead[b]) continue;
+                    int bFirst = firstOf(rec[b], n);
+                    if (bFirst < 0 || bFirst <= aLast) continue;  // b должна начаться позже конца a
+                    int gap = bFirst - aLast;
+                    if (gap > 90) continue;
+                    float[] ea = rec[a][aLast], eb = rec[b][bFirst];
+                    float dx = ea[0] - eb[0], dy = ea[1] - eb[1];
+                    float dist = (float) Math.sqrt(dx * dx + dy * dy);
+                    float hs = Math.max(ea[2], eb[2]);
+                    boolean sizeOk = ea[2] < 0.05f || eb[2] < 0.05f || (eb[2] / ea[2] > 0.5f && eb[2] / ea[2] < 2.0f);
+                    if (dist < 0.3f + 0.2f * hs && sizeOk) {
+                        for (int i = 0; i < n; i++) if (rec[b][i] != null) rec[a][i] = rec[b][i];
+                        if (tscore[b] > tscore[a]) { if (thumb[a] != null) thumb[a].recycle(); thumb[a] = thumb[b]; tscore[a] = tscore[b]; thumb[b] = null; }
+                        else if (thumb[b] != null) { thumb[b].recycle(); thumb[b] = null; }
+                        dead[b] = true;
+                        again = true;
+                    }
+                }
+            }
+        }
+        // двойники: две дорожки с общими кадрами и почти совпадающими рамками
+        for (int a = 0; a < nt; a++) {
+            if (dead[a]) continue;
+            for (int b = a + 1; b < nt; b++) {
+                if (dead[b]) continue;
+                int common = 0, both = 0;
+                float sumIou = 0f;
+                int ca = 0, cb = 0;
+                for (int i = 0; i < n; i++) {
+                    if (rec[a][i] != null) ca++;
+                    if (rec[b][i] != null) cb++;
+                    if (rec[a][i] != null && rec[b][i] != null) { common++; sumIou += boxIou(rec[a][i], rec[b][i]); both++; }
+                }
+                if (common >= 3 && sumIou / Math.max(1, both) > 0.5f) {
+                    int loser = ca >= cb ? b : a;
+                    int winner = loser == b ? a : b;
+                    for (int i = 0; i < n; i++) if (rec[winner][i] == null && rec[loser][i] != null) rec[winner][i] = rec[loser][i];
+                    rec[loser] = new float[n][];
+                    dead[loser] = true;
+                    if (thumb[loser] != null) { thumb[loser].recycle(); thumb[loser] = null; }
+                    if (loser == a) break;
+                }
+            }
+        }
     }
 
     /**
@@ -235,8 +366,13 @@ final class VideoJobs {
             int count = Math.max(1, (int) Math.round(ms / 1000.0 * fps));
             float k = Math.min(1f, 640f / Math.max(info[0], info[1]));
             int dw = Math.max(2, Math.round(info[0] * k)), dh = Math.max(2, Math.round(info[1] * k));
-            float[][][] rec = new float[MAX_TRACKS][count][];  // [человек][кадр] -> запись или null
-            float[] lastX = new float[MAX_TRACKS], lastY = new float[MAX_TRACKS];
+            // Дорожек в памяти больше, чем людей: ложные куски потом склеиваются или отбрасываются
+            final int MAXT = 12;
+            float[][][] rec = new float[MAXT][count][];  // [дорожка][кадр] -> запись или null
+            float[] lastX = new float[MAXT], lastY = new float[MAXT], lastH = new float[MAXT];
+            int[] lastSeen = new int[MAXT];
+            Bitmap[] thumb = new Bitmap[MAXT];
+            float[] thumbScore = new float[MAXT];
             int nt = 0, written = 0;
             for (int i = 0; i < count; i++) {
                 long tUs = (long) (i * 1000000.0 / fps);
@@ -247,54 +383,85 @@ final class VideoJobs {
                     bm.recycle();
                     bm = c;
                 }
-                List<float[]> det;
                 try {
                     com.google.mediapipe.framework.image.MPImage img = new com.google.mediapipe.framework.image.BitmapImageBuilder(bm).build();
                     // метка времени должна расти; мс от начала видео
                     com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult res = landmarker.detectForVideo(img, tUs / 1000L);
-                    det = readAllPoses(res);
+                    List<float[]> det = dedupeDetections(readAllPoses(res));
+                    // связываем найденных людей с дорожками: ближайшая пара первой; допуск зависит от роста человека и от того, как давно его видели
+                    boolean[] dUsed = new boolean[det.size()], tUsed = new boolean[MAXT];
+                    while (true) {
+                        float best = 1e9f;
+                        int bd = -1, bt = -1;
+                        for (int d = 0; d < det.size(); d++) {
+                            if (dUsed[d]) continue;
+                            float[] e = det.get(d);
+                            for (int t = 0; t < nt; t++) {
+                                if (tUsed[t]) continue;
+                                int gap = i - lastSeen[t];
+                                if (gap > 60) continue;  // потерян больше 4 секунд: считается другим человеком (потом может склеиться)
+                                float dx = e[0] - lastX[t], dy = e[1] - lastY[t];
+                                float dist = (float) Math.sqrt(dx * dx + dy * dy);
+                                float gate = Math.max(0.18f, 0.8f * Math.max(lastH[t], e[2])) + 0.01f * Math.min(gap, 30);
+                                if (lastH[t] > 0.05f && e[2] > 0.05f) {
+                                    float ratio = e[2] / lastH[t];
+                                    if (ratio < 0.45f || ratio > 2.2f) continue;  // совсем другой размер - другой человек
+                                }
+                                if (dist < gate && dist < best) { best = dist; bd = d; bt = t; }
+                            }
+                        }
+                        if (bd < 0) break;
+                        dUsed[bd] = true; tUsed[bt] = true;
+                        float[] e = det.get(bd);
+                        rec[bt][i] = e;
+                        lastX[bt] = e[0]; lastY[bt] = e[1]; lastH[bt] = e[2]; lastSeen[bt] = i;
+                        offerThumb(thumb, thumbScore, bt, bm, e);
+                    }
+                    for (int d = 0; d < det.size(); d++) {
+                        if (dUsed[d] || nt >= MAXT) continue;
+                        float[] e = det.get(d);
+                        rec[nt][i] = e;
+                        lastX[nt] = e[0]; lastY[nt] = e[1]; lastH[nt] = e[2]; lastSeen[nt] = i;
+                        offerThumb(thumb, thumbScore, nt, bm, e);
+                        nt++;
+                    }
                 } finally {
                     bm.recycle();
-                }
-                // связываем найденных людей с дорожками по близости в кадре (жадно: самая близкая пара первой)
-                boolean[] dUsed = new boolean[det.size()], tUsed = new boolean[MAX_TRACKS];
-                while (true) {
-                    float best = 0.3f;
-                    int bd = -1, bt = -1;
-                    for (int d = 0; d < det.size(); d++) {
-                        if (dUsed[d]) continue;
-                        for (int t = 0; t < nt; t++) {
-                            if (tUsed[t]) continue;
-                            float dx = det.get(d)[0] - lastX[t], dy = det.get(d)[1] - lastY[t];
-                            float dist = (float) Math.sqrt(dx * dx + dy * dy);
-                            if (dist < best) { best = dist; bd = d; bt = t; }
-                        }
-                    }
-                    if (bd < 0) break;
-                    dUsed[bd] = true; tUsed[bt] = true;
-                    rec[bt][i] = det.get(bd);
-                    lastX[bt] = det.get(bd)[0]; lastY[bt] = det.get(bd)[1];
-                }
-                for (int d = 0; d < det.size(); d++) {
-                    if (dUsed[d] || nt >= MAX_TRACKS) continue;
-                    rec[nt][i] = det.get(d);
-                    lastX[nt] = det.get(d)[0]; lastY[nt] = det.get(d)[1];
-                    tUsed[nt] = true;
-                    nt++;
                 }
                 written++;
                 if (i % 3 == 0) sink.post(line("prog", PURPOSE_POSE, String.valueOf(i * 100 / count), "Кадр " + (i + 1) + " из " + count));
             }
             if (written == 0 || nt == 0) { sink.post(line("err", PURPOSE_POSE, "Человек в видео не найден. Нужен человек в кадре целиком, лицом к камере", null)); return; }
-            // дорожки: сначала те, где человек виден дольше всего; случайные ложные срабатывания (меньше 10% кадров) отбрасываем
+            // 1) один человек, потерянный и найденный снова, становится одной дорожкой; 2) двойники (две дорожки на одном теле) отбрасываются
+            boolean[] dead = new boolean[nt];
+            mergeTracks(rec, thumb, thumbScore, dead, nt, written);
             int[] valid = new int[nt];
             for (int t = 0; t < nt; t++) for (int i = 0; i < written; i++) if (rec[t][i] != null) valid[t]++;
             List<Integer> order = new ArrayList<>();
-            for (int t = 0; t < nt; t++) order.add(t);
+            for (int t = 0; t < nt; t++) if (!dead[t] && valid[t] > 0) order.add(t);
             final int[] vv = valid;
             java.util.Collections.sort(order, (x, y) -> vv[y] - vv[x]);
+            // средний рост человека на дорожке
+            float[] avgH = new float[nt];
+            for (int t : order) { float sh = 0; int c = 0; for (int i = 0; i < written; i++) if (rec[t][i] != null) { sh += rec[t][i][2]; c++; } avgH[t] = c > 0 ? sh / c : 0f; }
             List<Integer> keep = new ArrayList<>();
-            for (int t : order) if (keep.isEmpty() || valid[t] >= Math.max(3, written / 10)) keep.add(t);
+            for (int t : order) {
+                if (keep.isEmpty()) { keep.add(t); continue; }
+                int main = keep.get(0);
+                boolean rare = valid[t] < Math.max(5, written * 15 / 100);                       // мелькнул и пропал: ложное срабатывание
+                boolean weak = valid[t] < valid[main] * 35 / 100 && avgH[t] < avgH[main] * 0.6f;   // намного меньше и короче главного: фон, отражение, плакат
+                if (!rare && !weak && keep.size() < MAX_TRACKS) keep.add(t);
+            }
+            // фото людей рядом с файлом поз: <файл>.p<N>.png (N - номер человека в выборе)
+            for (int q = 0; q < MAXT; q++) { File old = new File(out.getAbsolutePath() + ".p" + q + ".png"); if (old.exists()) old.delete(); }
+            for (int q = 0; q < keep.size(); q++) {
+                Bitmap tb = thumb[keep.get(q)];
+                if (tb == null) continue;
+                try (OutputStream os = new FileOutputStream(new File(out.getAbsolutePath() + ".p" + q + ".png"))) {
+                    tb.compress(Bitmap.CompressFormat.PNG, 100, os);
+                } catch (Throwable ignored) { /* без фото выбор останется текстовым */ }
+            }
+            for (Bitmap tb : thumb) if (tb != null) tb.recycle();
             ByteBuffer body = ByteBuffer.allocate(written * keep.size() * (4 + REC * 4)).order(ByteOrder.LITTLE_ENDIAN);
             for (int i = 0; i < written; i++) {
                 for (int t : keep) {

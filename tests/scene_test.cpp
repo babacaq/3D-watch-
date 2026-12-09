@@ -395,6 +395,184 @@ int main(int argc, char** argv) {
         CHECK(js2.find("\"rag\"") != std::string::npos, "rag in json");
     }
 
+    // --- 3D-надпись: создаётся, меняется, сохраняется в проекте ---
+    {
+        Scene r;
+        int id = r.addText("Привет, мир", 0xFFD23D);
+        Object* o = r.find(id);
+        CHECK(o && r.isText(*o) && r.textOf(*o) == "Привет, мир" && r.textColor(*o) == 0xFFD23D, "text object created");
+        const Model* m = r.models[(size_t)o->model].model.get();
+        CHECK(m && !m->textures.empty() && m->textures[0].w > 40 && m->textures[0].h > 20, "text texture rendered %dx%d", m ? m->textures[0].w : 0, m ? m->textures[0].h : 0);
+        int lit = 0;
+        if (m) for (size_t i = 3; i < m->textures[0].rgba.size(); i += 4) if (m->textures[0].rgba[i] > 128) lit++;
+        CHECK(lit > 200, "glyph pixels present: %d", lit);
+        CHECK(r.setText(id, "Строка 1\nСтрока 2", 0x4DA3FF), "setText");
+        CHECK(r.textOf(*r.find(id)) == "Строка 1\nСтрока 2" && r.textColor(*r.find(id)) == 0x4DA3FF, "text changed");
+        std::string js = r.saveProject();
+        Scene r2;
+        std::string er;
+        CHECK(r2.loadProject(js, &er), "load text project: %s", er.c_str());
+        Object* o2 = nullptr;
+        for (auto& op : r2.objects) if (r2.isText(*op)) o2 = op.get();
+        CHECK(o2 && r2.textOf(*o2) == "Строка 1\nСтрока 2" && r2.textColor(*o2) == 0x4DA3FF, "text survives save/load");
+    }
+
+    // --- кровь/эффект в выбранную точку модели: луч по позе меша, привязка к кости ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 48;
+        int id = r.addModel(makeRig(false), "rig", "Rig");
+        r.evaluate(1);
+        Scene::SurfaceHit h;
+        bool got = false;
+        for (float y = 0.f; y < 2.5f && !got; y += 0.05f)
+            for (float x = -0.5f; x <= 0.5f && !got; x += 0.05f)
+                got = r.raycastModels({x, y, 6.f}, {0, 0, -1}, id, h);
+        CHECK(got, "ray hits skinned body");
+        if (got) {
+            CHECK(h.obj == id && h.node >= 0 && h.n.z > 0.5f, "hit obj=%d node=%d nz=%f", h.obj, h.node, h.n.z);
+            int fx = r.addEffect(FxKind::Blood);
+            CHECK(r.placeEffectOnSurface(fx, h, true), "place effect");
+            Vec3 e0 = transformPoint(r.find(fx)->world, {0, 0, 0});
+            CHECK(length(e0 - h.p) < 0.02f, "effect sits on hit point: d=%f", length(e0 - h.p));
+            Vec3 zd = transformDir(r.find(fx)->world, {0, 0, 1});
+            CHECK(dot(normalize(zd), h.n) > 0.98f, "effect aims along normal");
+            // тело двигается - рана остаётся на теле
+            r.evaluate(1); r.setLocal(id, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 1);
+            r.evaluate(40); r.setLocal(id, {3, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(id, 40);
+            r.evaluate(40);
+            Vec3 e1 = transformPoint(r.find(fx)->world, {0, 0, 0});
+            CHECK(e1.x - e0.x > 2.5f, "wound follows body: dx=%f", e1.x - e0.x);
+        }
+        Scene::SurfaceHit miss;
+        CHECK(!r.raycastModels({10, 10, 6.f}, {0, 0, -1}, id, miss), "ray misses empty space");
+    }
+
+    // --- чистка поз из видео: дрожь гасится, перескоки левой/правой стороны исправляются, дыры закрываются ---
+    {
+        PoseClip c; c.fps = 15.f;
+        unsigned seed = 7;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) & 0xFFFF) / 65535.f - 0.5f; };
+        for (int i = 0; i < 90; i++) {
+            PoseFrame f; f.valid = true;
+            for (auto& l : f.lm) l.vis = 0.95f;
+            float t = i / 15.f;
+            auto setp = [&](int j, float x, float y, float z) { f.lm[j].x = x; f.lm[j].y = y; f.lm[j].z = z; };
+            setp(11, -0.2f, -0.4f, 0); setp(12, 0.2f, -0.4f, 0); setp(23, -0.1f, 0, 0); setp(24, 0.1f, 0, 0);
+            setp(13, -0.3f, -0.2f, 0); setp(14, 0.3f, -0.2f, 0);
+            setp(15, -0.35f + 0.1f * std::sin(t * 2.f), -0.05f, 0.f); setp(16, 0.35f, -0.05f, 0.f);
+            setp(25, -0.1f, 0.4f, 0); setp(26, 0.1f, 0.4f, 0); setp(27, -0.1f, 0.8f, 0); setp(28, 0.1f, 0.8f, 0);
+            if (i >= 30 && i < 45) { std::swap(f.lm[25], f.lm[26]); std::swap(f.lm[27], f.lm[28]); std::swap(f.lm[23], f.lm[24]); std::swap(f.lm[11], f.lm[12]); std::swap(f.lm[13], f.lm[14]); std::swap(f.lm[15], f.lm[16]); }
+            for (int j : {15, 16, 27, 28}) { f.lm[j].x += 0.03f * rnd(); f.lm[j].y += 0.03f * rnd(); f.lm[j].z += 0.06f * rnd(); }
+            if (i >= 60 && i < 63) f.valid = false;  // дыра в 3 кадра
+            c.frames.push_back(f);
+        }
+        PoseClip sm = smoothPoseClip(c, 0.8f);
+        auto jitter = [&](const PoseClip& q, int j) {
+            double a = 0; int n = 0;
+            for (size_t i = 2; i < q.frames.size(); i++) {
+                if (i >= 28 && i <= 47) continue;
+                if (!q.frames[i].valid || !q.frames[i - 1].valid || !q.frames[i - 2].valid) continue;
+                const auto &A = q.frames[i].lm[j], &B = q.frames[i - 1].lm[j], &C = q.frames[i - 2].lm[j];
+                a += std::fabs(A.x - 2 * B.x + C.x) + std::fabs(A.y - 2 * B.y + C.y) + std::fabs(A.z - 2 * B.z + C.z); n++;
+            }
+            return a / std::max(1, n);
+        };
+        double j0 = jitter(c, 27), j1 = jitter(sm, 27);
+        CHECK(j1 < 0.5 * j0, "smoothing cuts jitter: %f -> %f", j0, j1);
+        CHECK(sm.frames[61].valid, "short gap closed");
+        // после исправления перескока левая нога остаётся слева (x отрицательный)
+        CHECK(sm.frames[38].lm[27].x < 0.f && sm.frames[38].lm[28].x > 0.f, "L/R swap fixed: %f %f", sm.frames[38].lm[27].x, sm.frames[38].lm[28].x);
+        PoseClip raw = smoothPoseClip(c, 1.f);
+        CHECK(raw.frames[10].lm[27].x == c.frames[10].lm[27].x, "follow=1 does not filter");
+        // быстрое настоящее движение руки не сглаживается в ноль
+        double amp = 0;
+        for (auto& f : sm.frames) amp = std::max(amp, (double)std::fabs(f.lm[15].x));
+        CHECK(amp > 0.38, "real motion kept: %f", amp);
+    }
+
+    // --- ткань падает на тело и не проходит сквозь него (капсулы по костям) ---
+    {
+        auto run = [&](bool collide) {
+            Scene r;
+            r.proj.fps = 24; r.proj.frameEnd = 48;
+            auto mdl = makeRig(true);
+            for (size_t i = 0; i < mdl->meshes.size(); i++)
+                if (mdl->meshes[i].verts.size() == 81) {
+                    int k = 0;
+                    for (auto& v : mdl->meshes[i].verts) { int x = k % 9, z = k / 9; k++; v.p[0] = -0.3f + 0.6f * x / 8.f; v.p[1] = 1.9f; v.p[2] = -0.3f + 0.6f * z / 8.f; }
+                }
+            int id = r.addModel(std::move(mdl), "rig", "Sheet");
+            Object* o = r.find(id);
+            o->cloth.enabled = true; o->cloth.pin = 0.f; o->cloth.shape = 0.f; o->cloth.collide = collide; o->cloth.meshes = {2};
+            r.evaluate(46);
+            float minY = 1e9f;
+            if (o->clothRt) for (auto& mm : o->clothRt->meshes) if (mm.verts.size() == 81) {
+                float cy = mm.verts[40].p[1];
+                minY = cy;
+            }
+            return minY;
+        };
+        float yFree = run(false), yHit = run(true);
+        CHECK(yFree < 0.2f, "without collision the sheet falls to floor: %f", yFree);
+        CHECK(yHit > yFree + 0.05f, "with body collision the sheet rests on body: %f vs %f", yHit, yFree);
+    }
+
+    // --- Child Of: взял с кадра 20, бросил на 40 (физика), до 20 предмет лежит на месте ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameStart = 1; r.proj.frameEnd = 90;
+        int pid = r.addModel(makeRig(false), "rig", "Rig");
+        int cid = r.addModel(makeRig(false), "gun", "Gun");
+        r.evaluate(1); r.setLocal(pid, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(pid, 1);
+        r.evaluate(60); r.setLocal(pid, {3, 0, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(pid, 60);
+        r.evaluate(1); r.setLocal(cid, {1, 1.5f, 0}, {0, 0, 0}, {1, 1, 1}); r.insertKey(cid, 1);
+        r.evaluate(20);
+        Vec3 c20 = posOf(r, cid);
+        auto nodes = r.boneNodes(*r.find(pid));
+        CHECK(!nodes.empty(), "rig has joints");
+        CHECK(r.attach(cid, pid, nodes.empty() ? -1 : nodes[0], 20, false, -1), "attach from 20");
+        r.evaluate(10);
+        CHECK(near3(posOf(r, cid), {1, 1.5f, 0}, 0.2f) || posOf(r, cid).x < 1.3f, "before grab: object stays");
+        r.evaluate(40);
+        Vec3 c40 = posOf(r, cid);
+        CHECK(c40.x - c20.x > 1.0f, "while attached: follows parent dx=%f", c40.x - c20.x);
+        CHECK(r.detach(cid, 40), "detach at 40");
+        Object* co = r.find(cid);
+        co->phys.enabled = true; co->phys.kind = 0; co->phys.start = 40;
+        r.evaluate(40);
+        Vec3 d40 = posOf(r, cid);
+        r.evaluate(80);
+        Vec3 d80 = posOf(r, cid);
+        CHECK(!r.isAttached(*co, 80.f), "free after detach");
+        CHECK(d80.y < d40.y - 0.2f, "thrown object falls: %f -> %f", d40.y, d80.y);
+    }
+
+    // --- окно физики: рэгдолл включается на start и выключается на end (возврат к анимации) ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 120;
+        int id = r.addModel(makeRig(false), "rig", "Rig");
+        Object* o = r.find(id);
+        r.evaluate(5);
+        Vec3 hRef; r.boneWorldPos(*o, 0, hRef);
+        o->rag.enabled = true; o->rag.start = 10; o->rag.end = 60;
+        r.evaluate(40);
+        Vec3 hMid; r.boneWorldPos(*o, 0, hMid);
+        CHECK(length(hMid - hRef) > 0.05f, "ragdoll acts inside window: d=%f", length(hMid - hRef));
+        r.evaluate(80);
+        Vec3 hAfter; r.boneWorldPos(*o, 0, hAfter);
+        CHECK(near3(hAfter, hRef, 1e-3f), "after end: back to animation (%f %f %f)", hAfter.x, hAfter.y, hAfter.z);
+        CHECK(physWindow(true, 10, 60, 10.f) && !physWindow(true, 10, 60, 60.f) && physWindow(true, 10, 0, 999.f) && !physWindow(false, 0, 0, 5.f), "physWindow logic");
+        std::string js = r.toJson();
+        o->rag.end = 0; o->cloth.start = 7; o->cloth.end = 33; o->sec.end = 44;
+        js = r.toJson();
+        std::string er;
+        CHECK(r.fromJson(js, &er), "fromJson: %s", er.c_str());
+        Object* o2 = r.find(id);
+        CHECK(o2 && o2->cloth.start == 7 && o2->cloth.end == 33 && o2->sec.end == 44 && o2->rag.start == 10, "window json roundtrip");
+    }
+
     // --- предмет на кости качается по инерции ---
     {
         auto build = [&](bool sec, float& devOut) {

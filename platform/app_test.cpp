@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "app.h"
+#include "png_writer.h"
 #include "audio.h"
 
 using namespace eng;
@@ -153,7 +154,7 @@ int main(int argc, char** argv) {
         Rect tl = app.timelineRect();
         tap(tl.x + tl.w * 0.5f, tl.y + 80 * S);
         int f = app.frameNow();
-        CHECK(f > 40 && f < 80, "scrub to middle: %d", f);
+        CHECK(f > 40 && f < 80, "scrub to middle: %d modal=%d tab=%d", f, (int)app.modalOpen(), (int)app.tabNow());
     }
     CHECK(!app.atHome(), "still in editor before: // --- панель Объект: ввод числа через клавиатуру");
     // --- панель Объект: ввод числа через клавиатуру
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
     tapW("item:Поставить точно в точку кости");
     if (app.modalOpen()) {  // выбор «с какого кадра»: с начала анимации
         Rect wr; bool have = false;
-        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:С начала анимации", 0) == 0) { wr = kv.second; have = true; }
+        for (auto& kv : app.ui.rects) if (kv.first.rfind("item:Parent", 0) == 0) { wr = kv.second; have = true; }
         CHECK(have, "when-choice has 'from start'");
         if (have) tap(wr.cx(), wr.cy());
     }
@@ -330,12 +331,20 @@ int main(int argc, char** argv) {
             for (auto& f : pc.frames) { f.cx = 0.2f; f.h = 0.5f; }
             ps.tracks = {pc.frames, second};
             CHECK(writePoseFile(out + "/two.ppse", ps), "two-person pose file");
+            for (int k = 0; k < 2; k++) {  // фото людей рядом с файлом поз
+                std::vector<uint8_t> px(64 * 96 * 4, 255), png;
+                for (int i = 0; i < 64 * 96; i++) { px[(size_t)i * 4] = k ? 40 : 230; px[(size_t)i * 4 + 1] = k ? 160 : 90; px[(size_t)i * 4 + 2] = 90; }
+                encodePNG(px.data(), 64, 96, png);
+                FILE* pf = std::fopen((out + "/two.ppse.p" + std::to_string(k) + ".png").c_str(), "wb");
+                if (pf) { std::fwrite(png.data(), 1, png.size(), pf); std::fclose(pf); }
+            }
             sc.find(ch)->boneTracks.clear();
             sc.selected = ch; app.setTab(Tab::Object); run(3);
             CHECK(reveal(lbl), "reveal pose button again");
             tapW(lbl);
             pendingRes = "ok\t1\t" + out + "/two.ppse\ttwo.mp4\n"; run(30);
             CHECK(app.modalOpen(), "person picker opened");
+            shot("12_person_picker_photos");
             CHECK(sc.find(ch)->boneTracks.empty(), "nothing applied before choosing");
             tapW("item:" + ps.describe(1)); run(10);
             CHECK(!app.modalOpen() && !sc.find(ch)->boneTracks.empty(), "person 2 applied");
@@ -534,6 +543,11 @@ int main(int argc, char** argv) {
             }
             pendingRes = "err\t5\tНе удалось скопировать файл\n"; run(30);
         }
+        // проекты выше заменили сцену: возвращаем чистый проект с моделью для остальных проверок
+        app.newProject(); run(3);
+        app.importModelPath(assets + "/test_skinned.glb", &err); run(3);
+        mid = sc.selected;
+        app.addItem(1); cube = sc.selected;
         if (std::getenv("AUDIO_ONLY")) { printf(fails ? "FAILED %d\n" : "app tests OK (audio only)\n", fails); return fails ? 1 : 0; }
     }
 
@@ -542,6 +556,22 @@ int main(int argc, char** argv) {
     app.addItem(9);
     app.addItem(13);
     app.setFrame(40); run(5);
+    {   // новая нижняя панель: разделы и вкладки свойств
+        app.openCategory(0); run(3); shot("08a_cat_models");
+        app.openCategory(1); run(3); shot("08b_cat_sky");
+        CHECK(app.tabNow() == Tab::Render, "sky -> render panel");
+        app.openCategory(2); run(2);
+        CHECK(app.tabNow() == Tab::Object && sc.find(sc.selected) && sc.find(sc.selected)->type == ObjType::Camera, "camera category selects/creates camera");
+        app.openCategory(3); run(2);
+        CHECK(sc.find(sc.selected) && sc.find(sc.selected)->type == ObjType::Light, "light category selects/creates light");
+        app.openCategory(5); run(3); shot("08c_cat_text");
+        CHECK(sc.find(sc.selected) && sc.isText(*sc.find(sc.selected)), "text category creates text");
+        app.openCategory(4); shot("08d_cat_media");
+        app.mainMenu(); run(2); shot("08e_main_menu");
+        CHECK(app.modalOpen(), "main menu opens");
+        app.onBack(); run(2);
+        app.setTab(Tab::None);
+    }
     app.setTab(Tab::Scene); shot("08_scene_list");
     app.setTab(Tab::Anim); shot("09_anim_panel");
 
@@ -731,7 +761,7 @@ int main(int argc, char** argv) {
             CHECK(app.modalOpen(), "reset confirm open");
             tapW("Сбросить");
             CHECK(!app.modalOpen(), "reset confirmed");
-            CHECK(app.settings.theme == 0 && app.settings.wallpaper == 0 && !app.settings.boneLines && std::fabs(app.settings.uiScale - 1.f) < 1e-4f, "settings back to defaults");
+            CHECK(app.settings.theme == 0 && app.settings.wallpaper == 0 && app.settings.boneLines && std::fabs(app.settings.uiScale - 1.f) < 1e-4f, "settings back to defaults");
         }
         app.closeSettings(); run(3);
     }

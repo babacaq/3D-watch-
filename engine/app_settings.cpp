@@ -28,7 +28,7 @@ void App::loadSettings() {
         else if (k == "invertY") s.invertY = d != 0;
         else if (k == "doubleTapFocus") s.doubleTapFocus = d != 0;
         else if (k == "wallpaper") s.wallpaper = (int)d;
-        else if (k == "boneLines") s.boneLines = d != 0;
+        else if (k == "boneLines2") s.boneLines = d != 0;
         else if (k == "shadowCascades") s.shadowCascades = (int)d;
     }
     s.theme = std::max(0, std::min(theme::kCount - 1, s.theme));
@@ -47,7 +47,7 @@ void App::saveSettings() const {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "theme=" << settings.theme << "\nuiScale=" << settings.uiScale << "\norbitSens=" << settings.orbitSens << "\ninertia=" << (settings.inertia ? 1 : 0)
-      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\n";
+      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\n";
 }
 
 // Полноэкранные настройки поверх главного экрана или редактора.

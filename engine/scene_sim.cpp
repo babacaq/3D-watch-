@@ -170,6 +170,27 @@ void Scene::releaseGL() {
     }
 }
 
+// Расстояние между двумя отрезками (для проверки, пересекаются ли тела рэгдолла в исходной позе)
+static float segSegDist(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2) {
+    Vec3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+    float sN, tN;
+    if (a < 1e-9f && e < 1e-9f) return length(r);
+    if (a < 1e-9f) { sN = 0; tN = clampf(f / e, 0.f, 1.f); }
+    else {
+        float c = dot(d1, r);
+        if (e < 1e-9f) { tN = 0; sN = clampf(-c / a, 0.f, 1.f); }
+        else {
+            float b = dot(d1, d2), den = a * e - b * b;
+            sN = den > 1e-9f ? clampf((b * f - c * e) / den, 0.f, 1.f) : 0.f;
+            tN = (b * sN + f) / e;
+            if (tN < 0.f) { tN = 0.f; sN = clampf(-c / a, 0.f, 1.f); }
+            else if (tN > 1.f) { tN = 1.f; sN = clampf((b - c) / a, 0.f, 1.f); }
+        }
+    }
+    return length((p1 + d1 * sN) - (p2 + d2 * tN));
+}
+
 // ============================================================ рэгдолл
 void Scene::bakeRagdolls() {
     const int fps = std::max(1, proj.fps);
@@ -244,6 +265,25 @@ void Scene::bakeRagdolls() {
             sumL += L;
         }
 
+        // Тела не должны начинать внутри пола: иначе пол вышвыривает весь рэгдолл вверх.
+        // Нижний конец тела (стопа, кончик ноги) подрезаем так, чтобы он касался пола, а не уходил под него.
+        if (render.floor)
+            for (int i = 0; i < nb; i++) {
+                Vec3 A = seg[i].c - seg[i].dir * (seg[i].L * 0.5f), B = seg[i].c + seg[i].dir * (seg[i].L * 0.5f);
+                bool lowA = A.y < B.y;
+                Vec3 lo = lowA ? A : B, hi = lowA ? B : A;
+                const float floorY = 0.004f;
+                if (lo.y - seg[i].r * 0.5f < floorY) {
+                    float span = hi.y - lo.y;
+                    float need = floorY + seg[i].r * 0.5f - lo.y;           // сколько поднять нижний конец
+                    float keep = span > 1e-4f ? clampf(1.f - need / span, 0.f, 1.f) : 0.f;
+                    Vec3 nlo = hi + (lo - hi) * keep;                       // новый нижний конец
+                    float nL = length(hi - nlo);
+                    if (nL < 0.05f) { nlo = hi + normalize(lo - hi) * 0.05f; nL = 0.05f; if (nlo.y - seg[i].r * 0.5f < floorY) { float up = floorY + seg[i].r * 0.5f - nlo.y; nlo.y += up; hi.y += up; } }
+                    Vec3 dd = normalize(hi - nlo);
+                    seg[i].L = nL; seg[i].c = (hi + nlo) * 0.5f; seg[i].dir = dd; seg[i].q = rotFromTo(Vec3(0, 1, 0), dd);
+                }
+            }
         PhysicsWorld w;
         w.setGravity({0, -9.81f, 0});
         w.setGroundY(0.f);
@@ -279,6 +319,14 @@ void Scene::bakeRagdolls() {
                 for (int sib : kids[par[i]])
                     if (sib != i && seg[sib].body >= 0) w.ignorePair(seg[i].body, seg[sib].body);
         }
+        // тела, которые в исходной позе уже касаются друг друга (рука у туловища, нога у таза), не сталкиваем между собой
+        for (int i = 0; i < nb; i++)
+            for (int j = i + 1; j < nb; j++) {
+                if (seg[i].body < 0 || seg[j].body < 0) continue;
+                Vec3 a0 = seg[i].c - seg[i].dir * (seg[i].L * 0.5f), a1 = seg[i].c + seg[i].dir * (seg[i].L * 0.5f);
+                Vec3 b0 = seg[j].c - seg[j].dir * (seg[j].L * 0.5f), b1 = seg[j].c + seg[j].dir * (seg[j].L * 0.5f);
+                if (segSegDist(a0, a1, b0, b1) < (seg[i].r + seg[j].r) * 1.6f) w.ignorePair(seg[i].body, seg[j].body);
+            }
         std::vector<Mat4> Tinv(nb);
         for (int i = 0; i < nb; i++) Tinv[i] = inverse(translate(seg[i].c) * fromQuat(seg[i].q));
 
@@ -335,7 +383,7 @@ void Scene::bakeSecondary() {
         int Lcount = 0;
         for (int i = 0; i < N; i++) {
             evaluate((float)(a + i));
-            att[i] = (activeParent(o, (float)(a + i)) != nullptr) ? 1 : 0;
+            att[i] = (activeParent(o, (float)(a + i)) != nullptr && physWindow(true, o.sec.start, o.sec.end, (float)(a + i))) ? 1 : 0;
             Vec3 pv = transformPoint(o.world, {0, 0, 0});
             Vec3 cw = transformPoint(o.world * o.fit, center);
             Vec3 d = cw - pv;
@@ -463,6 +511,69 @@ void Scene::bakeCloth() {
                 if (cnt == 0) for (int i = 0; i < P; i++) if (std::fabs(s.goalCur[i].y - (cp.pinSide == 0 ? ymax : ymin)) < 1e-5f) s.pinned[i] = 1;
             }
         }
+        // ---- капсулы тела по костям: ткань не должна проходить сквозь персонажа ----
+        struct Cap { int j = -1; float r = 0.f; Vec3 a0, b0, a1, b1; };
+        std::vector<Cap> caps;
+        auto capsFromPose = [&](bool next) {
+            for (Cap& c : caps) {
+                Vec3 pj, pp;
+                int par = boneParent(o, c.j);
+                if (!boneWorldPos(o, c.j, pj) || !boneWorldPos(o, par, pp)) continue;
+                if (next) { c.a1 = pp; c.b1 = pj; } else { c.a0 = pp; c.b0 = pj; c.a1 = pp; c.b1 = pj; }
+            }
+        };
+        if (cp.collide) {
+            std::vector<int> bn = boneNodes(o);
+            for (int j : bn) {
+                int par = boneParent(o, j);
+                if (par < 0) continue;
+                Vec3 pj, pp;
+                if (!boneWorldPos(o, j, pj) || !boneWorldPos(o, par, pp) || length(pj - pp) < 0.02f) continue;
+                Cap c; c.j = j; caps.push_back(c);
+            }
+            capsFromPose(false);
+            // радиус: по вершинам частей тела (не ткани) в позе первого кадра, берётся «нижняя» треть расстояний,
+            // чтобы облегающая одежда не раздувалась, а свободная не проваливалась
+            std::vector<std::vector<float>> ds(caps.size());
+            Mat4 base = o.world * o.fit;
+            std::vector<char> isCloth(m.meshes.size(), 0);
+            for (const Sim& s : sims) isCloth[(size_t)s.mesh] = 1;
+            for (size_t mi = 0; mi < m.meshes.size() && !caps.empty(); mi++) {
+                const MeshData& md = m.meshes[mi];
+                if (isCloth[mi] || md.verts.empty() || md.alphaMode == 2) continue;
+                bool skinned = md.skin >= 0 && o.anim && md.skin < (int)o.anim->jointMat.size();
+                Mat4 M = base;
+                if (!skinned && o.anim)
+                    for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
+                        if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), (int)mi) != m.nodes[ni].meshes.end()) { M = base * o.anim->world[ni]; break; }
+                size_t stride = std::max<size_t>(1, md.verts.size() / 4000);
+                for (size_t vi = 0; vi < md.verts.size(); vi += stride) {
+                    const Vertex& v = md.verts[vi];
+                    Vec3 lp = skinned ? skinPoint(v, o.anim->jointMat[(size_t)md.skin]) : Vec3(v.p[0], v.p[1], v.p[2]);
+                    Vec3 wp = transformPoint(M, lp);
+                    float bd = 1e30f; int bi = -1;
+                    for (size_t ci = 0; ci < caps.size(); ci++) {
+                        Vec3 ab = caps[ci].b0 - caps[ci].a0;
+                        float L2 = dot(ab, ab);
+                        float t = L2 > 1e-10f ? clampf(dot(wp - caps[ci].a0, ab) / L2, 0.f, 1.f) : 0.f;
+                        float d = length(wp - (caps[ci].a0 + ab * t));
+                        if (d < bd) { bd = d; bi = (int)ci; }
+                    }
+                    if (bi >= 0 && bd < 0.6f) ds[(size_t)bi].push_back(bd);
+                }
+            }
+            std::vector<Cap> kept;
+            for (size_t ci = 0; ci < caps.size(); ci++) {
+                if (ds[ci].size() < 3) continue;
+                size_t q = ds[ci].size() * 3 / 10;
+                std::nth_element(ds[ci].begin(), ds[ci].begin() + (long)q, ds[ci].end());
+                Cap c = caps[ci];
+                c.r = std::max(0.015f, ds[ci][q]);
+                kept.push_back(c);
+            }
+            caps.swap(kept);
+        }
+        const float capMargin = std::max(0.f, cp.margin);
         std::vector<ClothMeshBake> mbs(sims.size());
         for (size_t si = 0; si < sims.size(); si++) {
             mbs[si].mesh = sims[si].mesh;
@@ -494,6 +605,7 @@ void Scene::bakeCloth() {
             }
             if (i + 1 >= N) break;
             evaluate((float)(f + 1));
+            if (!caps.empty()) capsFromPose(true);
             for (Sim& s : sims) {
                 s.Mnext = meshMat(s);
                 for (int p = 0; p < s.w.count(); p++) s.goalNext[p] = goalOf(s, s.Mnext, p);
@@ -538,6 +650,27 @@ void Scene::bakeCloth() {
                         for (auto& e : s.w.bends) solve(e.first, e.second, bendK);
                         for (int p = 0; p < P; p++)
                             if (s.pinned[p]) s.x[p] = lerp(s.goalCur[p], s.goalNext[p], al);
+                    }
+                    // тело: частицы выталкиваются из капсул костей
+                    if (!caps.empty()) {
+                        for (const Cap& c : caps) {
+                            Vec3 A = lerp(c.a0, c.a1, al), B = lerp(c.b0, c.b1, al);
+                            Vec3 ab = B - A, mid = (A + B) * 0.5f;
+                            float L2 = dot(ab, ab);
+                            float R = c.r + capMargin;
+                            float reach = length(ab) * 0.5f + R;
+                            float reach2 = reach * reach;
+                            for (int p = 0; p < P; p++) {
+                                if (s.pinned[p]) continue;
+                                Vec3 d0 = s.x[p] - mid;
+                                if (dot(d0, d0) > reach2) continue;
+                                float t = L2 > 1e-10f ? clampf(dot(s.x[p] - A, ab) / L2, 0.f, 1.f) : 0.f;
+                                Vec3 cp2 = A + ab * t;
+                                Vec3 d = s.x[p] - cp2;
+                                float dl = length(d);
+                                if (dl < R && dl > 1e-6f) s.x[p] = cp2 + d * (R / dl);
+                            }
+                        }
                     }
                     // пол
                     if (render.floor)
@@ -638,6 +771,127 @@ void Scene::applyCloth(Object& o, float f) {
         dst.stale = true;
     }
     rt.dirty = true;
+}
+
+
+// ============================================================ точное место на модели
+bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit& out) const {
+    Vec3 rd = normalize(rd0);
+    float bestT = 1e30f;
+    const Object* bestO = nullptr;
+    Vec3 bestN;
+    for (auto& op : objects) {
+        const Object& o = *op;
+        if (o.type != ObjType::Model || !o.visibleNow || o.model < 0 || o.model >= (int)models.size() || !models[o.model].model) continue;
+        if (objId >= 0 && o.id != objId) continue;
+        // быстрая проверка по габаритной коробке
+        {
+            Vec3 lo, hi;
+            if (localBox(o, lo, hi)) {
+                Mat4 inv = inverse(o.world * o.fit);
+                Vec3 a = transformPoint(inv, ro), d = transformDir(inv, rd);
+                float t0 = 0, t1 = 1e30f;
+                bool ok = true;
+                const float rr[3] = {a.x, a.y, a.z}, dd[3] = {d.x, d.y, d.z}, l[3] = {lo.x, lo.y, lo.z}, h[3] = {hi.x, hi.y, hi.z};
+                for (int k = 0; k < 3 && ok; k++) {
+                    if (std::fabs(dd[k]) < 1e-9f) { if (rr[k] < l[k] || rr[k] > h[k]) ok = false; continue; }
+                    float ta = (l[k] - rr[k]) / dd[k], tb = (h[k] - rr[k]) / dd[k];
+                    if (ta > tb) std::swap(ta, tb);
+                    t0 = std::max(t0, ta); t1 = std::min(t1, tb);
+                    if (t0 > t1) ok = false;
+                }
+                if (!ok) continue;
+            }
+        }
+        const Model& m = *models[o.model].model;
+        for (size_t mi = 0; mi < m.meshes.size(); mi++) {
+            const MeshData& md = m.meshes[mi];
+            if (md.verts.empty() || md.indices.size() < 3) continue;
+            if (md.alphaMode == 2) continue;  // стекло и прозрачное не считаем телом
+            const bool skinned = md.skin >= 0 && o.anim && md.skin < (int)o.anim->jointMat.size();
+            Mat4 M = o.world * o.fit;
+            if (!skinned && o.anim) {
+                // меш привязан к узлу - ищем узел через mesh-индекс
+                for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
+                    if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), (int)mi) != m.nodes[ni].meshes.end()) { M = M * o.anim->world[ni]; break; }
+            }
+            std::vector<Vec3> wp(md.verts.size());
+            for (size_t vi = 0; vi < md.verts.size(); vi++) {
+                const Vertex& v = md.verts[vi];
+                Vec3 lp = skinned ? skinPoint(v, o.anim->jointMat[(size_t)md.skin]) : Vec3(v.p[0], v.p[1], v.p[2]);
+                wp[vi] = transformPoint(M, lp);
+            }
+            for (size_t i = 0; i + 2 < md.indices.size(); i += 3) {
+                uint32_t ia = md.indices[i], ib = md.indices[i + 1], ic = md.indices[i + 2];
+                if (ia >= wp.size() || ib >= wp.size() || ic >= wp.size()) continue;
+                const Vec3 &a = wp[ia], &b = wp[ib], &c = wp[ic];
+                Vec3 e1 = b - a, e2 = c - a, pv = cross(rd, e2);
+                float det = dot(e1, pv);
+                if (std::fabs(det) < 1e-12f) continue;
+                float inv = 1.f / det;
+                Vec3 tv = ro - a;
+                float u = dot(tv, pv) * inv;
+                if (u < 0.f || u > 1.f) continue;
+                Vec3 qv = cross(tv, e1);
+                float v = dot(rd, qv) * inv;
+                if (v < 0.f || u + v > 1.f) continue;
+                float t = dot(e2, qv) * inv;
+                if (t > 1e-4f && t < bestT) {
+                    bestT = t; bestO = &o;
+                    Vec3 n = normalize(cross(e1, e2));
+                    if (dot(n, rd) > 0.f) n = n * -1.f;  // нормаль смотрит на камеру (наружу)
+                    bestN = n;
+                }
+            }
+        }
+    }
+    if (!bestO) return false;
+    out.obj = bestO->id;
+    out.p = ro + rd * bestT;
+    out.n = bestN;
+    out.dist = bestT;
+    out.node = -1;
+    float bd = 1e30f;
+    for (int j : boneNodes(*bestO)) {
+        Vec3 pj;
+        if (!boneWorldPos(*bestO, j, pj)) continue;
+        Vec3 pp;
+        int par = boneParent(*bestO, j);
+        float d;
+        if (par >= 0 && boneWorldPos(*bestO, par, pp)) {  // расстояние до звена кости (от родителя до сустава)
+            Vec3 ab = pj - pp;
+            float L2 = dot(ab, ab);
+            float tt = L2 > 1e-10f ? clampf(dot(out.p - pp, ab) / L2, 0.f, 1.f) : 0.f;
+            d = length(out.p - (pp + ab * tt));
+        } else d = length(out.p - pj);
+        if (d < bd) { bd = d; out.node = j; }
+    }
+    return true;
+}
+
+bool Scene::placeEffectOnSurface(int effectId, const SurfaceHit& h, bool followBone) {
+    Object* e = find(effectId);
+    Object* tgt = find(h.obj);
+    if (!e || e->type != ObjType::Effect || !tgt) return false;
+    e->parents.clear();
+    e->keys.clear();
+    Vec3 n = normalize(h.n);
+    {
+        Vec3 z = n, up = std::fabs(z.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+        Vec3 x = normalize(cross(up, z)), y = cross(z, x);
+        Mat4 R;
+        R.m[0] = x.x; R.m[1] = x.y; R.m[2] = x.z;
+        R.m[4] = y.x; R.m[5] = y.y; R.m[6] = y.z;
+        R.m[8] = z.x; R.m[9] = z.y; R.m[10] = z.z;
+        e->t = h.p + n * 0.004f;
+        e->r = Scene::eulerFromMat(R);
+    }
+    if (followBone) {
+        int f = (int)std::lround(frame_);
+        attach(effectId, h.obj, h.node, f, false, proj.frameStart);
+    }
+    evaluate(frame_);
+    return true;
 }
 
 }  // namespace eng

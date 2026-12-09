@@ -50,6 +50,10 @@ struct R6Pose {
     bool ok[7] = {false, false, false, false, false, false, false};  // yaw, грудь, голова, рука Л, рука П, нога Л, нога П
 };
 
+// Чистка точек перед переносом: исправляет «перескоки» левой и правой стороны, выбросы, закрывает короткие дыры
+// и сглаживает дрожь фильтром One Euro (медленные движения - сильнее, быстрые - почти без задержки). follow 1 = без сглаживания.
+PoseClip smoothPoseClip(const PoseClip& in, float follow);
+
 // Размеры встроенной R6: один «стад» = kR6Stud метров, рост 5 стад.
 constexpr float kR6Stud = 0.3f;
 

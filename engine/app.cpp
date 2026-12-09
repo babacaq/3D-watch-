@@ -631,6 +631,25 @@ void App::alignCameraToView() {
 }
 
 void App::pickAt(float x, float y) {
+    if (placeFx_ >= 0) {  // режим «поставить эффект на модель»: касание - точка попадания
+        Object* fx = scene.find(placeFx_);
+        Vec3 ro, rd;
+        rayFromScreen(x, y, ro, rd);
+        Scene::SurfaceHit h;
+        if (!fx) { placeFx_ = -1; return; }
+        if (!scene.raycastModels(ro, rd, -1, h)) { toast("Тут нет модели. Коснитесь тела персонажа или предмета"); return; }
+        scene.pushUndo();
+        int id = placeFx_;
+        scene.placeEffectOnSurface(id, h, placeFollow_);
+        placeFx_ = -1;
+        scene.selected = id;
+        scene.resetEffects();
+        scene.simulateTo(curFrame());
+        const Object* tg = scene.find(h.obj);
+        std::string nm = tg ? tg->name : std::string("модель");
+        toast("Поставлено на «" + nm + "». " + (placeFollow_ ? "Эффект следует за телом." : "Эффект остался на месте."));
+        return;
+    }
     {
         const Object* so = scene.find(scene.selected);
         if (!camView_ && so && so->type == ObjType::Model && (showBones_ || tab_ == Tab::Bones)) {

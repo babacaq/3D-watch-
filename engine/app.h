@@ -35,11 +35,15 @@ struct Platform {
 
 enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render };
 
+void drawPrismLogo(Gfx& g, const Rect& r, float alpha);  // логотип PrismLab (app_home.cpp)
+
 struct Modal {
     enum Kind { None, Keypad, Text, List, Confirm, Info, Progress } kind = None;
     std::string title, buf, msg;
     std::vector<std::string> items;
     std::vector<Icon> icons;
+    std::vector<unsigned> pics;  // фото к строкам списка (GL-текстуры; 0 - без фото), строка становится карточкой
+    std::vector<float> picAspect;  // ширина/высота фото
     std::function<void(const std::string&)> onText;
     std::function<void(int)> onPick;
     std::function<void()> onYes;
@@ -56,7 +60,7 @@ struct Settings {
     bool invertY = false;       // инвертировать наклон вида
     bool doubleTapFocus = true; // двойной тап по сцене: показать выбранный объект
     int wallpaper = 0;          // обои главного экрана и настроек: 0 тема, 1 призмы, 2 звёзды, 3 закат, 4 сетка, 5 однотонный
-    bool boneLines = false;     // линии между костями (по умолчанию только точки)
+    bool boneLines = true;      // линии между костями (белые, X-Ray: видно сквозь меш)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
 };
 
@@ -103,6 +107,9 @@ public:
 
     // для тестов
     void setTab(Tab t) { tab_ = t; }
+    Tab tabNow() const { return tab_; }
+    void openCategory(int c);
+    void mainMenu();
     void setPlaying(bool p) { playing_ = p; }
     void openProjectMenu() { projectMenu(); }
     bool buildAudioMix(MixState& st) const { scene.buildMix(st, audioListener()); return !st.empty(); }
@@ -170,6 +177,7 @@ private:
     bool boneScreenPos(const Object& o, int node, float& sx, float& sy) const;
     void boneDrag(float dx, float dy);
     void panelSimExtras(Object& o);
+    void physWindowUI(Object& o, int which);   // ключи «вкл/выкл» физики: 0 твёрдое тело, 1 рэгдолл, 2 ткань, 3 инерция
     void boneKeyNow();
     void panelBones(const Rect& r);
     void panelPhysics(const Rect& r);
@@ -219,6 +227,8 @@ private:
     void materialSection(Object& o);                 // кровь на одежде и смена текстуры по ключам                     // перенос движений с видео на R6
     void pollVideoJobs(double now);                  // результаты фоновой работы Java с видео
     void applyPoseFile(int objId, const std::string& path, const std::string& label);
+    std::vector<unsigned> personTex_;  // фото людей из видео для окна выбора
+    void freePersonTex();
     int curFrame() const { return (int)std::lround(frameF_); }
     void editNumber(const std::string& title, float cur, std::function<void(float)> cb);
     void editText(const std::string& title, const std::string& cur, std::function<void(const std::string&)> cb);
@@ -289,7 +299,14 @@ private:
     void viewPreset(int i);
     Rect rTop_, rVP_, rTL_, rPanel_, rTab_;
     Tab tab_ = Tab::None;
-    ScrollState scrollAudio_, scrollScene_, scrollObj_, scrollAnim_, scrollRender_, scrollBones_, scrollPhys_, scrollFx_, scrollBar_, scrollHome_;
+    int cat_ = 0, sub_ = 0;          // нижняя панель: раздел (Модели/Небо/Камера/Свет/Медиа/Текст) и вкладка свойств
+    int jumpTries_ = 0;             // сколько кадров повторять прокрутку (высота панели при первом показе ещё неизвестна)
+    bool jumpHit_ = false;
+    std::string jumpTo_;             // прокрутить открытую панель к разделу с таким началом названия
+    bool mainMenuOpen_ = false;      // всплывающее меню ☰
+    void openSub(int c, int s);
+    ScrollState& scrollOf(Tab t);
+    ScrollState scrollAudio_, scrollScene_, scrollObj_, scrollAnim_, scrollRender_, scrollBones_, scrollPhys_, scrollFx_, scrollBar_, scrollHome_, scrollSub_;
     float contentAudio_ = 0, contentScene_ = 0, contentObj_ = 0, contentAnim_ = 0, contentRender_ = 0, contentBones_ = 0, contentPhys_ = 0, contentFx_ = 0, contentBar_ = 0, contentHome_ = 0;
     bool land_ = false;
 
@@ -305,6 +322,9 @@ private:
     bool homeDirty_ = true;
     std::string thumbPending_;
     bool hasAutosave_ = false;
+    int homeTab_ = 0;               // нижняя навигация: 0 Главная, 1 Проекты, 2 Библиотека, 3 Инструменты, 4 Профиль
+    std::string homeQuery_;         // поиск по проектам
+    int homeSort_ = 0;              // 0 по дате (новые сверху), 1 по имени, 2 по размеру
 
     // таймлайн
     ScrollState scrollTL_;
@@ -331,6 +351,8 @@ private:
 
     // кости
     int selBone_ = -1;
+    int placeFx_ = -1;          // эффект, который сейчас ставят касанием по модели (-1 - режим выключен)
+    bool placeFollow_ = true;   // после установки эффект едет вместе с ближайшей костью
     int jobStart_ = 1;                               // с какого кадра ставить движения
     int jobPurpose_ = -1, jobTarget_ = -1;           // что сейчас разбирает Java: 0 видео для экрана, 1 движения
     float jobFrac_ = 0.f;

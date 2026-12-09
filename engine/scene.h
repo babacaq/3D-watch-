@@ -66,7 +66,8 @@ struct PhysProps {
     int kind = 0;        // 0 падает и сталкивается, 1 неподвижное препятствие (пол, стена)
     int shape = 0;       // 0 коробка по габаритам модели, 1 шар
     float mass = 1.f, bounce = 0.3f, friction = 0.6f;
-    int start = 1;       // кадр включения
+    int start = 1;       // кадр включения (ключ «вкл»)
+    int end = 0;         // кадр выключения (ключ «выкл»); 0 - не выключать. После него объект снова идёт по ключам
     bool inherit = true; // подхватить скорость, с которой объект двигался по ключам
     Vec3 vel;            // добавочная начальная скорость, м/с
     Vec3 spin;           // добавочное вращение, рад/с
@@ -76,6 +77,7 @@ struct PhysProps {
 struct RagdollProps {
     bool enabled = false;
     int start = 1;          // кадр включения
+    int end = 0;            // кадр выключения: после него тело снова идёт по анимации (0 - не выключать)
     float mass = 60.f;      // общая масса, кг
     float friction = 0.8f, bounce = 0.05f;
     float limit = 70.f;     // предел сгиба суставов, градусы
@@ -87,6 +89,7 @@ struct RagdollProps {
 // Вторичная физика: предмет, прицепленный к кости (оружие на спине, сумка), качается по инерции.
 struct SecondaryProps {
     bool enabled = false;
+    int start = 0, end = 0;  // окно действия по кадрам (end 0 - до конца)
     float stiffness = 40.f;  // возвращающая сила
     float damping = 5.f;
     float gravity = 0.5f;    // провисание вниз
@@ -96,6 +99,7 @@ struct SecondaryProps {
 // Ткань / пружины вершин для меша без костей (плащ, волосы, флаг).
 struct ClothProps {
     bool enabled = false;
+    int start = 0, end = 0;  // окно действия по кадрам: вне него ткань - обычный неподвижный меш (end 0 - до конца)
     int pinSide = 0;         // 0 закреплена верхняя часть, 1 нижняя
     float pin = 0.12f;       // доля высоты, которая закреплена
     float stiffness = 0.8f;  // жёсткость связей 0..1
@@ -104,6 +108,8 @@ struct ClothProps {
     float gravity = 1.f;
     float wind = 0.f;        // м/с
     float windDir = 0.f;     // направление ветра, градусы вокруг Y
+    bool collide = true;     // ткань не проходит сквозь тело (капсулы по костям персонажа)
+    float margin = 0.008f;   // зазор между тканью и телом, м (толщина одежды)
     std::vector<int> meshes; // индексы мешей, на которые действует ткань; пусто = все части без скелета
 };
 
@@ -149,6 +155,9 @@ struct BloodSettings {
 };
 struct ScalarKey { int frame = 1; float v = 0.f; int ease = 1; };  // ease: 0 линейно, 1 плавно, 2 ступенькой
 struct TexKey { int frame = 1; int slot = 0; };                    // slot 0 - исходная текстура, 1.. - из texSlots
+
+// Окно действия физики по ключам «вкл» / «выкл»: в кадре f система работает, если f >= start и (end == 0 или f < end).
+inline bool physWindow(bool enabled, int start, int end, float f) { return enabled && f >= (float)start && (end <= 0 || f < (float)end); }
 
 struct Object {
     int id = 0;
@@ -324,6 +333,11 @@ public:
     void clear();         // новая сцена: солнце + камера
     void initDefault();
     int addModel(std::unique_ptr<Model> m, const std::string& source, const std::string& name);
+    int addText(const std::string& text, uint32_t rgb);  // 3D-надпись: плоскость с текстом
+    bool setText(int id, const std::string& text, uint32_t rgb);
+    bool isText(const Object& o) const;
+    uint32_t textColor(const Object& o) const;
+    std::string textOf(const Object& o) const;
     int addPrimitive(const std::string& kind);  // cube, sphere, plane, cylinder, cone, r6
     // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
     void evalMaterialKeys(float f);   // bloodProgress и смена текстуры на кадре f
@@ -406,6 +420,13 @@ public:
     Particles& particles() { return fx_; }
     void simulateTo(int frame);  // детерминированная симуляция частиц до кадра
     void resetEffects();
+
+    // ---- точное место на модели (кровь, искры, вспышка) ----
+    struct SurfaceHit { int obj = -1; Vec3 p, n; int node = -1; float dist = 0.f; };
+    // Луч по настоящей позе мешей (с костями). Если objId < 0 - по всем видимым моделям. node - ближайшая кость (-1, если скелета нет).
+    bool raycastModels(const Vec3& origin, const Vec3& dir, int objId, SurfaceHit& out) const;
+    // Поставить эффект в точку поверхности: ось Z - по нормали (наружу), эффект цепляется к ближайшей кости и следует за телом.
+    bool placeEffectOnSurface(int effectId, const SurfaceHit& h, bool followBone);
 
     // ---- выбор ----
     int pick(const Vec3& origin, const Vec3& dir, float* distOut = nullptr) const;  // по габаритным коробкам моделей

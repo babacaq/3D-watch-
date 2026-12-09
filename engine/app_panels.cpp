@@ -235,6 +235,7 @@ void App::panelPhysics(const Rect& r) {
                     auto ap = [this, id, refresh](float nv) { Object* ob = scene.find(id); if (!ob) return; beginEdit(); ob->phys.start = std::max(0, (int)std::lround(nv)); scene.resetEffects(); scene.evaluate((float)frameF_); scene.simulateTo(curFrame()); };
                     if (slide(line, "Кадр включения", st, 0, 0, "%.0f", 0.2f, ap)) ap(st);
                 }
+                physWindowUI(*o, 0);
                 sectionLabel("Свойства");
                 propSim(*o, "Масса", [](Object& x) -> float& { return x.phys.mass; }, 0.1f, 100.f, "%.1f", 0);
                 propSim(*o, "Упругость (отскок)", [](Object& x) -> float& { return x.phys.bounce; }, 0.f, 1.f, "%.2f", 0);
@@ -264,6 +265,38 @@ void App::panelPhysics(const Rect& r) {
     }
     contentPhys_ = form_.y - top + 24 * S;
     ui.endScroll();
+}
+
+
+// Ключи «вкл» и «выкл» физики: система работает в окне кадров [начало, конец). Вне окна объект идёт по обычным ключам.
+void App::physWindowUI(Object& o, int which) {
+    int id = o.id;
+    int cf = curFrame();
+    auto refresh = [this]() { scene.resetEffects(); scene.evaluate((float)frameF_); scene.simulateTo(curFrame()); };
+    auto st = [which](Object& x) -> int& { return which == 0 ? x.phys.start : which == 1 ? x.rag.start : which == 2 ? x.cloth.start : x.sec.start; };
+    auto en = [which](Object& x) -> int& { return which == 0 ? x.phys.end : which == 1 ? x.rag.end : which == 2 ? x.cloth.end : x.sec.end; };
+    sectionLabel("Ключи: включить и выключить");
+    int s0 = st(o), e0 = en(o);
+    {
+        Rect info = row(34);
+        std::string t = "Работает с кадра " + std::to_string(s0) + (e0 > 0 ? " до кадра " + std::to_string(e0) + ", потом объект снова идёт по ключам" : " и до конца сцены");
+        ui.label(info, t, 11.5f, theme::text, 0);
+    }
+    Rect b = row(44);
+    if (ui.button(cell(b, 0, 2), "Вкл. на кадре " + std::to_string(cf), 1, 12.5f)) {
+        beginEdit(); Object* ob = scene.find(id); if (ob) { st(*ob) = cf; if (en(*ob) > 0 && en(*ob) <= cf) en(*ob) = 0; } refresh(); editStarted_ = false;
+    }
+    if (ui.button(cell(b, 1, 2), "Выкл. на кадре " + std::to_string(cf), e0 > 0 ? 0 : 2, 12.5f)) {
+        beginEdit(); Object* ob = scene.find(id); if (ob && cf > st(*ob)) en(*ob) = cf; refresh(); editStarted_ = false;
+    }
+    if (e0 > 0) {
+        Rect b2 = row(38);
+        if (ui.button(b2, "Убрать ключ «выкл» (до конца сцены)", 0, 12.5f)) { beginEdit(); Object* ob = scene.find(id); if (ob) en(*ob) = 0; refresh(); editStarted_ = false; }
+        float ev = (float)e0;
+        Rect line = row(38);
+        auto ap = [this, id, en](float nv) { Object* ob = scene.find(id); if (!ob) return; beginEdit(); en(*ob) = std::max(1, (int)std::lround(nv)); scene.resetEffects(); scene.evaluate((float)frameF_); scene.simulateTo(curFrame()); };
+        if (slide(line, "Кадр выключения", ev, 1, (float)std::max(scene.proj.frameEnd, e0), "%.0f", 0.2f, ap)) ap(ev);
+    }
 }
 
 // Рэгдолл по костям, инерция предмета на кости и ткань: общие переключатели и ползунки.
@@ -306,6 +339,7 @@ void App::panelSimExtras(Object& o) {
                 Rect b = row(44);
                 if (ui.button(b, "Начать с текущего кадра (" + std::to_string(cf) + ")", 1, 13.5f)) { beginEdit(); rg.start = cf; refresh(); editStarted_ = false; }
                 intSlider("Кадр включения", rg.start, 0, 100000, [](Object& x, int n) { x.rag.start = n; });
+                physWindowUI(o, 1);
                 propSim(o, "Масса тела, кг", [](Object& x) -> float& { return x.rag.mass; }, 5.f, 200.f, "%.0f", 0);
                 propSim(o, "Трение", [](Object& x) -> float& { return x.rag.friction; }, 0.f, 1.5f, "%.2f", 0);
                 propSim(o, "Упругость", [](Object& x) -> float& { return x.rag.bounce; }, 0.f, 0.8f, "%.2f", 0);
@@ -331,6 +365,7 @@ void App::panelSimExtras(Object& o) {
         bool v = sp.enabled;
         if (ui.toggle(t, "Инерция включена", v)) { beginEdit(); sp.enabled = v; refresh(); editStarted_ = false; }
         if (sp.enabled) {
+            physWindowUI(o, 3);
             propSim(o, "Жёсткость крепления", [](Object& x) -> float& { return x.sec.stiffness; }, 4.f, 150.f, "%.0f", 0);
             propSim(o, "Затухание", [](Object& x) -> float& { return x.sec.damping; }, 0.2f, 20.f, "%.1f", 0);
             propSim(o, "Вес (провисание)", [](Object& x) -> float& { return x.sec.gravity; }, 0.f, 2.f, "%.2f", 0);
@@ -399,6 +434,13 @@ void App::panelSimExtras(Object& o) {
                         if (std::fabs(cl.stiffness - pre[i].st) < 0.02f && std::fabs(cl.shape - pre[i].sh) < 0.02f) cur = i;
                     int k = ui.segmented(pr, {"Лёгкая", "Обычная", "Плотная"}, cur);
                     if (k >= 0) { beginEdit(); cl.stiffness = pre[k].st; cl.shape = pre[k].sh; cl.damping = pre[k].dm; refresh(); editStarted_ = false; }
+                }
+                physWindowUI(o, 2);
+                {
+                    Rect ct = row(42);
+                    bool cv = cl.collide;
+                    if (ui.toggle(ct, "Не проходит сквозь тело (столкновение)", cv)) { beginEdit(); cl.collide = cv; refresh(); editStarted_ = false; }
+                    if (cl.collide) propSim(o, "Зазор до тела (толщина), м", [](Object& x) -> float& { return x.cloth.margin; }, 0.f, 0.05f, "%.3f", 0);
                 }
                 propSim(o, "Закреплённая доля", [](Object& x) -> float& { return x.cloth.pin; }, 0.f, 0.8f, "%.2f", 0);
                 propSim(o, "Жёсткость ткани", [](Object& x) -> float& { return x.cloth.stiffness; }, 0.1f, 1.f, "%.2f", 0);
@@ -474,6 +516,24 @@ void App::panelFx(const Rect& r) {
             propSim(*o, "Сила (давление)", [](Object& x) -> float& { return x.fxPower; }, 0.3f, 3.f, "%.2f", 0);
             Rect hint = row(40);
             ui.label(hint, "Капли падают по физике и оставляют пятна на полу. Направление — вдоль оси Z эффекта.", 11, theme::textDim, 0);
+        }
+        if (o->fx == FxKind::Blood || o->fx == FxKind::Sparks || o->fx == FxKind::Muzzle) {
+            sectionLabel("Точное место на модели");
+            Rect pb = row(46);
+            if (ui.button(pb, placeFx_ == id ? "Коснитесь тела модели… (отмена)" : "Поставить на модель касанием", placeFx_ == id ? 1 : 0, 13)) {
+                if (placeFx_ == id) placeFx_ = -1;
+                else {
+                    bool anyModel = false;
+                    for (auto& q : scene.objects) if (q->type == ObjType::Model && q->visibleNow) anyModel = true;
+                    if (!anyModel) toast("Нет моделей, на которые можно поставить");
+                    else { placeFx_ = id; toast("Коснитесь того места на модели, куда нужен эффект"); }
+                }
+            }
+            Rect ft = row(40);
+            bool fl = placeFollow_;
+            if (ui.toggle(ft, "Следует за костью (рана двигается с телом)", fl)) placeFollow_ = fl;
+            Rect hint = row(48);
+            ui.label(hint, "Точка берётся с поверхности сетки в текущей позе, направление — по нормали наружу (как струя из раны). Потом можно подвинуть эффект гизмо или изменить кадр начала.", 11, theme::textDim, 0);
         }
         propSim(*o, "Размер", [](Object& x) -> float& { return x.fxScale; }, 0.1f, 6.f, "%.2f", 0);
         sectionLabel("Время");
