@@ -49,6 +49,9 @@ struct Modal {
     std::function<void()> onYes;
     ScrollState scroll;
     bool shift = false, ru = true, first = true;
+    std::vector<int> hits;             // индексы найденных строк (поиск)
+    bool search = false;               // поиск функций: клавиатура + список найденного над ней
+    std::vector<std::string> keys;     // скрытые слова для поиска к каждой строке items
     std::string yesLabel = "Да";
 };
 
@@ -106,9 +109,12 @@ public:
     void toast(const std::string& s);
 
     // для тестов
-    void setTab(Tab t) { tab_ = t; }
+    void setTab(Tab t) { tab_ = t; if (t != Tab::None) scrollOf(t).off = 0; }
     Tab tabNow() const { return tab_; }
     void openCategory(int c);
+    void searchQuery(const std::string& q) { if (modal_.search) { modal_.buf = q; modal_.first = false; } }  // для тестов
+    void openSearch();                 // поиск функций по названию («ткань», «кровь», «экспорт»…)
+    void goTo(Tab t, const std::string& anchor = "");  // открыть панель и прокрутить к разделу
     void mainMenu();
     void setPlaying(bool p) { playing_ = p; }
     void openProjectMenu() { projectMenu(); }
@@ -187,6 +193,9 @@ private:
     void drawViewportOverlay();
     void drawTimeline();
     void attachFlow(int id);
+    void drawQuickBar();               // быстрые действия выбранного объекта над сценой
+    void drawSearchResults(float bottomY, float x0, float x1);
+    ScrollState scrollQuick_;
     void tlJumpKey(int dir);
     void drawTabs();
     void drawPanel();

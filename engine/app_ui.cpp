@@ -448,6 +448,8 @@ void App::drawViewportOverlay() {
     }
     if (side(Icon::Eye, false)) focusSelected();
     if (side(Icon::Layers, false)) viewPresetMenu();
+    if (side(Icon::Search, false)) openSearch();
+    drawQuickBar();
     const Object* sel = scene.find(scene.selected);
     if (sel && sel->type == ObjType::Camera) {
         float w = 150 * S;
@@ -464,7 +466,8 @@ void App::drawViewportOverlay() {
     else if (sel) cap = sel->name;
     if (!cap.empty()) {
         float fs = 13 * S, w = std::min(rVP_.w - 16 * S, g.textWidth(cap, fs) + 24 * S);
-        Rect r(rVP_.x + 8 * S, rVP_.b() - 36 * S, w, 28 * S);
+        bool quick = sel && tab_ == Tab::None && !camView_ && !land_ && rVP_.h > 330 * S;  // над панелью быстрых действий
+        Rect r(rVP_.x + 8 * S, rVP_.b() - (quick ? 104 : 36) * S, w, 28 * S);
         g.rect(r, theme::overlay, 14 * S);
         g.textIn(r, g.fit(cap, fs, w - 14 * S), fs, theme::text, 1);
     }
@@ -689,8 +692,12 @@ void App::tlJumpKey(int dir) {
 void App::drawTimeline() {
     Gfx& g = ui.g;
     float S = ui.S;
-    g.rect(rTL_, theme::panel, 0);
-    g.rect(Rect(rTL_.x, rTL_.y, rTL_.w, 1), theme::line, 0);
+    g.rect(rTL_, theme::bg, 0);
+    {   // шкала времени - скруглённая карточка с тонкой рамкой
+        Rect card(rTL_.x + 3 * S, rTL_.y + 2 * S, rTL_.w - 6 * S, rTL_.h - 2 * S);
+        g.rect(card, theme::panel, 16 * S);
+        g.stroke(card, theme::line, 16 * S, 1.f * S);
+    }
     float pad = 8 * S, bs = 34 * S, y = rTL_.y + 5 * S, x = rTL_.x + pad;
     bool wide = rTL_.w > 560 * S;
     int cf = curFrame();
@@ -1268,21 +1275,36 @@ void App::openSub(int c, int s) {
 // Меню ☰: быстрый переход к разделам и добавление объектов
 void App::mainMenu() {
     pickList("Меню",
-             {"Добавить объект", "Модели и объекты", "Материалы", "Текстуры по ключам", "Физика", "Рендер и экспорт", "Настройки сцены", "Главное меню"},
+             {"Поиск функций", "Добавить объект", "Модели и объекты", "Материалы", "Текстуры по ключам", "Физика", "Рендер и экспорт", "Настройки сцены", "Главное меню"},
              [this](int i) {
                  switch (i) {
-                     case 0: openAddMenu(); break;
-                     case 1: openSub(0, 0); break;
-                     case 2: openSub(0, 2); break;
-                     case 3: cat_ = 0; sub_ = 1; tab_ = Tab::Object; jumpTo_ = "Смена текстуры по ключам"; jumpTries_ = 4; jumpHit_ = false; break;
-                     case 4: openSub(0, 4); break;
-                     case 5: openSub(1, 5); break;
-                     case 6: openSub(1, 3); break;
-                     case 7: goHome(); break;
+                     case 0: openSearch(); break;
+                     case 1: openAddMenu(); break;
+                     case 2: openSub(0, 0); break;
+                     case 3: openSub(0, 2); break;
+                     case 4: goTo(Tab::Object, "Смена текстуры по ключам"); break;
+                     case 5: openSub(0, 4); break;
+                     case 6: openSub(1, 5); break;
+                     case 7: openSub(1, 3); break;
+                     case 8: goHome(); break;
                      default: break;
                  }
              },
-             {Icon::Plus, Icon::Layers, Icon::Palette, Icon::Image, Icon::Ball, Icon::Film, Icon::Gear, Icon::Home});
+             {Icon::Search, Icon::Plus, Icon::Layers, Icon::Palette, Icon::Image, Icon::Ball, Icon::Film, Icon::Gear, Icon::Home});
+}
+
+void App::goTo(Tab t, const std::string& anchor) {
+    const auto& cats = categories();
+    int bc = -1, bs = -1;
+    for (size_t c = 0; c < cats.size() && bc < 0; c++)
+        for (size_t k = 0; k < cats[c].subs.size(); k++)
+            if (cats[c].subs[k].tab == t && anchor == cats[c].subs[k].anchor) { bc = (int)c; bs = (int)k; break; }
+    if (bc < 0)
+        for (size_t c = 0; c < cats.size() && bc < 0; c++)
+            for (size_t k = 0; k < cats[c].subs.size(); k++)
+                if (cats[c].subs[k].tab == t) { bc = (int)c; bs = (int)k; break; }
+    if (bc >= 0) openSub(bc, bs); else tab_ = t;
+    if (!anchor.empty()) { jumpTo_ = anchor; jumpTries_ = 4; jumpHit_ = false; }
 }
 
 void App::openCategory(int c) {
@@ -1317,9 +1339,12 @@ void App::openCategory(int c) {
 void App::drawTabs() {
     Gfx& g = ui.g;
     float S = ui.S;
-    g.rect(rTab_, theme::panel, 0);
-    if (land_) g.rect(Rect(rTab_.x, rTab_.y, 1, rTab_.h), theme::line, 0);
-    else g.rect(Rect(0, rTab_.y, rTab_.w, 1), theme::line, 0);
+    g.rect(rTab_, theme::bg, 0);
+    {   // нижняя панель разделов - отдельная скруглённая карточка
+        Rect card = rTab_.inset(3 * S, 3 * S);
+        g.rect(card, theme::panel, 18 * S);
+        g.stroke(card, theme::line, 18 * S, 1.f * S);
+    }
     const auto& cats = categories();
     const int N = (int)cats.size();
     float iw = land_ ? rTab_.w : rTab_.w / N, ih = land_ ? rTab_.h / N : rTab_.h;
@@ -1327,6 +1352,7 @@ void App::drawTabs() {
     for (int i = 0; i < N; i++) {
         Rect r = land_ ? Rect(rTab_.x, rTab_.y + i * ih, iw, ih) : Rect(rTab_.x + i * iw, rTab_.y, iw, ih);
         bool act = tab_ != Tab::None && cat_ == i;
+        if (act) g.rect(r.inset(5 * S, 6 * S), theme::accent.alpha(0.20f), 14 * S);  // активный раздел - мягкая «таблетка»
         if (i == 5) {  // «Текст»: крупная буква вместо значка
             bool tap = false;
             ui.listRow(r, false, &tap);
@@ -1361,9 +1387,12 @@ void App::drawPanel() {
     if (tab_ == Tab::None) return;
     Gfx& g = ui.g;
     float S = ui.S;
-    g.rect(rPanel_, theme::panel, 0);
-    if (land_) g.rect(Rect(rPanel_.x, rPanel_.y, 1, rPanel_.h), theme::line, 0);
-    else g.rect(Rect(0, rPanel_.y, rPanel_.w, 1), theme::line, 0);
+    g.rect(rPanel_, theme::bg, 0);
+    {   // панель свойств - карточка с рамкой, как в Prisma 3D
+        Rect card = rPanel_.inset(3 * S, 3 * S);
+        g.rect(card, theme::panel, 18 * S);
+        g.stroke(card, theme::line, 18 * S, 1.f * S);
+    }
     ui.zone(rPanel_);  // панель перекрывает вьюпорт
     float hh = 44 * S;
     if (ui.iconBtn(Rect(rPanel_.r() - 44 * S, rPanel_.y + 2 * S, 40 * S, 40 * S), Icon::ChevDown, false, nullptr, false)) { tab_ = Tab::None; return; }
@@ -1374,7 +1403,8 @@ void App::drawPanel() {
         int act = -1;
         for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_ && (int)i == sub_) act = (int)i;
         if (act < 0) for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_) { act = (int)i; break; }
-        Rect strip(rPanel_.x, rPanel_.y + 3 * S, rPanel_.w - 48 * S, hh - 6 * S);
+        if (ui.iconBtn(Rect(rPanel_.r() - 88 * S, rPanel_.y + 2 * S, 40 * S, 40 * S), Icon::Search, false, nullptr, false)) { openSearch(); return; }
+        Rect strip(rPanel_.x, rPanel_.y + 3 * S, rPanel_.w - 92 * S, hh - 6 * S);
         float x = 0, gap = 6 * S;
         std::vector<float> wd;
         float total = 8 * S;
@@ -1387,10 +1417,10 @@ void App::drawPanel() {
             x += wd[i] + gap;
             bool a = (int)i == act, tap = false;
             ui.listRow(b, false, &tap);
-            g.rect(b, a ? theme::accent : theme::widget, 12 * S);
-            if (!a) g.stroke(b, theme::line, 12 * S, 1.f * S);
-            g.icon(cat.subs[i].icon, Rect(b.x + 8 * S, b.cy() - 8 * S, 16 * S, 16 * S), a ? theme::onAccent : theme::textDim);
-            g.text(cat.subs[i].name, b.x + 30 * S, b.cy() + 5 * S, 14 * S, a ? theme::onAccent : theme::text);
+            g.rect(b, a ? theme::accent.alpha(0.30f) : theme::widget.alpha(0.0f), 12 * S);
+            g.stroke(b, a ? theme::accent : theme::line, 12 * S, a ? 1.5f * S : 1.f * S);
+            g.icon(cat.subs[i].icon, Rect(b.x + 8 * S, b.cy() - 8 * S, 16 * S, 16 * S), a ? theme::accent2 : theme::textDim);
+            g.text(cat.subs[i].name, b.x + 30 * S, b.cy() + 5 * S, 14 * S, a ? theme::text : theme::textDim);
             if (tap) openSub(cat_, (int)i);
         }
         ui.endScroll();
@@ -1463,17 +1493,29 @@ void App::panelScene(const Rect& r) {
 void App::transformRows(Object& o) {
     Vec3 t, rr, s;
     scene.localTRS(o, t, rr, s);
+    float S = ui.S;
     bool attached = scene.isAttached(o, (float)curFrame());
     sectionLabel(attached ? "Смещение относительно родителя" : "Положение");
     int id = o.id;
     const char* ax[3] = {"X", "Y", "Z"};
+    const char* names[3] = {attached ? "Смещение" : "Позиция", "Поворот", "Масштаб"};
     auto setComp = [](Vec3& v, int i, float x) { if (i == 0) v.x = x; else if (i == 1) v.y = x; else v.z = x; };
     auto getComp = [](const Vec3& v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : v.z); };
-    for (int group = 0; group < 3; group++) {
-        if (group == 2 && (o.type == ObjType::Light || o.type == ObjType::Camera)) break;
-        if (group == 1) { Rect l = row(20); ui.label(l, "Поворот (градусы)", 11.5f, theme::textDim, 0); }
-        if (group == 2) { Rect l = row(20); ui.label(l, "Масштаб", 11.5f, theme::textDim, 0); }
-        Rect line = row(38);
+    const int groups = (o.type == ObjType::Light || o.type == ObjType::Camera) ? 2 : 3;
+    const float rowH = 38 * S, rowGap = 4 * S;
+    float blockH = groups * rowH + (groups - 1) * rowGap;
+    // слева карточка-превью объекта, справа три строки: Положение / Поворот / Масштаб (как в Prisma 3D)
+    float tw = std::min(blockH, 84 * S);
+    Rect thumb(form_.x, form_.y, tw, blockH);
+    ui.g.rectGrad(thumb, theme::widget.mix(theme::accent, 0.12f), theme::bg, 12 * S);
+    ui.g.stroke(thumb, theme::line, 12 * S, 1.f * S);
+    float isz = std::min(tw, blockH) * 0.5f;
+    ui.g.icon(typeIcon(o), Rect(thumb.cx() - isz * 0.5f, thumb.cy() - isz * 0.5f, isz, isz), theme::accent2);
+    float lx = thumb.r() + 10 * S, labW = 66 * S;
+    for (int group = 0; group < groups; group++) {
+        float y = form_.y + group * (rowH + rowGap);
+        ui.g.text(ui.g.fit(names[group], 12.5f * S, labW), lx, y + rowH * 0.5f + 4.5f * S, 12.5f * S, theme::textDim);
+        Rect line(lx + labW, y, form_.x + form_.w - lx - labW, rowH);
         for (int i = 0; i < 3; i++) {
             Rect c = cell(line, i, 3, 4);
             Vec3 cur = group == 0 ? t : (group == 1 ? rr : s);
@@ -1496,6 +1538,7 @@ void App::transformRows(Object& o) {
             if (slide(c, ax[i], v, 0, 0, fmt, group == 0 ? 0.02f : (group == 1 ? 0.6f : 0.01f), apply)) apply(v);
         }
     }
+    form_.y += blockH + 8 * S;
 }
 
 void App::panelObject(const Rect& r) {
@@ -2211,13 +2254,14 @@ void App::drawKeypad(const Rect& card) {
 void App::drawKeyboard() {
     float S = ui.S;
     Gfx& g = ui.g;
-    float kh = 50 * S, gap = 5 * S;
+    float kh = (land_ ? 34 : 50) * S, gap = 5 * S;
     float sheetH = 56 * S + 52 * S + 5 * (kh + gap) + 14 * S;
-    Rect sheet(0, H_ - sheetH, (float)W_, sheetH);
+    const float KW = (modal_.search && land_) ? W_ * 0.58f : (float)W_;  // в альбомной поиск: слева клавиатура, справа найденное
+    Rect sheet(0, H_ - sheetH, KW, sheetH);
     g.rect(sheet, theme::panel, 0);
     ui.zone(sheet);
-    ui.label(Rect(14 * S, sheet.y + 6 * S, W_ - 28 * S, 24 * S), modal_.title, 12.5f, theme::textDim, 0);
-    Rect field(12 * S, sheet.y + 30 * S, W_ - 24 * S, 46 * S);
+    ui.label(Rect(14 * S, sheet.y + 6 * S, KW - 28 * S, 24 * S), modal_.title, 12.5f, theme::textDim, 0);
+    Rect field(12 * S, sheet.y + 30 * S, KW - 24 * S, 46 * S);
     g.rect(field, theme::bg, 10 * S);
     if (modal_.first) g.rect(field.inset(3 * S), theme::accent.alpha(0.2f), 8 * S);
     ui.label(field.inset(12 * S, 0), modal_.buf, 17, theme::text, 0);
@@ -2236,9 +2280,9 @@ void App::drawKeyboard() {
     };
     float y = field.b() + 8 * S;
     auto drawRow = [&](const std::vector<std::string>& keys, float yy, float indent) {
-        float kw = (W_ - 12 * S - gap * 11) / 12.f;
+        float kw = (KW - 12 * S - gap * 11) / 12.f;
         float total = keys.size() * kw + (keys.size() - 1) * gap;
-        float x0 = (W_ - total) * 0.5f + indent;
+        float x0 = (KW - total) * 0.5f + indent;
         for (size_t i = 0; i < keys.size(); i++) {
             Rect kr(x0 + i * (kw + gap), yy, kw, kh);
             std::string label = keys[i];
@@ -2258,15 +2302,24 @@ void App::drawKeyboard() {
     };
     drawRow(splitCp(nums), y, 0); y += kh + gap;
     for (int r = 0; r < 3; r++) { drawRow(splitCp(modal_.ru ? rowsRu[r] : rowsEn[r]), y, 0); y += kh + gap; }
-    float kw = (W_ - 12 * S - gap * 11) / 12.f;
+    float kw = (KW - 12 * S - gap * 11) / 12.f;
     float x0 = 6 * S;
     if (ui.button(Rect(x0, y, kw * 1.6f, kh), "Aa", modal_.shift ? 1 : 0, 18)) modal_.shift = !modal_.shift;
     if (ui.button(Rect(x0 + kw * 1.6f + gap, y, kw * 1.6f, kh), modal_.ru ? "RU" : "EN", 0, 15)) modal_.ru = !modal_.ru;
     float sx = x0 + (kw * 1.6f + gap) * 2;
-    float spaceW = W_ - 6 * S - sx - (kw * 1.6f + gap) * 2;
+    float spaceW = KW - 6 * S - sx - (kw * 1.6f + gap) * 2;
     if (ui.button(Rect(sx, y, spaceW, kh), "пробел", 0, 14)) { if (modal_.first) { modal_.buf.clear(); modal_.first = false; } modal_.buf += " "; }
     if (ui.button(Rect(sx + spaceW + gap, y, kw * 1.6f, kh), "⌫", 0, 18)) { popUtf8(modal_.buf); modal_.first = false; }
     if (ui.button(Rect(sx + spaceW + gap + kw * 1.6f + gap, y, kw * 1.6f, kh), "OK", 1, 15)) {
+        if (modal_.search) {  // OK запускает первую найденную функцию
+            if (!modal_.hits.empty()) {
+                auto pick = modal_.onPick;
+                int idx = modal_.hits[0];
+                modal_ = Modal();
+                if (pick) pick(idx);
+            }
+            return;
+        }
         auto cb = modal_.onText;
         std::string v = modal_.buf;
         modal_ = Modal();
@@ -2286,6 +2339,12 @@ void App::drawModal() {
     float cw = std::min(W_ - 32 * S, 380 * S);
     if (modal_.kind == Modal::Text) {
         if (dimTap) { modal_ = Modal(); return; }
+        if (modal_.search) {
+            float kh = (land_ ? 34 : 50) * S, gap = 5 * S;
+            if (land_) drawSearchResults((float)H_, W_ * 0.58f + 8 * S, W_ - 8 * S);
+            else drawSearchResults(H_ - (56 * S + 52 * S + 5 * (kh + gap) + 14 * S), 10 * S, W_ - 10 * S);
+            if (modal_.kind != Modal::Text) return;  // выбрали функцию - поиск закрылся
+        }
         drawKeyboard();
         return;
     }

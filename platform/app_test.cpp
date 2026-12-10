@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
     {
         Rect vp = app.viewportRect();
         for (int gy = 0; gy < 4 && sc.selected >= 0; gy++)
-            for (int gx = 0; gx < 6 && sc.selected >= 0; gx++) tap(vp.x + vp.w * (0.18f + 0.13f * gx), vp.b() - 20 * S - gy * 30 * S);
+            for (int gx = 0; gx < 6 && sc.selected >= 0; gx++) tap(vp.x + vp.w * (0.18f + 0.13f * gx), vp.y + 24 * S + gy * 30 * S);
     }
     CHECK(sc.selected < 0, "deselect by tap on empty: %d", sc.selected);
     float sx, sy;
@@ -571,6 +571,34 @@ int main(int argc, char** argv) {
         CHECK(app.modalOpen(), "main menu opens");
         app.onBack(); run(2);
         app.setTab(Tab::None);
+    }
+    {   // быстрые действия выбранного объекта и поиск функций
+        sc.selected = mid; app.setTab(Tab::None); app.setCamView(false); run(260);
+        shot("08f_quick_bar");
+        if (!land) {  // в альбомной панели быстрых действий нет (окно низкое)
+        CHECK(app.ui.rects.count("quick:Кости") && app.ui.rects.count("quick:Физика"), "quick bar shows for selected model");
+        tapW("quick:Физика");
+        CHECK(app.tabNow() == Tab::Physics, "quick bar: physics opens physics panel (tab %d)", (int)app.tabNow());
+        app.setTab(Tab::None); run(3);
+        tapW("quick:Позиция"); run(30); shot("08j_object_card");
+        app.setTab(Tab::None); run(3);
+        tapW("quick:Материал");
+        CHECK(app.tabNow() == Tab::Object, "quick bar: material opens object panel");
+        app.setTab(Tab::None); run(3);
+        }
+        app.openSearch(); run(3);
+        shot("08g_search_all");
+        CHECK(app.modalOpen(), "search opens");
+        app.searchQuery("ткан"); run(3);
+        shot("08h_search_cloth");
+        CHECK(app.ui.rects.count("item:Ткань (плащ, юбка, волосы, одежда)"), "search finds cloth");
+        tapW("item:Ткань (плащ, юбка, волосы, одежда)"); run(4);
+        CHECK(!app.modalOpen() && app.tabNow() == Tab::Physics, "search result opens physics panel");
+        shot("08i_search_jump_cloth");
+        app.setTab(Tab::None);
+        app.openSearch(); run(2); app.searchQuery("кровь точка"); run(3);
+        CHECK(app.ui.rects.count("item:Кровь в нужной точке модели"), "search finds blood-at-point");
+        app.onBack(); run(2);
     }
     app.setTab(Tab::Scene); shot("08_scene_list");
     app.setTab(Tab::Anim); shot("09_anim_panel");
