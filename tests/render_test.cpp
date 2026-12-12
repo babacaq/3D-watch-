@@ -311,6 +311,60 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
             }
         }
     }
+    {   // разрушение и VFX: стоп-кадры
+        auto shotScene = [&](Scene& s3, const char* name, int frame, Vec3 camPos, Vec3 look) {
+            Object* c3 = s3.find(s3.activeCamera);
+            c3->t = camPos;
+            Mat4 l3 = lookAt(camPos, look, {0, 1, 0});
+            c3->r = Scene::eulerFromMat(inverse(l3));
+            s3.resetEffects();
+            for (int f = 1; f <= frame; f++) s3.simulateTo(f);
+            s3.evaluate((float)frame);
+            View v3 = Renderer::cameraView(*c3, 1.f);
+            std::vector<uint8_t> px3;
+            if (!rd.renderStill(s3, v3, 540, 540, 2, px3)) { fprintf(stderr, "still failed %s\n", name); return; }
+            savePPM(out + "/" + name + ".ppm", px3, 540, 540, false);
+        };
+        {
+            Scene s3;
+            s3.proj.fps = 24; s3.proj.frameEnd = 80;
+            int cube = s3.addPrimitive("cube");
+            for (auto& m : s3.models) if (m.model && !m.model->uploaded) m.model->upload();
+            Object* co = s3.find(cube);
+            co->t = {0, 0.75f, 0}; co->s = {1.5f, 1.5f, 1.5f}; co->matOverride = true; co->color[0] = 0.8f; co->color[1] = 0.25f; co->color[2] = 0.15f; co->roughness = 0.5f;
+            int e = s3.addEffect(FxKind::Break);
+            Object* eo = s3.find(e);
+            eo->fxTarget = cube; eo->fxStart = 5; eo->fxCount = 40; eo->fxPower = 1.6f; eo->t = {0.3f, 1.1f, 0.9f}; eo->r = {0, 3.14159f, 0};
+            shotScene(s3, "break_a", 8, {3.2f, 2.2f, 4.5f}, {0, 0.7f, 0});
+            shotScene(s3, "break_b", 14, {3.2f, 2.2f, 4.5f}, {0, 0.5f, 0});
+            shotScene(s3, "break_c", 60, {3.2f, 2.2f, 4.5f}, {0, 0.3f, 0});
+        }
+        {
+            Scene s4;
+            s4.proj.fps = 24; s4.proj.frameEnd = 80;
+            struct P { FxKind k; int var; Vec3 pos; } ps[] = {{FxKind::Lightning, 0, {-3.f, 0.02f, 0}}, {FxKind::Shockwave, 0, {-1.2f, 0.02f, 0}}, {FxKind::Aura, 0, {0.8f, 0.02f, 0}}, {FxKind::Portal, 0, {2.6f, 1.1f, 0}}, {FxKind::Slash, 0, {0.f, 1.f, 2.0f}}};
+            for (auto& q : ps) {
+                int id = s4.addEffect(q.k);
+                Object* o = s4.find(id);
+                o->t = q.pos; o->fxVariant = q.var; o->fxStart = 6; o->fxEnd = 80;
+            }
+            shotScene(s4, "vfx_a", 10, {0, 2.2f, 8.f}, {0, 1.0f, 0});
+            shotScene(s4, "vfx_b", 16, {0, 2.2f, 8.f}, {0, 1.0f, 0});
+            printf("vfx particles: %d\n", s4.particles().count());
+            {
+                Scene s5; s5.proj.fps = 24; s5.proj.frameEnd = 80;
+                int id = s5.addEffect(FxKind::Aura); Object* o = s5.find(id); o->t = {0, 0.02f, 0}; o->fxStart = 1; o->fxEnd = 80; o->fxScale = 1.5f;
+                shotScene(s5, "vfx_c", 30, {0, 1.2f, 3.5f}, {0, 1.0f, 0});
+                printf("aura particles: %d err 0x%x\n", s5.particles().count(), glGetError());
+                Scene s6; s6.proj.fps = 24; s6.proj.frameEnd = 80;
+                id = s6.addEffect(FxKind::Shockwave); o = s6.find(id); o->t = {0, 0.02f, 0}; o->fxStart = 3; o->fxEnd = 60;
+                shotScene(s6, "vfx_d", 8, {0, 3.f, 6.f}, {0, 0.f, 0});
+                Scene s7; s7.proj.fps = 24; s7.proj.frameEnd = 80;
+                id = s7.addEffect(FxKind::Lightning); o = s7.find(id); o->t = {0, 0.02f, 0}; o->fxStart = 3; o->fxEnd = 60;
+                shotScene(s7, "vfx_e", 4, {0, 4.f, 9.f}, {0, 3.f, 0});
+            }
+        }
+    }
     printf("done\n");
     return 0;
 }

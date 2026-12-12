@@ -457,6 +457,24 @@ void App::panelSimExtras(Object& o) {
 }
 
 // ============================================================ панель «Эффекты»
+void App::fxColorRow(Object& o) {
+    static const char* nm[] = {"Голубой", "Фиолетовый", "Зелёный", "Красный", "Золотой", "Белый", "Оранжевый", "Розовый"};
+    static const float col[8][3] = {{0.45f, 0.75f, 1.f}, {0.6f, 0.35f, 1.f}, {0.4f, 1.f, 0.55f}, {1.f, 0.25f, 0.2f}, {1.f, 0.82f, 0.35f}, {1.f, 1.f, 1.f}, {1.f, 0.55f, 0.15f}, {1.f, 0.4f, 0.8f}};
+    int cur = -1;
+    for (int i = 0; i < 8; i++) if (std::fabs(col[i][0] - o.fxColor[0]) + std::fabs(col[i][1] - o.fxColor[1]) + std::fabs(col[i][2] - o.fxColor[2]) < 0.02f) cur = i;
+    int id = o.id;
+    Rect b = row(42);
+    if (ui.button(b, std::string("Цвет: ") + (cur >= 0 ? nm[cur] : "свой"), 0, 13.5f)) {
+        pickList("Цвет эффекта", {nm[0], nm[1], nm[2], nm[3], nm[4], nm[5], nm[6], nm[7]}, [this, id](int k) {
+            Object* ob = scene.find(id);
+            if (!ob || k < 0 || k > 7) return;
+            beginEdit();
+            for (int c = 0; c < 3; c++) ob->fxColor[c] = col[k][c];
+            scene.resetEffects(); scene.simulateTo(curFrame()); editStarted_ = false;
+        });
+    }
+}
+
 void App::panelFx(const Rect& r) {
     float S = ui.S;
     ScrollState& sc = scrollFx_;
@@ -473,8 +491,8 @@ void App::panelFx(const Rect& r) {
         ui.label(l, "Выберите эффект в списке «Сцена» или тапом по значку в окне, чтобы настроить его: силу, время, положение.", 12.5f, theme::textDim, 1);
     } else {
         int id = o->id;
-        static const char* names[] = {"Огонь", "Дым", "Вспышка выстрела", "Взрыв", "Искры", "Кровь", "Разбитое стекло"};
-        sectionLabel(std::string(names[std::min(6, (int)o->fx)]) + " — " + o->name);
+        static const char* names[] = {"Огонь", "Дым", "Вспышка выстрела", "Взрыв", "Искры", "Кровь", "Разбитое стекло", "Разрушение", "Молния", "Ударная волна", "Аура", "Росчерк", "Портал", "Облако пыли"};
+        sectionLabel(std::string(names[std::min(13, (int)o->fx)]) + " — " + o->name);
         auto resim = [this]() { scene.resetEffects(); scene.simulateTo(curFrame()); };
         if (o->fx == FxKind::Muzzle) {
             Rect seg = row(42);
@@ -509,6 +527,85 @@ void App::panelFx(const Rect& r) {
             propSim(*o, "Сила удара", [](Object& x) -> float& { return x.fxPower; }, 0.2f, 4.f, "%.2f", 0);
             Rect hint = row(60);
             ui.label(hint, "Точка удара — положение эффекта, направление удара — ось Z (синяя). Чем сильнее удар, тем дальше летят осколки. Размер — крупность осколков: меньше значение — больше мелких.", 11, theme::textDim, 0);
+        } else if (o->fx == FxKind::Break) {
+            Rect tb = row(42);
+            const Object* tg = scene.find(o->fxTarget);
+            if (ui.button(tb, tg ? "Что ломаем: " + tg->name : "Что ломаем: не выбрано", 0, 13)) {
+                std::vector<std::string> names2;
+                std::vector<int> ids;
+                for (auto& q : scene.objects) if (q->type == ObjType::Model && !q->glass) { names2.push_back(q->name); ids.push_back(q->id); }
+                if (ids.empty()) toast("В сцене нет моделей");
+                else pickList("Какой предмет разрушить", names2, [this, id, ids](int k) {
+                    Object* ob = scene.find(id);
+                    if (!ob || k < 0 || k >= (int)ids.size()) return;
+                    beginEdit(); ob->fxTarget = ids[k]; scene.resetEffects(); scene.simulateTo(curFrame()); editStarted_ = false;
+                });
+            }
+            Rect fb = row(46);
+            if (ui.button(fb, "Найти кадр удара автоматически", 1, 13.5f)) {
+                int fr = 0; Vec3 wh, dr; float sp = 0;
+                if (!tg) toast("Сначала выберите предмет");
+                else if (scene.findImpactFrame(tg->id, fr, &wh, &dr, &sp)) {
+                    scene.pushUndo();
+                    o->fxStart = fr; o->fxEnd = std::max(o->fxEnd, fr + 12);
+                    o->fxPower = clampf(sp / 6.f, 0.3f, 3.5f);
+                    Vec3 z = normalize(dr), x = cross(Vec3(0, 1, 0), z);
+                    if (length(x) < 1e-3f) x = Vec3(1, 0, 0);
+                    x = normalize(x);
+                    Vec3 y = cross(z, x);
+                    Mat4 W;
+                    W.m[0] = x.x; W.m[1] = x.y; W.m[2] = x.z; W.m[4] = y.x; W.m[5] = y.y; W.m[6] = y.z; W.m[8] = z.x; W.m[9] = z.y; W.m[10] = z.z;
+                    W.m[12] = wh.x; W.m[13] = wh.y; W.m[14] = wh.z;
+                    scene.setWorld(id, W);
+                    scene.resetEffects(); scene.simulateTo(curFrame());
+                    autoSaveDirty_ = true;
+                    char b[96]; std::snprintf(b, sizeof b, "Удар на кадре %d, скорость %.1f м/с", fr, sp);
+                    toast(b);
+                } else toast("Удара не найдено: предмет не падает и в него ничего не врезается");
+            }
+            {
+                float cnt = (float)o->fxCount;
+                Rect l2 = row(38);
+                auto ap = [this, id](float nv) { Object* ob = scene.find(id); if (!ob) return; beginEdit(); ob->fxCount = std::max(2, std::min(400, (int)std::lround(nv))); scene.resetEffects(); scene.simulateTo(curFrame()); };
+                if (slide(l2, "Число кусков", cnt, 2, 150, "%.0f", 0.1f, ap)) ap(cnt);
+            }
+            propSim(*o, "Сила удара", [](Object& x) -> float& { return x.fxPower; }, 0.2f, 4.f, "%.2f", 0);
+            propSim(*o, "У удара куски мельче", [](Object& x) -> float& { return x.fxFocus; }, 0.f, 1.f, "%.2f", 0);
+            propSim(*o, "Упругость кусков", [](Object& x) -> float& { return x.fxBounce; }, 0.f, 0.8f, "%.2f", 0);
+            propSim(*o, "Трение кусков", [](Object& x) -> float& { return x.fxFriction; }, 0.f, 1.2f, "%.2f", 0);
+            Rect hint = row(78);
+            ui.label(hint, "На кадре начала предмет раскалывается на куски по текущей позе и цвету модели; куски падают по физике и лежат на полу. Точка удара — положение эффекта, направление — ось Z (синяя). Куски — оболочки без заполнения; друг с другом не сталкиваются, только с полом.", 11, theme::textDim, 0);
+        } else if (o->fx == FxKind::Lightning) {
+            Rect seg = row(42);
+            int k = ui.segmented(seg, {"С неба в точку", "Дуга по оси Z"}, o->fxVariant);
+            if (k >= 0 && k != o->fxVariant) { beginEdit(); o->fxVariant = k; resim(); editStarted_ = false; }
+            propSim(*o, "Яркость и толщина", [](Object& x) -> float& { return x.fxPower; }, 0.3f, 3.5f, "%.2f", 0);
+            float rate = (float)o->fxRate;
+            Rect l2 = row(38);
+            auto ap = [this, id](float nv) { Object* ob = scene.find(id); if (!ob) return; beginEdit(); ob->fxRate = std::max(0, (int)std::lround(nv)); scene.resetEffects(); scene.simulateTo(curFrame()); };
+            if (slide(l2, "Повтор: каждые N кадров (0 — один удар)", rate, 0, 24, "%.0f", 0.05f, ap)) ap(rate);
+            fxColorRow(*o);
+        } else if (o->fx == FxKind::Shockwave) {
+            propSim(*o, "Сила волны", [](Object& x) -> float& { return x.fxPower; }, 0.3f, 4.f, "%.2f", 0);
+            fxColorRow(*o);
+        } else if (o->fx == FxKind::Aura) {
+            Rect seg = row(42);
+            int k = ui.segmented(seg, {"Аура", "Исцеление", "Заряд"}, o->fxVariant);
+            if (k >= 0 && k != o->fxVariant) { beginEdit(); o->fxVariant = k; resim(); editStarted_ = false; }
+            fxColorRow(*o);
+        } else if (o->fx == FxKind::Slash) {
+            Rect seg = row(42);
+            int k = ui.segmented(seg, {"Горизонталь", "Вертикаль", "Наискось"}, o->fxVariant);
+            if (k >= 0 && k != o->fxVariant) { beginEdit(); o->fxVariant = k; resim(); editStarted_ = false; }
+            fxColorRow(*o);
+            Rect hint = row(40);
+            ui.label(hint, "Дуга замаха рисуется за 5 кадров от кадра начала вокруг точки эффекта; ось X — начало дуги, ось Z — куда уходит удар.", 11, theme::textDim, 0);
+        } else if (o->fx == FxKind::Portal) {
+            fxColorRow(*o);
+            Rect hint = row(40);
+            ui.label(hint, "Кольцо стоит в плоскости осей X и Y эффекта; поверните эффект, чтобы повернуть портал.", 11, theme::textDim, 0);
+        } else if (o->fx == FxKind::Dust) {
+            propSim(*o, "Сила облака", [](Object& x) -> float& { return x.fxPower; }, 0.3f, 4.f, "%.2f", 0);
         } else if (o->fx == FxKind::Blood) {
             Rect seg = row(42);
             int k = ui.segmented(seg, {"Брызги", "Течёт"}, o->fxVariant);
@@ -535,7 +632,7 @@ void App::panelFx(const Rect& r) {
             Rect hint = row(48);
             ui.label(hint, "Точка берётся с поверхности сетки в текущей позе, направление — по нормали наружу (как струя из раны). Потом можно подвинуть эффект гизмо или изменить кадр начала.", 11, theme::textDim, 0);
         }
-        propSim(*o, "Размер", [](Object& x) -> float& { return x.fxScale; }, 0.1f, 6.f, "%.2f", 0);
+        if (o->fx != FxKind::Break) propSim(*o, "Размер", [](Object& x) -> float& { return x.fxScale; }, 0.1f, 6.f, "%.2f", 0);
         sectionLabel("Время");
         {
             float st = (float)o->fxStart, en = (float)o->fxEnd;

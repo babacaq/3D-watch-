@@ -23,6 +23,9 @@ static Icon typeIcon(const Object& o) {
                 case FxKind::Explosion: return Icon::Flame;
                 case FxKind::Blood: return Icon::Drop;
                 case FxKind::Glass: return Icon::Glass;
+                case FxKind::Break: return Icon::Cube;
+                case FxKind::Lightning: return Icon::Bolt;
+                case FxKind::Dust: return Icon::Smoke;
                 default: return Icon::Sparks;
             }
     }
@@ -164,7 +167,7 @@ void App::openMainMenu() {
     pickList("PrismLab", {"Новый проект", "Импортировать модель…", "Открыть проект из файла…", "Настройки и темы…", "О PrismLab"},
              [this](int i) {
                  switch (i) {
-                     case 0: newProject(); break;
+                     case 0: openNewProject(); break;
                      case 1: if (plat.importModels) { newProject(); plat.importModels(); } else toast("Импорт недоступен"); break;
                      case 2: openProjectFilePicker(); break;
                      case 3: openSettings(); break;
@@ -183,9 +186,11 @@ void App::openAddMenu() { openLibrary(); }
 
 void App::addFxMenu() {
     pickList("Добавить эффект",
-             {"Огонь", "Дым", "Искры", "Выстрел: пистолет", "Выстрел: дробовик", "Выстрел: автомат (очередь)", "Взрыв", "Кровь: брызги", "Кровь: течёт", "Разбить стекло"},
-             [this](int k) { addItem(9 + k); },
-             {Icon::Flame, Icon::Smoke, Icon::Sparks, Icon::Bolt, Icon::Bolt, Icon::Bolt, Icon::Flame, Icon::Drop, Icon::Drop, Icon::Glass});
+             {"Огонь", "Дым", "Искры", "Выстрел: пистолет", "Выстрел: дробовик", "Выстрел: автомат (очередь)", "Взрыв", "Кровь: брызги", "Кровь: течёт", "Разбить стекло",
+              "Разрушение предмета", "Молния с неба", "Электрическая дуга", "Ударная волна", "Магическая аура", "Исцеление", "Заряд энергии", "Росчерк оружия", "Портал", "Облако пыли"},
+             [this](int k) { addItem(k < 10 ? 9 + k : 25 + (k - 10)); },
+             {Icon::Flame, Icon::Smoke, Icon::Sparks, Icon::Bolt, Icon::Bolt, Icon::Bolt, Icon::Flame, Icon::Drop, Icon::Drop, Icon::Glass,
+              Icon::Cube, Icon::Bolt, Icon::Bolt, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Smoke});
 }
 
 void App::addItem(int i) {
@@ -230,12 +235,19 @@ void App::addItem(int i) {
         case 22: id = scene.addVideoScreen(false); break;
         case 23: id = scene.addPrimitive("r6"); break;
         case 24: id = scene.addText("Текст", 0xFFFFFF); break;
+        case 25: id = scene.addEffect(FxKind::Break); break;
+        case 26: case 27: { id = scene.addEffect(FxKind::Lightning); if (Object* e = scene.find(id)) e->fxVariant = i - 26; break; }
+        case 28: id = scene.addEffect(FxKind::Shockwave); break;
+        case 29: case 30: case 31: { id = scene.addEffect(FxKind::Aura); if (Object* e = scene.find(id)) { e->fxVariant = i - 29; if (i == 30) { e->fxColor[0] = 0.4f; e->fxColor[1] = 1.f; e->fxColor[2] = 0.55f; } if (i == 31) { e->fxColor[0] = 1.f; e->fxColor[1] = 0.82f; e->fxColor[2] = 0.35f; } } break; }
+        case 32: id = scene.addEffect(FxKind::Slash); break;
+        case 33: id = scene.addEffect(FxKind::Portal); break;
+        case 34: id = scene.addEffect(FxKind::Dust); break;
     }
     uploadPending();
     if (id >= 0) {
         // новые объекты появляются в точке, на которую смотрит камера вида
         Object* o = scene.find(id);
-        if (o && i != 8 && i != 6 && i != 18) {
+        if (o && i != 8 && i != 6 && i != 18 && i != 25) {
             Vec3 t, r, s;
             scene.localTRS(*o, t, r, s);
             if (o->type == ObjType::Model || o->type == ObjType::Effect || o->type == ObjType::Light) {
@@ -450,6 +462,7 @@ void App::drawViewportOverlay() {
     if (side(Icon::Layers, false)) viewPresetMenu();
     if (side(Icon::Search, false)) openSearch();
     drawQuickBar();
+    drawMultiChip();
     const Object* sel = scene.find(scene.selected);
     if (sel && sel->type == ObjType::Camera) {
         float w = 150 * S;
@@ -927,6 +940,11 @@ void App::drawTimeline() {
         for (auto& k : sel->bloodKeys) br.fr.push_back(k.frame);
         rows.push_back(br);
     }
+    if (sel && sel->type == ObjType::Camera && !sel->fovKeys.empty()) {
+        TLRow fr; fr.kind = 11; fr.name = "Угол обзора";
+        for (auto& k : sel->fovKeys) fr.fr.push_back(k.frame);
+        rows.push_back(fr);
+    }
     if (sel && sel->type == ObjType::Model && !sel->texKeys.empty()) {
         TLRow xr; xr.kind = 8; xr.name = "Текстура";
         for (auto& k : sel->texKeys) xr.fr.push_back(k.frame);
@@ -1293,6 +1311,11 @@ void App::mainMenu() {
              {Icon::Search, Icon::Plus, Icon::Layers, Icon::Palette, Icon::Image, Icon::Ball, Icon::Film, Icon::Gear, Icon::Home});
 }
 
+void App::openNewProject() {
+    modal_ = Modal();
+    modal_.kind = Modal::NewProject;
+}
+
 void App::goTo(Tab t, const std::string& anchor) {
     const auto& cats = categories();
     int bc = -1, bs = -1;
@@ -1452,24 +1475,31 @@ void App::panelScene(const Rect& r) {
     Rect hdr = row(40);
     Object* sel = scene.find(scene.selected);
     if (ui.button(cell(hdr, 0, 4), "Добавить", 1, 13)) openAddMenu();
-    if (ui.button(cell(hdr, 1, 4), "Копия", 0, 13) && sel) { scene.pushUndo(); scene.duplicate(sel->id); scene.resetEffects(); scene.simulateTo(curFrame()); }
+    if (ui.button(cell(hdr, 1, 4), "Копия", 0, 13) && sel) duplicateSelection();
     if (ui.button(cell(hdr, 2, 4), "Имя", 0, 13) && sel) {
         int id = sel->id;
         editText("Имя объекта", sel->name, [this, id](const std::string& s) { scene.pushUndo(); scene.rename(id, s); });
     }
-    if (ui.button(cell(hdr, 3, 4), "Удалить", 2, 13) && sel) {
-        int id = sel->id;
-        confirm("Удалить объект", "«" + sel->name + "» будет удалён.", [this, id]() { scene.pushUndo(); scene.remove(id); scene.resetEffects(); scene.simulateTo(curFrame()); }, "Удалить");
+    if (ui.button(cell(hdr, 3, 4), "Удалить", 2, 13) && sel) deleteSelection();
+    {
+        Rect mr = row(40);
+        if (ui.button(cell(mr, 0, 3, 4), multiMode_ ? "Несколько: ВКЛ ✓" : "Выбрать несколько", multiMode_ ? 1 : 0, 12.5f)) setMultiMode(!multiMode_);
+        if (ui.button(cell(mr, 1, 3, 4), "Выбрать все", 0, 12.5f)) selectAllObjects();
+        if (ui.button(cell(mr, 2, 3, 4), "Снять выбор", 0, 12.5f)) { scene.selected = -1; scene.multi.clear(); }
+        if (scene.selection().size() > 1) {
+            Rect ir = row(24);
+            ui.label(ir, "Выбрано: " + std::to_string(scene.selection().size()) + ". Гизмо двигает и вращает всех вместе; копия и удаление применяются ко всем.", 11, theme::textDim, 0);
+        }
     }
     int cf = curFrame();
     for (auto& op : scene.objects) {
         Object& o = *op;
         Rect rr = row(46);
         bool tap = false;
-        ui.listRow(rr, o.id == scene.selected, &tap);
-        if (tap) scene.selected = o.id;
+        ui.listRow(rr, scene.isSel(o.id), &tap);
+        if (tap) { if (multiMode_) toggleSelect(o.id); else { scene.selected = o.id; scene.multi.clear(); } }
         Col ic = o.visible ? theme::text : theme::textDim;
-        ui.g.icon(typeIcon(o), Rect(rr.x + 8 * S, rr.y + 10 * S, 26 * S, 26 * S), o.id == scene.selected ? theme::accent2 : ic);
+        ui.g.icon(typeIcon(o), Rect(rr.x + 8 * S, rr.y + 10 * S, 26 * S, 26 * S), scene.isSel(o.id) ? theme::accent2 : ic);
         float tx = rr.x + 44 * S, fs = 14 * S;
         std::string sub;
         if (const ParentKey* pk = scene.activeParent(o, (float)cf)) {
@@ -1650,7 +1680,65 @@ void App::panelObject(const Rect& r) {
             }
         } else if (o->type == ObjType::Camera) {
             sectionLabel("Камера");
-            propF(*o, "Угол обзора", [](Object& x) -> float& { return x.fovDeg; }, 10.f, 120.f, "%.0f°", 0);
+            const int cf = curFrame();
+            {   // угол обзора: ползунок меняет значение; если есть ключи - ключ на этом кадре
+                const bool keyed = !o->fovKeys.empty();
+                char lab[80];
+                std::snprintf(lab, sizeof lab, keyed ? "Угол обзора на кадре %d: %.0f°" : "Угол обзора: %.0f°", cf, o->fovNow);
+                Rect sr = row(38);
+                float v = o->fovNow;
+                auto ap = [this, id, cf](float nv) {
+                    Object* ob = scene.find(id);
+                    if (!ob) return;
+                    beginEdit();
+                    nv = clampf(nv, 8.f, 140.f);
+                    ob->fovDeg = nv;
+                    if (!ob->fovKeys.empty()) {
+                        bool found = false;
+                        for (auto& k : ob->fovKeys) if (k.frame == cf) { k.v = nv; found = true; }
+                        if (!found) { ScalarKey k; k.frame = cf; k.v = nv; ob->fovKeys.push_back(k); std::sort(ob->fovKeys.begin(), ob->fovKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+                    }
+                    scene.evalCameras((float)cf);
+                };
+                if (slide(sr, lab, v, 8.f, 140.f, "", 100.f / std::max(1.f, sr.w / S), ap)) ap(v);
+                Rect pr = row(36);
+                static const float presets[4] = {75.f, 40.f, 25.f, 12.f};
+                static const char* pn[4] = {"Широкий", "Обычный", "Портрет", "Телефото"};
+                for (int i = 0; i < 4; i++) if (ui.button(cell(pr, i, 4, 4), pn[i], 0, 11.5f)) ap(presets[i]);
+                Rect kr = row(42);
+                bool has = false;
+                for (auto& k : o->fovKeys) if (k.frame == cf) has = true;
+                if (ui.button(cell(kr, 0, 2, 4), has ? "Обновить ключ (кадр " + std::to_string(cf) + ")" : "Ключ угла (кадр " + std::to_string(cf) + ")", 1, 12.5f)) {
+                    beginEdit();
+                    bool found = false;
+                    for (auto& k : o->fovKeys) if (k.frame == cf) { k.v = o->fovNow; found = true; }
+                    if (!found) { ScalarKey k; k.frame = cf; k.v = o->fovNow; o->fovKeys.push_back(k); std::sort(o->fovKeys.begin(), o->fovKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+                    scene.evalCameras((float)cf);
+                    toast("Ключ угла обзора на кадре " + std::to_string(cf));
+                }
+                if (ui.button(cell(kr, 1, 2, 4), has ? "Убрать ключ здесь" : (keyed ? "Убрать все ключи" : "Нет ключей"), 0, 12.5f)) {
+                    beginEdit();
+                    if (has) o->fovKeys.erase(std::remove_if(o->fovKeys.begin(), o->fovKeys.end(), [cf](const ScalarKey& k) { return k.frame == cf; }), o->fovKeys.end());
+                    else o->fovKeys.clear();
+                    scene.evalCameras((float)cf);
+                }
+                Rect hint = row(44);
+                ui.label(hint, "Зум по ключам: поставьте ключ в начале с одним углом и в конце с другим - камера плавно наезжает или отъезжает без движения.", 11, theme::textDim, 0);
+            }
+            propF(*o, "Тряска камеры", [](Object& x) -> float& { return x.shake; }, 0.f, 1.f, "%.2f", 0);
+            if (o->shake > 0.f) propF(*o, "Скорость тряски", [](Object& x) -> float& { return x.shakeSpeed; }, 0.2f, 4.f, "%.1f", 0);
+            {
+                const Object* lk = scene.find(o->lookAtId);
+                Rect lr = row(40);
+                if (ui.button(lr, std::string("Смотреть на: ") + (lk ? lk->name : std::string("нет (камера свободна)")), 0, 12.5f)) {
+                    std::vector<std::string> items = {"Нет (камера свободна)"};
+                    std::vector<int> ids = {-1};
+                    for (auto& op2 : scene.objects) if (op2->id != id && op2->type != ObjType::Camera) { items.push_back(op2->name); ids.push_back(op2->id); }
+                    pickList("Камера следит за", items, [this, id, ids](int i) {
+                        if (Object* ob = scene.find(id)) { beginEdit(); ob->lookAtId = ids[(size_t)i]; scene.evalCameras((float)curFrame()); }
+                    });
+                }
+            }
             Rect b1 = row(40);
             if (ui.button(cell(b1, 0, 2), "Камера = вид", 0, 13)) alignCameraToView();
             if (ui.button(cell(b1, 1, 2), o->id == scene.activeCamera ? "Активная ✓" : "Сделать активной", o->id == scene.activeCamera ? 0 : 1, 13)) { scene.pushUndo(); scene.activeCamera = id; }
@@ -1963,8 +2051,8 @@ void App::panelRender(const Rect& r) {
     {
         Rect gb = row(44);
         if (ui.button(gb, "Анимация скелета GLB (Godot 4)", 0, 14)) skeletalExportMenu();
-        Rect gh = row(34);
-        ui.label(gh, "Запекает движение костей по кадрам: клип, ключи, рэгдолл. Файл появится в «Загрузки/PrismLab». Ткань в GLB не попадает.", 11, theme::textDim, 0);
+        Rect gh = row(62);
+        ui.label(gh, "Запекает движение костей по кадрам: клип, ключи, рэгдолл. Предметы в руках уходят в файл (брошенные - в мировых координатах), можно экспортировать сразу всех персонажей сцены. Файл появится в «Загрузки/PrismLab». Ткань в GLB не попадает.", 11, theme::textDim, 0);
     }
     {
         sectionLabel("Формат кадра и видео");
@@ -2346,6 +2434,56 @@ void App::drawModal() {
             if (modal_.kind != Modal::Text) return;  // выбрали функцию - поиск закрылся
         }
         drawKeyboard();
+        return;
+    }
+    if (modal_.kind == Modal::NewProject) {
+        const int fpsV[3] = {24, 30, 60};
+        const int durV[4] = {5, 10, 30, 60};
+        const int resV[2] = {720, 1080};
+        const float k = std::min(1.f, (H_ - 16.f * S) / (470.f * S));  // в альбомной ориентации всё ужимается, чтобы кнопки были видны
+        const float Sk = S * k;
+        float ch = 470 * Sk;
+        Rect card((W_ - cw) * 0.5f, std::max(8.f * S, (H_ - ch) * 0.5f), cw, ch);
+        g.rect(card, theme::panel, 18 * Sk);
+        g.stroke(card, theme::line, 18 * Sk, 1.5f * Sk);
+        ui.zone(card);
+        float y = card.y + 10 * Sk;
+        float x = card.x + 16 * Sk, w = card.w - 32 * Sk;
+        ui.label(Rect(x, y, w, 36 * Sk), "Новый проект", 18, theme::text, 0);
+        y += 40 * Sk;
+        auto sect = [&](const char* t) { ui.label(Rect(x, y, w, 22 * Sk), t, 12, theme::textDim, 0); y += 24 * Sk; };
+        sect("Кадров в секунду (FPS)");
+        { int r = ui.segmented(Rect(x, y, w, 40 * Sk), {"24 кино", "30", "60 плавно"}, npFps_); if (r >= 0) npFps_ = r; y += 48 * Sk; }
+        sect("Формат кадра: 9:16 вертикальный, 16:9 горизонтальный, 1:1 квадрат");
+        { int r = ui.segmented(Rect(x, y, w, 40 * Sk), {"9:16", "16:9", "1:1"}, npFormat_); if (r >= 0) npFormat_ = r; y += 48 * Sk; }
+        sect("Размер кадра");
+        { int r = ui.segmented(Rect(x, y, w, 40 * Sk), {"HD 720", "Full HD 1080"}, npRes_); if (r >= 0) npRes_ = r; y += 48 * Sk; }
+        sect("Длительность");
+        { int r = ui.segmented(Rect(x, y, w, 40 * Sk), {"5 с", "10 с", "30 с", "60 с"}, npDur_); if (r >= 0) npDur_ = r; y += 48 * Sk; }
+        {
+            int fps = fpsV[npFps_], res = resV[npRes_];
+            int ew = npFormat_ == 0 ? res : (npFormat_ == 1 ? (int)(res * 16 / 9.f) : res), eh = npFormat_ == 0 ? (int)(res * 16 / 9.f) : res;
+            ew &= ~1; eh &= ~1;
+            char b[160];
+            std::snprintf(b, sizeof b, "Всего %d кадров, кадр %dx%d. Всё можно поменять позже в «Рендер».", fps * durV[npDur_], ew, eh);
+            ui.label(Rect(x, y, w, 40 * Sk), b, 11.5f, theme::textDim, 0);
+        }
+        Rect br(x, card.b() - 58 * Sk, w, 46 * Sk);
+        if (ui.button(cell(br, 0, 2, 8), "Отмена", 0, 15)) modal_ = Modal();
+        else if (ui.button(cell(br, 1, 2, 8), "Создать", 1, 15)) {
+            modal_ = Modal();
+            int fps = fpsV[npFps_], res = resV[npRes_];
+            int ew = npFormat_ == 0 ? res : (npFormat_ == 1 ? (int)(res * 16 / 9.f) : res), eh = npFormat_ == 0 ? (int)(res * 16 / 9.f) : res;
+            newProject();
+            scene.proj.fps = fps;
+            scene.proj.frameStart = 1;
+            scene.proj.frameEnd = fps * durV[npDur_];
+            scene.render.exportW = ew & ~1; scene.render.exportH = eh & ~1;
+            scene.evaluate(1.f);
+            home_ = false;
+            if (!plat.dataDir.empty() && !scene.name.empty()) saveProjectAs(scene.name, true);
+        }
+        if (dimTap) modal_ = Modal();
         return;
     }
     if (modal_.kind == Modal::Keypad) {

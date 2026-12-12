@@ -498,6 +498,7 @@ void App::frame(double now) {
     }
     advancePlayback(dt_);
     audioTick();
+    syncMulti();
     if (!playing_ && exp_.kind == Export::None && scene.frame() != (float)(int)std::lround(frameF_)) scene.evaluate((float)(int)std::lround(frameF_));
 
     renderViewport();
@@ -622,6 +623,68 @@ void App::updateCameraMotion() {
     }
 }
 
+void App::setMultiMode(bool on) {
+    multiMode_ = on;
+    if (on) { multiPrimary_ = scene.selected; toast("Выбор нескольких: касайтесь объектов, чтобы добавлять и убирать их"); }
+}
+
+void App::toggleSelect(int id) {
+    if (!scene.find(id)) return;
+    selBone_ = -1;
+    std::vector<int> cur = scene.selection();
+    auto it = std::find(cur.begin(), cur.end(), id);
+    if (it != cur.end()) cur.erase(it);
+    else cur.push_back(id);
+    if (cur.empty()) { scene.selected = -1; scene.multi.clear(); multiPrimary_ = -1; return; }
+    // основным становится последний добавленный (к нему привязана панель свойств)
+    scene.selected = (it == cur.end() || cur.empty()) ? id : cur.front();
+    if (it == cur.end()) scene.selected = id;
+    scene.multi.assign(cur.begin(), cur.end());
+    scene.multi.erase(std::remove(scene.multi.begin(), scene.multi.end(), scene.selected), scene.multi.end());
+    multiPrimary_ = scene.selected;
+}
+
+void App::selectAllObjects() {
+    scene.multi.clear();
+    for (auto& op : scene.objects) if (op->visible && op->id != scene.selected) scene.multi.push_back(op->id);
+    if (scene.selected < 0 && !scene.multi.empty()) { scene.selected = scene.multi.back(); scene.multi.pop_back(); }
+    multiPrimary_ = scene.selected;
+}
+
+void App::syncMulti() {
+    if (scene.multi.empty()) return;
+    if (scene.selected != multiPrimary_ && !multiMode_) scene.multi.clear();
+    scene.multi.erase(std::remove_if(scene.multi.begin(), scene.multi.end(), [this](int id) { return !scene.find(id); }), scene.multi.end());
+}
+
+void App::duplicateSelection() {
+    std::vector<int> ids = scene.selection();
+    if (ids.empty()) return;
+    scene.pushUndo();
+    std::vector<int> copies;
+    for (int id : ids) { int c = scene.duplicate(id); if (c >= 0) copies.push_back(c); }
+    if (!copies.empty()) {
+        scene.selected = copies.back();
+        scene.multi.assign(copies.begin(), copies.end() - 1);
+        multiPrimary_ = scene.selected;
+    }
+    scene.resetEffects();
+    scene.simulateTo(curFrame());
+}
+
+void App::deleteSelection() {
+    std::vector<int> ids = scene.selection();
+    if (ids.empty()) return;
+    std::string what = ids.size() == 1 ? "«" + scene.find(ids[0])->name + "» будет удалён." : "Будет удалено объектов: " + std::to_string(ids.size()) + ".";
+    confirm("Удалить выделенное", what, [this, ids]() {
+        scene.pushUndo();
+        for (int id : ids) scene.remove(id);
+        scene.multi.clear();
+        scene.resetEffects();
+        scene.simulateTo(curFrame());
+    }, "Удалить");
+}
+
 void App::alignCameraToView() {
     Object* c = scene.find(scene.selected);
     if (!c || c->type != ObjType::Camera) return;
@@ -673,8 +736,13 @@ void App::pickAt(float x, float y) {
         if (d < bestD) { bestD = d; best = o.id; }
     }
     int sel = best >= 0 ? best : mid;
+    if (multiMode_) {   // режим «несколько»: касание по объекту добавляет или убирает его; по пустому месту выделение не трогаем
+        if (sel >= 0) toggleSelect(sel);
+        return;
+    }
     if (sel != scene.selected) selBone_ = -1;
     scene.selected = sel;
+    scene.multi.clear();
     if (sel >= 0 && tab_ == Tab::None) {}
 }
 
@@ -706,7 +774,7 @@ void App::gizmoGeometry(Vec3& origin, float& L, Vec3 axes[3]) const {
     float pxPerUnit = viewRect_.h / (2.f * depth * std::tan(fov_ * kPi / 360.f));
     if (camView_) {
         const Object* c = scene.find(scene.activeCamera);
-        if (c) pxPerUnit = viewRect_.h / (2.f * depth * std::tan(c->fovDeg * kPi / 360.f));
+        if (c) pxPerUnit = viewRect_.h / (2.f * depth * std::tan(c->fovNow * kPi / 360.f));
     }
     L = ui.dp(88) / std::max(1e-3f, pxPerUnit);
 }
@@ -819,6 +887,18 @@ int App::gizmoHit(float x, float y) {
     return hitId;
 }
 
+// Группа: остальные выделенные получают то же смещение/поворот, что и основной объект (из W0 в W).
+void App::applyGroupDelta(int primary, const Mat4& W, const Mat4& W0) {
+    if (scene.multi.empty()) return;
+    if (!gOthersInit_) {
+        gOthers0_.clear();
+        for (int id : scene.multi) if (const Object* ob = scene.find(id)) gOthers0_[id] = ob->world;
+        gOthersInit_ = true;
+    }
+    Mat4 D = W * inverse(W0);
+    for (auto& kv : gOthers0_) if (scene.find(kv.first) && kv.first != primary) scene.setWorld(kv.first, D * kv.second);
+}
+
 void App::gizmoDrag(float x, float y) {
     Object* o = scene.find(scene.selected);
     if (!o || gizmoActive_ < 0) return;
@@ -899,6 +979,7 @@ void App::gizmoDrag(float x, float y) {
         return;
     }
     scene.setWorld(o->id, W);
+    if (!scene.multi.empty() && (gm != 2 || gizmoActive_ >= 3)) applyGroupDelta(o->id, W, gW0_);
     scene.resetEffects();
 }
 
@@ -1095,10 +1176,11 @@ void App::viewportGestures() {
         if (gest_ == Gest::Gizmo || gest_ == Gest::Bone) { scene.simulateTo((int)std::lround(frameF_)); }
         gest_ = Gest::None;
         gizmoActive_ = -1;
+        gOthersInit_ = false;
         gTrackPending_ = false;
         editStarted_ = false;
     }
-    if (!ui.pointerDown() && !ui.releasedNow()) { gest_ = Gest::None; gizmoActive_ = -1; }
+    if (!ui.pointerDown() && !ui.releasedNow()) { gest_ = Gest::None; gizmoActive_ = -1; gOthersInit_ = false; }
     if (!ui.blocked) drawGizmo();
 }
 
@@ -1116,30 +1198,66 @@ static std::string safeName(std::string s) {
 }
 
 void App::skeletalExportMenu() {
+    std::vector<int> chars;
+    for (auto& op : scene.objects) if (op->type == ObjType::Model && scene.boneCount(*op) >= 2) chars.push_back(op->id);
     const Object* o = scene.find(scene.selected);
-    if (!o || o->type != ObjType::Model || scene.boneCount(*o) < 2) { toast("Выберите модель со скелетом"); return; }
-    pickList("Экспорт анимации скелета (GLB)",
-             {"Модель + скелет + анимация", "То же, но на месте (без движения по сцене)", "Только скелет и анимация (без сетки)"},
-             [this](int i) { exportSkeletalAnimation(i); }, {Icon::Rig, Icon::Rig, Icon::Bone});
+    const bool selOk = o && o->type == ObjType::Model && scene.boneCount(*o) >= 2;
+    if (chars.empty()) { toast("В сцене нет модели со скелетом"); return; }
+    std::vector<std::string> items;
+    std::vector<Icon> icons;
+    std::vector<int> modes;
+    if (selOk) {
+        items.push_back("«" + o->name + "»: модель + скелет + анимация"); icons.push_back(Icon::Rig); modes.push_back(0);
+        items.push_back("«" + o->name + "»: на месте (без движения по сцене)"); icons.push_back(Icon::Rig); modes.push_back(1);
+        items.push_back("«" + o->name + "»: только скелет и анимация"); icons.push_back(Icon::Bone); modes.push_back(2);
+    }
+    if (chars.size() >= 2 || !selOk) {
+        items.push_back("Все персонажи (" + std::to_string(chars.size()) + ") в одном GLB: сцена с дракой"); icons.push_back(Icon::Layers); modes.push_back(3);
+        items.push_back("Все персонажи отдельными файлами"); icons.push_back(Icon::Save); modes.push_back(4);
+    }
+    pickList("Экспорт анимации скелета (GLB для Godot)", items, [this, modes](int i) { exportSkeletalAnimation(modes[(size_t)i]); }, icons);
 }
 
 // Запекает позы всех костей по кадрам (клип, ключи костей, рэгдолл) и сохраняет GLB для Godot 4, Unity, Unreal, Blender.
+// mode: 0 - выбранный с движением по сцене, 1 - на месте, 2 - без сетки, 3 - все персонажи в одном файле, 4 - все персонажи отдельными файлами.
 void App::exportSkeletalAnimation(int mode) {
-    const Object* o = scene.find(scene.selected);
-    if (!o || o->type != ObjType::Model || scene.boneCount(*o) < 2) { toast("Выберите модель со скелетом"); return; }
     if (!plat.saveFile) { toast("Сохранение файлов недоступно на этом устройстве"); return; }
     GlbOptions op;
     op.f0 = scene.proj.frameStart; op.f1 = scene.proj.frameEnd; op.fps = scene.proj.fps;
+    std::string err;
+    auto finish = [this]() {
+        scene.resetEffects();
+        scene.evaluate((float)frameF_);
+        scene.simulateTo(curFrame());
+    };
+    if (mode >= 3) {
+        std::vector<int> chars;
+        for (auto& o2 : scene.objects) if (o2->type == ObjType::Model && scene.boneCount(*o2) >= 2) chars.push_back(o2->id);
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+        bool ok = exportCharactersGlb(scene, chars, op, mode == 4, files, err);
+        finish();
+        if (!ok) { toast("Не удалось экспортировать: " + err); return; }
+        int saved = 0;
+        size_t kb = 0;
+        std::string stampStr = stamp(), last;
+        for (auto& f : files) {
+            std::string file = safeName(f.first) + "_" + stampStr + ".glb";
+            if (plat.saveFile(file, f.second, "model/gltf-binary")) { saved++; kb += f.second.size() / 1024; last = file; }
+        }
+        if (saved == (int)files.size()) toast(saved == 1 ? "Сохранено: Загрузки/PrismLab/" + last + " (" + std::to_string(kb) + " КБ, " + std::to_string(chars.size()) + " персонажей)"
+                                                          : "Сохранено файлов: " + std::to_string(saved) + " в Загрузки/PrismLab (" + std::to_string(kb) + " КБ)");
+        else toast("Не удалось сохранить файл");
+        return;
+    }
+    const Object* o = scene.find(scene.selected);
+    if (!o || o->type != ObjType::Model || scene.boneCount(*o) < 2) { toast("Выберите модель со скелетом"); return; }
     op.mesh = mode != 2; op.rootMotion = mode == 0;
     op.animName = safeName(o->name);
     std::string nm = safeName(o->name);
     std::vector<uint8_t> glb;
-    std::string err;
     int id = o->id;
     if (!exportSkeletalGlb(scene, id, op, glb, err)) { toast("Не удалось экспортировать: " + err); return; }
-    scene.resetEffects();
-    scene.evaluate((float)frameF_);
-    scene.simulateTo(curFrame());
+    finish();
     std::string file = nm + "_" + stamp() + ".glb";
     if (plat.saveFile(file, glb, "model/gltf-binary")) toast("Сохранено: Загрузки/PrismLab/" + file + " (" + std::to_string(glb.size() / 1024) + " КБ)");
     else toast("Не удалось сохранить файл");

@@ -3,11 +3,13 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "audio.h"
+#include "fracture.h"
 #include "animator.h"
 #include "math3d.h"
 #include "model.h"
@@ -21,8 +23,8 @@ struct Json;
 
 enum class ObjType { Model = 0, Light = 1, Camera = 2, Effect = 3 };
 enum class LightKind { Sun = 0, Point = 1, Spot = 2 };
-enum class FxKind { Fire = 0, Smoke = 1, Muzzle = 2, Explosion = 3, Sparks = 4, Blood = 5, Glass = 6 };
-constexpr int kFxKinds = 7;
+enum class FxKind { Fire = 0, Smoke = 1, Muzzle = 2, Explosion = 3, Sparks = 4, Blood = 5, Glass = 6, Break = 7, Lightning = 8, Shockwave = 9, Aura = 10, Slash = 11, Portal = 12, Dust = 13 };
+constexpr int kFxKinds = 14;
 // Вспышка выстрела: 0 пистолет, 1 дробовик, 2 автомат. Кровь: 0 брызги (удар), 1 течёт (рана).
 constexpr int kMuzzleVariants = 3;
 
@@ -203,6 +205,11 @@ struct Object {
 
     // Camera
     float fovDeg = 40.f;
+    std::vector<ScalarKey> fovKeys;   // угол обзора по ключам (наезд/отъезд зумом)
+    float fovNow = 40.f;              // значение на текущем кадре (вычисляется)
+    int lookAtId = -1;                // камера всегда смотрит на этот объект (-1 - нет)
+    float shake = 0.f;                // тряска камеры 0..1 (кадры, взрывы, бег с рук)
+    float shakeSpeed = 1.f;           // скорость тряски
 
     // Effect
     FxKind fx = FxKind::Fire;
@@ -212,7 +219,11 @@ struct Object {
     int fxVariant = 0;    // вспышка: пистолет/дробовик/автомат; кровь: брызги/течёт
     float fxPower = 1.f;  // сила взрыва, давление крови, яркость вспышки
     bool fxPush = true;   // взрыв толкает объекты с физикой
-    int fxTarget = -1;    // стекло: объект-стекло, которое разбивается (-1 — условная панель в точке эффекта)
+    int fxTarget = -1;    // стекло / разрушение: объект, который разбивается (-1 — условная панель в точке эффекта)
+    int fxCount = 24;     // разрушение: на сколько кусков
+    float fxFocus = 0.7f; // разрушение: у точки удара куски мельче (0..1)
+    float fxBounce = 0.25f, fxFriction = 0.6f;  // разрушение: упругость и трение кусков
+    float fxColor[3] = {0.5f, 0.75f, 1.f};      // цвет VFX (молния, волна, аура, росчерк, портал)
 
     // Физика и кости
     PhysProps phys;
@@ -317,6 +328,14 @@ public:
     ProjectSettings proj;
     RenderSettings render;
     int selected = -1;
+    std::vector<int> multi;  // дополнительно выделенные объекты (основной - selected); в проект не сохраняется
+    bool isSel(int id) const { return id >= 0 && (id == selected || std::find(multi.begin(), multi.end(), id) != multi.end()); }
+    std::vector<int> selection() const {  // все выделенные: основной первым
+        std::vector<int> v;
+        if (selected >= 0 && find(selected)) v.push_back(selected);
+        for (int id : multi) if (id != selected && find(id) && std::find(v.begin(), v.end(), id) == v.end()) v.push_back(id);
+        return v;
+    }
     int activeCamera = -1;
     std::string name = "Untitled";
     std::vector<SoundClip> sounds;
@@ -340,7 +359,9 @@ public:
     std::string textOf(const Object& o) const;
     int addPrimitive(const std::string& kind);  // cube, sphere, plane, cylinder, cone, r6
     // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
-    void evalMaterialKeys(float f);   // bloodProgress и смена текстуры на кадре f
+    void evalMaterialKeys(float f);
+    void evalCameras(float f);
+    static float sampleScalarKeys(const std::vector<ScalarKey>& k, float f, float def);   // bloodProgress и смена текстуры на кадре f
     int applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err = nullptr, float follow = 0.8f);  // follow 1 = без сглаживания
     static std::unique_ptr<Model> primitiveModel(const std::string& kind, std::string* title = nullptr);
     void setWorld(int id, const Mat4& W);       // положение в мире (с учётом родителя), с ключами
@@ -351,6 +372,10 @@ public:
     int addVideoScreen(bool tv);  // телевизор или тонкая видео-панель
     bool setVideo(int id, const std::string& packPath, const std::string& label, std::string* err = nullptr);
     void updateVideos(float frame);  // кадр видео и экранный эффект на текущем кадре
+    // разрушение: все треугольники модели в мировых координатах в текущей позе (цвет из материала и текстуры)
+    bool fractureSource(const Object& target, std::vector<FracTri>& out) const;
+    // кадр первого удара по объекту: он сам или другой предмет рядом резко теряет скорость (падение, удар об стену). Возвращает точку, направление и скорость удара; сцена возвращается на текущий кадр
+    bool findImpactFrame(int objId, int& frame, Vec3* where = nullptr, Vec3* dir = nullptr, float* speed = nullptr);
     bool glassPane(const Object& e, Vec3& c, Vec3& u, Vec3& v, Vec3& n, float& hu, float& hv) const;
     int duplicate(int id);
     void remove(int id);

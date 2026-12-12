@@ -38,7 +38,7 @@ enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render };
 void drawPrismLogo(Gfx& g, const Rect& r, float alpha);  // логотип PrismLab (app_home.cpp)
 
 struct Modal {
-    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress } kind = None;
+    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress, NewProject } kind = None;
     std::string title, buf, msg;
     std::vector<std::string> items;
     std::vector<Icon> icons;
@@ -113,6 +113,25 @@ public:
     Tab tabNow() const { return tab_; }
     void openCategory(int c);
     void searchQuery(const std::string& q) { if (modal_.search) { modal_.buf = q; modal_.first = false; } }  // для тестов
+    // ---- выделение нескольких объектов ----
+    bool multiMode_ = false;           // режим «несколько»: касание добавляет/убирает объект из выделения
+    void leaveHomeForTest() { home_ = false; }
+    void setMultiMode(bool on);
+    void dragGizmoForTest(int axis, float dist) {  // тест: сдвиг основного объекта вдоль оси и перенос группы
+        Object* o = scene.find(scene.selected);
+        if (!o) return;
+        Mat4 W0 = o->world, W = translate(Vec3(axis == 0 ? dist : 0, axis == 1 ? dist : 0, axis == 2 ? dist : 0)) * W0;
+        scene.setWorld(o->id, W);
+        applyGroupDelta(o->id, W, W0);
+        gOthersInit_ = false;
+    }
+    void toggleSelect(int id);         // добавить или убрать из выделения
+    void selectAllObjects();
+    void syncMulti();                  // дополнительное выделение сбрасывается, если основной выбор сменили в другом месте
+    void deleteSelection();            // удалить все выделенные (с вопросом)
+    void duplicateSelection();
+    void openNewProject();             // окно «Новый проект»: FPS, формат кадра, длительность
+    int npFps_ = 1, npFormat_ = 0, npDur_ = 1, npRes_ = 1;  // выбор в окне (индексы)
     void openSearch();                 // поиск функций по названию («ткань», «кровь», «экспорт»…)
     void goTo(Tab t, const std::string& anchor = "");  // открыть панель и прокрутить к разделу
     void mainMenu();
@@ -188,12 +207,18 @@ private:
     void panelBones(const Rect& r);
     void panelPhysics(const Rect& r);
     void panelFx(const Rect& r);
+    void fxColorRow(Object& o);
     void addFxMenu();
     void propSim(Object& o, const std::string& label, std::function<float&(Object&)> ref, float lo, float hi, const char* fmt, float perDp);
     void drawViewportOverlay();
     void drawTimeline();
     void attachFlow(int id);
-    void drawQuickBar();               // быстрые действия выбранного объекта над сценой
+    int multiPrimary_ = -1;
+    std::map<int, Mat4> gOthers0_;
+    bool gOthersInit_ = false;
+    void applyGroupDelta(int primary, const Mat4& W, const Mat4& W0);
+    void drawQuickBar();
+    void drawMultiChip();               // быстрые действия выбранного объекта над сценой
     void drawSearchResults(float bottomY, float x0, float x1);
     ScrollState scrollQuick_;
     void tlJumpKey(int dir);

@@ -60,15 +60,10 @@ void App::openSearch() {
     add("Кровь на одежде", "кровь одежда пятна маска png прогресс", Icon::Drop, [=]() { if (needObj()) goTo(Tab::Object, "Кровь на одежде"); });
     add("Надпись (3D-текст)", "текст буквы слово заголовок", Icon::Image, [=]() { openCategory(5); });
     add("Список объектов сцены", "сцена слои объекты видимость скрыть показать", Icon::Layers, [=]() { goTo(Tab::Scene); });
-    add("Копия объекта", "дублировать копировать клон", Icon::Copy, [=]() {
-        if (Object* o = needObj()) { scene.pushUndo(); scene.duplicate(o->id); scene.resetEffects(); scene.simulateTo(curFrame()); }
-    });
-    add("Удалить объект", "убрать стереть удаление", Icon::Trash, [=]() {
-        if (Object* o = needObj()) {
-            int id = o->id;
-            confirm("Удалить объект", "«" + o->name + "» будет удалён.", [this, id]() { scene.pushUndo(); scene.remove(id); scene.resetEffects(); scene.simulateTo(curFrame()); }, "Удалить");
-        }
-    });
+    add("Копия объекта (всех выделенных)", "дублировать копировать клон", Icon::Copy, [=]() { if (needObj()) duplicateSelection(); });
+    add("Удалить объект (все выделенные)", "убрать стереть удаление", Icon::Trash, [=]() { if (needObj()) deleteSelection(); });
+    add("Выделить несколько объектов", "мульти группа выбрать вместе несколько толпа драка", Icon::Layers, [=]() { setMultiMode(true); goTo(Tab::Scene); });
+    add("Выделить все объекты", "все выбрать всё", Icon::Layers, [=]() { selectAllObjects(); goTo(Tab::Scene); });
     add("Переименовать объект", "имя название", Icon::Dots3, [=]() {
         if (Object* o = needObj()) { int id = o->id; editText("Имя объекта", o->name, [this, id](const std::string& s) { scene.pushUndo(); scene.rename(id, s); }); }
     });
@@ -93,13 +88,17 @@ void App::openSearch() {
     });
     static const char* addNames[] = {"", "Куб", "Сфера", "Цилиндр", "Конус", "Плоскость", "Солнце", "Лампа (точечный свет)", "Камера", "Огонь", "Дым", "Искры",
                                      "Выстрел: пистолет", "Выстрел: дробовик", "Выстрел: автомат", "Взрыв", "Кровь: брызги", "Кровь: течёт", "Разбить стекло (эффект)",
-                                     "Прожектор / фонарик", "Стеклянная панель", "Телевизор", "Видео-экран", "Персонаж R6", "Надпись"};
+                                     "Прожектор / фонарик", "Стеклянная панель", "Телевизор", "Видео-экран", "Персонаж R6", "Надпись",
+                                     "Разрушение предмета", "Молния с неба", "Электрическая дуга", "Ударная волна", "Магическая аура", "Исцеление", "Заряд энергии", "Росчерк оружия", "Портал", "Облако пыли"};
     static const Icon addIcons[] = {Icon::Plus, Icon::Cube, Icon::Ball, Icon::Cube, Icon::Cube, Icon::Layers, Icon::Sun, Icon::Bulb, Icon::Camera, Icon::Flame, Icon::Smoke, Icon::Sparks,
-                                    Icon::Bolt, Icon::Bolt, Icon::Bolt, Icon::Flame, Icon::Drop, Icon::Drop, Icon::Glass, Icon::Bulb, Icon::Glass, Icon::Film, Icon::Film, Icon::Rig, Icon::Image};
+                                    Icon::Bolt, Icon::Bolt, Icon::Bolt, Icon::Flame, Icon::Drop, Icon::Drop, Icon::Glass, Icon::Bulb, Icon::Glass, Icon::Film, Icon::Film, Icon::Rig, Icon::Image,
+                                    Icon::Cube, Icon::Bolt, Icon::Bolt, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Sparks, Icon::Smoke};
     static const char* addKeys[] = {"", "коробка", "шар", "труба", "пирамида", "пол земля", "свет", "свет лампочка", "съёмка кадр", "костёр пламя", "туман", "искра сварка",
                                     "вспышка ствол", "вспышка ствол", "вспышка ствол очередь", "бомба взрывчатка", "кровь рана", "кровь рана", "стекло осколки", "свет луч",
-                                    "окно стекло", "тв экран кино", "видео экран кино", "человек герой roblox", "текст буквы"};
-    for (int i = 1; i <= 24; i++) add(std::string("Добавить: ") + addNames[i], std::string("создать новый ") + addKeys[i], addIcons[i], [=]() { addItem(i); });
+                                    "окно стекло", "тв экран кино", "видео экран кино", "человек герой roblox", "текст буквы",
+                                    "ломать разбить крушить обломки куски destruction", "гроза удар электричество", "электричество разряд", "взрывная волна круг удар", "энергия свечение магия", "хил лечить зелёный", "энергия зарядка накопление",
+                                    "меч удар взмах слэш", "дыра врата телепорт", "пыль песок облако"};
+    for (int i = 1; i <= 34; i++) add(std::string("Добавить: ") + addNames[i], std::string("создать новый ") + addKeys[i], addIcons[i], [=]() { addItem(i); });
     add("Добавить модель из файла / библиотеки", "импорт glb gltf obj stl загрузить персонаж", Icon::Model, [=]() { openAddMenu(); });
 
     // --- анимация и время
@@ -129,7 +128,7 @@ void App::openSearch() {
     add("Показать объект в центре", "найти фокус приблизить", Icon::Eye, [=]() { focusSelected(); });
     add("Привязка к сетке (магнит)", "snap шаг", Icon::Snap, [=]() { snap_ = !snap_; toast(snap_ ? "Привязка включена" : "Привязка выключена"); });
     add("Сохранить проект / переименовать", "файл prismpack копия открыть сохранение", Icon::Save, [=]() { projectMenu(); });
-    add("Новый проект", "создать пустой сцена", Icon::Plus, [=]() { newProject(); });
+    add("Новый проект", "создать пустой сцена", Icon::Plus, [=]() { openNewProject(); });
     add("Настройки и темы", "тема обои интерфейс масштаб папка экспорта сброс", Icon::Gear, [=]() { openSettings(); });
     add("Главный экран", "домой список проектов", Icon::Home, [=]() { goHome(); });
     (void)sel;
@@ -230,12 +229,9 @@ void App::drawQuickBar() {
     if (scene.isText(*sel)) q.push_back({"Текст", Icon::Image, [this]() { goTo(Tab::Object, "Надпись"); }, false});
     q.push_back({"Анимация", Icon::Film, [this]() { goTo(Tab::Anim); }, false});
     if (sel->type != ObjType::Light || true) q.push_back({"Прицепить", Icon::Link, [this, id]() { attachFlow(id); }, false});
-    q.push_back({"Копия", Icon::Copy, [this, id]() { scene.pushUndo(); scene.duplicate(id); scene.resetEffects(); scene.simulateTo(curFrame()); }, false});
-    q.push_back({"Удалить", Icon::Trash, [this, id]() {
-                     Object* o = scene.find(id);
-                     if (!o) return;
-                     confirm("Удалить объект", "«" + o->name + "» будет удалён.", [this, id]() { scene.pushUndo(); scene.remove(id); scene.resetEffects(); scene.simulateTo(curFrame()); }, "Удалить");
-                 }, false});
+    q.push_back({"Несколько", Icon::Layers, [this]() { setMultiMode(!multiMode_); }, multiMode_});
+    q.push_back({"Копия", Icon::Copy, [this]() { duplicateSelection(); }, false});
+    q.push_back({"Удалить", Icon::Trash, [this]() { deleteSelection(); }, false});
 
     float bh = 58 * S, cw = 62 * S;
     if (rVP_.h < 300 * S) return;  // в низком окне (альбомная ориентация) панель закрыла бы сцену: там работают вкладки панели и поиск
@@ -270,6 +266,30 @@ void App::drawQuickBar() {
         g.line(ax + 3 * S, ay, ax - 4 * S, ay + 7 * S, 2.2f * S, theme::textDim);
     }
     if (fire) fire();
+}
+
+// Подсказка в сцене, пока включён режим «несколько»: сколько выбрано и кнопка «Готово».
+void App::drawMultiChip() {
+    if (!multiMode_ && scene.multi.empty()) return;
+    if (camView_ || placeFx_ >= 0 || home_) return;
+    Gfx& g = ui.g;
+    float S = ui.S;
+    size_t n = scene.selection().size();
+    std::string t = multiMode_ ? "Выбрано: " + std::to_string(n) + " · касайтесь объектов" : "Выбрано: " + std::to_string(n);
+    float w = std::min(rVP_.w - 130 * S, (multiMode_ ? 330.f : 150.f) * S);
+    if (w < 120 * S) return;
+    float x = rVP_.cx() - w * 0.5f, y = rVP_.y + 8 * S;
+    Rect chip(x, y, w, 36 * S);
+    g.rect(chip, theme::popup, 18 * S);
+    g.stroke(chip, theme::accent, 18 * S, 1.5f * S);
+    ui.zone(chip);
+    float bw = 76 * S;
+    g.textIn(Rect(chip.x + 10 * S, chip.y, chip.w - bw - 14 * S, chip.h), g.fit(t, 12.5f * S, chip.w - bw - 20 * S), 12.5f * S, theme::text, 0);
+    Rect b(chip.r() - bw - 3 * S, chip.y + 3 * S, bw, chip.h - 6 * S);
+    if (ui.button(b, multiMode_ ? "Готово" : "Снять", 1, 12.5f)) {
+        if (multiMode_) setMultiMode(false);
+        else { scene.selected = -1; scene.multi.clear(); }
+    }
 }
 
 }  // namespace eng

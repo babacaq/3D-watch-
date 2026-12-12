@@ -13,11 +13,27 @@ layout(location=0) in vec2 a_c;
 layout(location=1) in vec4 i_ps;   // xyz, size
 layout(location=2) in vec4 i_vr;   // vel xyz, rot
 layout(location=3) in vec4 i_m;    // life01, type, seed, alpha
+layout(location=4) in vec4 i_c;    // оттенок rgb
 uniform mat4 u_vp; uniform vec3 u_right; uniform vec3 u_up; uniform vec3 u_cam;
-out vec2 v_uv; out vec4 v_m;
+out vec2 v_uv; out vec4 v_m; out vec4 v_c;
 void main(){
   float sz = i_ps.w; vec3 p;
-  if ((i_m.y > 2.5 && i_m.y < 3.5) || i_m.y > 4.5) {   // искра и капля: вытянуты вдоль скорости
+  float ty = i_m.y;
+  bool seg = ty > 7.5;                                  // звено молнии / росчерка: вектор vel - полудлина
+  bool ring = ty > 6.5 && ty < 7.5;                     // кольцо лежит на земле
+  if (ring) {
+    float c = cos(i_vr.w), s = sin(i_vr.w);
+    vec2 q = vec2(c*a_c.x - s*a_c.y, s*a_c.x + c*a_c.y);
+    p = i_ps.xyz + vec3(q.x, 0.0, q.y) * sz;
+  } else if (seg) {
+    vec3 v = i_vr.xyz; float sp = length(v);
+    vec3 dir = sp > 1e-5 ? v / sp : u_up;
+    vec3 vd = normalize(i_ps.xyz - u_cam + vec3(0.0, 1e-5, 0.0));
+    vec3 side = cross(vd, dir);
+    float sl = length(side);
+    side = sl > 1e-4 ? side / sl : u_right;
+    p = i_ps.xyz + side * a_c.x * sz + dir * a_c.y * (sp + sz * 0.5);
+  } else if ((ty > 2.5 && ty < 3.5) || (ty > 4.5 && ty < 5.5)) {   // искра и капля: вытянуты вдоль скорости
     vec3 v = i_vr.xyz; float sp = length(v);
     vec3 dir = sp > 1e-3 ? v / sp : u_up;
     vec3 vd = normalize(i_ps.xyz - u_cam + vec3(0.0, 1e-5, 0.0));
@@ -32,13 +48,13 @@ void main(){
     p = i_ps.xyz + (u_right*q.x + u_up*q.y) * sz;
   }
   gl_Position = u_vp * vec4(p, 1.0);
-  v_uv = a_c; v_m = i_m;
+  v_uv = a_c; v_m = i_m; v_c = i_c;
 }
 )";
 
 static const char* kFS = R"(#version 300 es
 precision highp float;
-in vec2 v_uv; in vec4 v_m;
+in vec2 v_uv; in vec4 v_m; in vec4 v_c;
 uniform float u_outScale; uniform float u_light;
 out vec4 o;
 float ss(float a, float b, float x){ float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
@@ -53,20 +69,42 @@ vec3 flame(float k){   // k: 0 тёмный .. 1 белый
 void shade(){
   float t = v_m.x, type = v_m.y, seed = v_m.z, am = v_m.w;
   vec2 p = v_uv; float r = length(p);
+  if (type > 7.5) {                                   // ЗВЕНО МОЛНИИ / РОСЧЕРКА (аддитивное)
+    float core = exp(-p.x * p.x * 16.0), halo = exp(-p.x * p.x * 2.6);
+    float ends = ss(1.0, 0.7, abs(p.y));
+    float fl = 0.75 + 0.25 * sin(seed * 40.0 + t * 90.0);   // мерцание
+    vec3 col = v_c.rgb * halo * 0.9 + vec3(1.0) * core * 1.2;
+    o = vec4(col * ends * (1.0 - t * t) * fl * am * 1.3, 0.0);
+    return;
+  }
   if (r > 1.0) discard;
+  if (type > 6.5) {                                   // КРУГ УДАРНОЙ ВОЛНЫ (на земле)
+    float ring = ss(0.55, 0.88, r) * ss(1.0, 0.9, r);
+    float inner = ss(0.9, 0.2, r) * 0.12;
+    float a = (ring + inner) * (1.0 - t) * (1.0 - t);
+    o = vec4(v_c.rgb * a * 0.95 * am, 0.0);
+    return;
+  }
+  if (type > 5.5) {                                   // СВЕЧЕНИЕ (аура, лечение, портал)
+    float a = exp(-r * r * 4.2);
+    float core = exp(-r * r * 22.0);
+    float life = pow(max(0.0, sin(3.14159 * t)), 0.7);
+    o = vec4((v_c.rgb * a * 0.9 + vec3(1.0) * core * 0.45) * life * am, 0.0);
+    return;
+  }
   if (type < 0.5) {                                   // ОГОНЬ (аддитивный)
     float n = fbm(p*1.6 + vec2(seed*13.1, seed*7.0 - t*2.5));
     float d = r + (n - 0.5) * 0.9 + p.y * 0.15;
     float a = ss(1.0, 0.1, d);
     float heat = clamp(a * (1.15 - t) * (0.5 + n), 0.0, 1.0);
     o = vec4(flame(heat) * a * (1.0 - t*0.85) * 0.5 * am, 0.0);
-  } else if (type > 4.5) {                            // КРОВЬ (капля)
+  } else if (type > 4.5 && type < 5.5) {              // КРОВЬ (капля)
     float d = length(vec2(p.x, p.y * 0.75));
     float a = ss(1.0, 0.65, d);
     vec3 col = mix(vec3(0.42,0.015,0.02), vec3(0.16,0.0,0.01), clamp(d, 0.0, 1.0));
     float glint = pow(max(0.0, 1.0 - length(p - vec2(-0.3, 0.35)) * 1.7), 3.0) * 0.7;
     o = vec4((col + glint) * u_light * a, a);
-  } else if (type < 1.5 || type > 3.5) {              // ДЫМ / ПЫЛЬ (альфа)
+  } else if (type < 1.5 || (type > 3.5 && type < 4.5)) {  // ДЫМ / ПЫЛЬ (альфа)
     float n = fbm(p*2.2 + vec2(seed*10.0, t*0.6));
     float d = r + (n - 0.5) * 0.85;
     float a = ss(1.0, 0.3, d) * ss(1.0, 0.7, r) * (1.0 - t) * (1.0 - t) * 0.75 * am;
@@ -121,9 +159,9 @@ bool Particles::init() {
     glGenBuffers(1, &ibuf_);
     glBindBuffer(GL_ARRAY_BUFFER, ibuf_);
     ibufCap_ = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         glEnableVertexAttribArray(1 + i);
-        glVertexAttribPointer(1 + i, 4, GL_FLOAT, GL_FALSE, 48, (const void*)(size_t)(i * 16));
+        glVertexAttribPointer(1 + i, 4, GL_FLOAT, GL_FALSE, 64, (const void*)(size_t)(i * 16));
         glVertexAttribDivisor(1 + i, 1);
     }
     glBindVertexArray(0);
@@ -239,6 +277,50 @@ void main(){
         glEnableVertexAttribArray(3); glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, 40, (const void*)36);
         glBindVertexArray(0);
     }
+
+    static const char* cvs = R"(#version 300 es
+layout(location=0) in vec3 a_p; layout(location=1) in vec3 a_n; layout(location=2) in vec3 a_c;
+uniform mat4 u_vp;
+out vec3 v_n; out vec3 v_c;
+void main(){ v_n = a_n; v_c = a_c; gl_Position = u_vp * vec4(a_p, 1.0); }
+)";
+    static const char* cfs = R"(#version 300 es
+precision highp float;
+in vec3 v_n; in vec3 v_c;
+uniform vec3 u_sun; uniform float u_light, u_outScale;
+out vec4 o;
+void main(){
+  vec3 N = normalize(v_n);
+  bool back = !gl_FrontFacing;
+  if (back) N = -N;
+  float hemi = 0.34 + 0.22 * N.y;
+  float diff = max(dot(N, normalize(u_sun)), 0.0);
+  vec3 c = v_c * (hemi + 0.85 * diff) * u_light;
+  if (back) c = vec3(0.46, 0.42, 0.38) * (hemi + 0.45 * diff) * u_light * 0.55;   // излом внутри куска
+  o = vec4(min(c * u_outScale, vec3(24.0)), 1.0);
+}
+)";
+    GLuint cv = compileShader(GL_VERTEX_SHADER, cvs), cf = compileShader(GL_FRAGMENT_SHADER, cfs);
+    if (cv && cf) {
+        chProg_ = glCreateProgram();
+        glAttachShader(chProg_, cv); glAttachShader(chProg_, cf);
+        glLinkProgram(chProg_);
+        GLint okc = 0;
+        glGetProgramiv(chProg_, GL_LINK_STATUS, &okc);
+        if (!okc) { glDeleteProgram(chProg_); chProg_ = 0; }
+    }
+    if (cv) glDeleteShader(cv);
+    if (cf) glDeleteShader(cf);
+    if (chProg_) {
+        chVP_ = glGetUniformLocation(chProg_, "u_vp"); chSun_ = glGetUniformLocation(chProg_, "u_sun");
+        chLight_ = glGetUniformLocation(chProg_, "u_light"); chOut_ = glGetUniformLocation(chProg_, "u_outScale");
+        glGenVertexArrays(1, &chVao_);
+        glBindVertexArray(chVao_);
+        glGenBuffers(1, &chBuf_);
+        glBindBuffer(GL_ARRAY_BUFFER, chBuf_);
+        for (int i = 0; i < 3; i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, 3, GL_FLOAT, GL_FALSE, 36, (const void*)(size_t)(i * 12)); }
+        glBindVertexArray(0);
+    }
     return true;
 }
 
@@ -250,6 +332,10 @@ void Particles::release() {
     if (splatProg_) glDeleteProgram(splatProg_);
     if (splatVao_) glDeleteVertexArrays(1, &splatVao_);
     if (splatBuf_) glDeleteBuffers(1, &splatBuf_);
+    if (chProg_) glDeleteProgram(chProg_);
+    if (chVao_) glDeleteVertexArrays(1, &chVao_);
+    if (chBuf_) glDeleteBuffers(1, &chBuf_);
+    chProg_ = chVao_ = chBuf_ = 0;
     if (shProg_) glDeleteProgram(shProg_);
     if (shVao_) glDeleteVertexArrays(1, &shVao_);
     if (shBuf_) glDeleteBuffers(1, &shBuf_);
@@ -259,7 +345,7 @@ void Particles::release() {
     ibufCap_ = 0;
 }
 
-void Particles::clear() { ps_.clear(); shards_.clear(); splats_.clear(); emitters_.clear(); lights_.clear(); steady_.clear(); time_ = 0; }
+void Particles::clear() { ps_.clear(); chunks_.clear(); shards_.clear(); splats_.clear(); emitters_.clear(); lights_.clear(); steady_.clear(); time_ = 0; }
 
 void Particles::emitFire(Vec3 pos, float s, float dt, float* acc) {
     acc[0] += dt * 70.f * s;
@@ -734,6 +820,7 @@ void Particles::drawShards(const Mat4& vp, Vec3 cam) {
 void Particles::update(float dt, float groundY) {
     time_ += dt;
     updateShards(dt, groundY);
+    updateChunks(dt, groundY);
     for (auto& l : lights_) l.life += dt;
     lights_.erase(std::remove_if(lights_.begin(), lights_.end(), [](const PointLight& l) { return l.life >= l.maxLife; }), lights_.end());
 
@@ -768,6 +855,7 @@ void Particles::update(float dt, float groundY) {
 
     for (Particle& p : ps_) {
         p.life += dt;
+        if (p.type == P_SEG || p.type == P_RING) { p.rot += p.rotVel * dt; continue; }
         if (p.type == P_SPARK || p.type == P_BLOOD) p.vel += Vec3(0, -9.81f, 0) * dt;
         p.vel.y += p.buoy * dt;
         float d = 1.f / (1.f + p.drag * dt);
@@ -815,6 +903,7 @@ void Particles::drawSplats(const Mat4& vp) {
 void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
     if (!prog_) return;
     drawSplats(vp);
+    drawChunks(vp);
     drawShards(vp, camPos);
     if (ps_.empty()) return;
     std::vector<const Particle*> alpha, add;
@@ -842,9 +931,9 @@ void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
             float t = p->life / p->maxLife;
             float size = p->size0 + (p->size1 - p->size0) * t;
             if (p->type == P_FLASH || p->type == P_SPARK) size = p->size0 + (p->size1 > 0 ? (p->size1 - p->size0) * t : 0);
-            if (p->type == P_BLOOD) size = p->size0;
-            float v[12] = {p->pos.x, p->pos.y, p->pos.z, size, p->vel.x, p->vel.y, p->vel.z, p->rot, t, (float)p->type, p->seed, p->alpha};
-            inst_.insert(inst_.end(), v, v + 12);
+            if (p->type == P_BLOOD || p->type == P_SEG) size = p->size0;
+            float v[16] = {p->pos.x, p->pos.y, p->pos.z, size, p->vel.x, p->vel.y, p->vel.z, p->rot, t, (float)p->type, p->seed, p->alpha, p->col[0], p->col[1], p->col[2], 1.f};
+            inst_.insert(inst_.end(), v, v + 16);
         }
         glBindBuffer(GL_ARRAY_BUFFER, ibuf_);
         size_t bytes = inst_.size() * sizeof(float);
@@ -858,6 +947,343 @@ void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glBindVertexArray(0);
+}
+
+
+// ---------------------------------------------------------------- разрушение
+void Particles::spawnChunks(const std::vector<FracChunk>& cs, Vec3 impact, Vec3 push, float power, float bounce, float friction) {
+    chunkBounce_ = clampf(bounce, 0.f, 0.9f);
+    chunkFric_ = clampf(friction, 0.f, 1.5f);
+    Vec3 pd = length(push) > 1e-4f ? normalize(push) : Vec3(0, 0, 0);
+    float pw = std::max(0.05f, power);
+    float maxArea = 1e-9f;
+    for (auto& fc : cs) maxArea = std::max(maxArea, fc.area);
+    static const int kDirs = 26;
+    Vec3 dirs[kDirs];
+    int nd = 0;
+    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) if (x || y || z) dirs[nd++] = normalize(Vec3((float)x, (float)y, (float)z));
+    for (auto& fc : cs) {
+        if (chunks_.size() >= 700 || fc.verts.empty()) break;
+        Chunk c;
+        c.pos = fc.center;
+        c.v = fc.verts;
+        float r2 = 0;
+        for (auto& v : c.v) r2 += dot(v.p, v.p);
+        c.radius = std::max(0.01f, std::sqrt(r2 / (float)c.v.size()));
+        std::vector<int> used;
+        for (int d = 0; d < nd; d++) {
+            int bi = 0;
+            float bd = -1e9f;
+            for (size_t i = 0; i < c.v.size(); i++) { float k = dot(c.v[i].p, dirs[d]); if (k > bd) { bd = k; bi = (int)i; } }
+            if (std::find(used.begin(), used.end(), bi) == used.end()) { used.push_back(bi); c.contact.push_back(c.v[(size_t)bi].p); }
+        }
+        {  // плюс равномерная выборка остальных вершин, чтобы рваный край не проваливался в пол
+            size_t stride = std::max<size_t>(1, c.v.size() / 40);
+            for (size_t i = 0; i < c.v.size(); i += stride) c.contact.push_back(c.v[i].p);
+        }
+        Vec3 rel = c.pos - impact;
+        float d = length(rel);
+        Vec3 out = d > 1e-4f ? rel * (1.f / d) : rndDir();
+        float nearF = 1.f / (1.f + d * 2.5f);
+        float lite = 1.f + 0.7f * (1.f - fc.area / maxArea);  // мелкие летят быстрее и дальше
+        c.vel = (out * (pw * (0.5f + 2.6f * nearF)) + pd * (pw * 2.3f * nearF) + Vec3(0, pw * (0.35f + 1.2f * nearF), 0) + rndDir() * 0.3f) * lite;
+        c.spin = rndDir() * (rr(2.f, 9.f) * std::min(1.5f, 0.4f + pw * 0.5f) / (0.6f + c.radius * 3.f));
+        chunks_.push_back(std::move(c));
+    }
+}
+
+void Particles::updateChunks(float dt, float groundY) {
+    const float mu = chunkFric_, e = chunkBounce_;
+    for (Chunk& c : chunks_) {
+        if (c.rest) continue;
+        c.vel.y -= 9.81f * dt;
+        c.pos += c.vel * dt;
+        float sp = length(c.spin);
+        if (sp > 1e-4f) c.q = normalize(quatAxisAngle(c.spin * (1.f / sp), sp * dt) * c.q);
+        Mat4 R = fromQuat(c.q);
+        const float invI = 1.f / (0.5f * c.radius * c.radius);  // масса 1, момент как у шара-оболочки
+        bool touch = false;
+        float lift = 0.f;
+        std::vector<Vec3> rw(c.contact.size());
+        for (size_t i = 0; i < c.contact.size(); i++) {
+            rw[i] = transformDir(R, c.contact[i]);
+            lift = std::max(lift, groundY - (c.pos.y + rw[i].y));
+        }
+        if (lift > 0.f) { c.pos.y += lift; touch = true; }
+        if (touch) {
+            for (int iter = 0; iter < 3; iter++) {
+                for (size_t i = 0; i < rw.size(); i++) {
+                    if (c.pos.y + rw[i].y > groundY + 0.004f) continue;
+                    Vec3 r = rw[i];
+                    Vec3 vp = c.vel + cross(c.spin, r);
+                    if (vp.y >= 0.f) continue;
+                    Vec3 rn = cross(r, Vec3(0, 1, 0));
+                    float den = 1.f + dot(cross(rn * invI, r), Vec3(0, 1, 0));
+                    float ee = -vp.y > 1.2f ? e : 0.f;
+                    float j = -(1.f + ee) * vp.y / den;
+                    c.vel += Vec3(0, j, 0);
+                    c.spin += cross(r, Vec3(0, j, 0)) * invI;
+                    Vec3 vt = Vec3(vp.x, 0, vp.z);
+                    float vl = length(vt);
+                    if (vl > 1e-5f) {
+                        Vec3 t = vt * (1.f / vl);
+                        float dt2 = 1.f + dot(cross(cross(r, t) * invI, r), t);
+                        float jt = std::min(mu * j, vl / dt2);
+                        c.vel -= t * jt;
+                        c.spin -= cross(r, t * jt) * invI;
+                    }
+                }
+            }
+            c.spin = c.spin * (1.f / (1.f + 3.0f * dt));
+            c.vel.x *= 1.f / (1.f + 0.6f * dt); c.vel.z *= 1.f / (1.f + 0.6f * dt);
+            if (length(c.vel) < 0.15f && length(c.spin) < 0.6f) { if (++c.still > 8) {
+                    c.rest = true; c.vel = Vec3(); c.spin = Vec3();
+                    float mn = 1e9f;  // точная посадка по всем вершинам
+                    for (const FracVert& fv : c.v) mn = std::min(mn, c.pos.y + transformDir(R, fv.p).y);
+                    c.pos.y += groundY - mn;
+                } }
+            else c.still = 0;
+        }
+        c.vel = c.vel * (1.f / (1.f + 0.04f * dt));
+    }
+}
+
+void Particles::drawChunks(const Mat4& vp) {
+    if (!chProg_ || chunks_.empty()) return;
+    std::vector<float> buf;
+    size_t total = 0;
+    for (auto& c : chunks_) total += c.v.size();
+    buf.reserve(total * 9);
+    for (const Chunk& c : chunks_) {
+        Mat4 R = fromQuat(c.q);
+        for (const FracVert& v : c.v) {
+            Vec3 w = c.pos + transformDir(R, v.p), n = transformDir(R, v.n);
+            float f[9] = {w.x, w.y, w.z, n.x, n.y, n.z, v.c[0], v.c[1], v.c[2]};
+            buf.insert(buf.end(), f, f + 9);
+        }
+    }
+    glUseProgram(chProg_);
+    glUniformMatrix4fv(chVP_, 1, GL_FALSE, vp.m);
+    Vec3 sd = normalize(sun_);
+    glUniform3f(chSun_, sd.x, sd.y, sd.z);
+    glUniform1f(chLight_, lightScale_);
+    glUniform1f(chOut_, outScale_);
+    glBindVertexArray(chVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, chBuf_);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(buf.size() * sizeof(float)), buf.data(), GL_STREAM_DRAW);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(buf.size() / 9));
+    glBindVertexArray(0);
+}
+
+// ---------------------------------------------------------------- VFX
+static Vec3 anyPerp(Vec3 d) {
+    Vec3 a = std::fabs(d.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
+    return normalize(cross(d, a));
+}
+
+void Particles::lightning(Vec3 pos, Vec3 dir, float scale, float power, const float* tint, int variant) {
+    float sc = std::max(0.05f, scale), pw = clampf(power, 0.2f, 4.f);
+    Vec3 start, end;
+    if (variant == 0) {  // удар с неба в точку
+        end = pos;
+        start = pos + Vec3(rr(-1.2f, 1.2f), 9.f * sc, rr(-1.2f, 1.2f)) * (variant == 0 ? 1.f : 0.f);
+        start.x = pos.x + rr(-1.2f, 1.2f) * sc; start.z = pos.z + rr(-1.2f, 1.2f) * sc;
+    } else {             // дуга вдоль оси эффекта
+        start = pos;
+        end = pos + normalize(dir) * 3.2f * sc;
+    }
+    Vec3 axis = end - start;
+    float len = length(axis);
+    if (len < 1e-3f) return;
+    Vec3 ad = axis * (1.f / len), p1 = anyPerp(ad), p2 = cross(ad, p1);
+    auto jag = [&](Vec3 a, Vec3 b, int n, float amp, float width, float life, bool main) {
+        Vec3 prev = a;
+        Vec3 d = b - a;
+        for (int i = 1; i <= n; i++) {
+            float k = (float)i / (float)n;
+            Vec3 pt = a + d * k;
+            if (i < n) {
+                float ph = std::sin(3.14159f * k) * amp;
+                float ang = rr(0.f, 6.2831853f);
+                pt = pt + (p1 * std::cos(ang) + p2 * std::sin(ang)) * rr(0.3f, 1.f) * ph;
+            }
+            Particle q; q.type = P_SEG; q.pos = (prev + pt) * 0.5f; q.vel = (pt - prev) * 0.5f;
+            q.maxLife = life * rr(0.85f, 1.15f); q.size0 = width * (main ? 1.f : 0.6f); q.seed = rnd(); q.alpha = main ? 1.f : 0.7f;
+            q.col[0] = tint[0]; q.col[1] = tint[1]; q.col[2] = tint[2];
+            add(q);
+            prev = pt;
+        }
+    };
+    int segs = std::max(10, std::min(30, (int)(len * 3.2f)));
+    float life = 0.16f + 0.05f * pw;
+    float width = 0.05f * sc * (0.7f + 0.3f * pw);
+    jag(start, end, segs, 0.16f * len * (variant == 0 ? 0.55f : 0.45f), width, life, true);
+    int nb = 2 + (int)(2 * pw);
+    for (int b = 0; b < nb; b++) {
+        float k = rr(0.15f, 0.85f);
+        Vec3 from = start + axis * k;
+        Vec3 side = (p1 * rr(-1.f, 1.f) + p2 * rr(-1.f, 1.f));
+        Vec3 to = from + (ad * rr(0.25f, 0.55f) + side * rr(0.4f, 0.8f)) * (len * rr(0.12f, 0.24f));
+        jag(from, to, 6, 0.05f * len, width, life * 0.8f, false);
+    }
+    // вспышка в точке удара + искры
+    Particle g; g.type = P_GLOW; g.pos = end; g.vel = Vec3(); g.maxLife = life * 1.6f; g.size0 = 0.5f * sc * pw; g.size1 = 0.9f * sc * pw; g.seed = rnd(); g.alpha = 1.2f;
+    g.col[0] = tint[0]; g.col[1] = tint[1]; g.col[2] = tint[2];
+    add(g);
+    int ns = (int)(14 * pw);
+    for (int i = 0; i < ns; i++) {
+        Particle q; q.type = P_SPARK; q.pos = end; q.vel = (rndDir() + Vec3(0, 0.8f, 0)) * rr(2.f, 7.f) * sc;
+        q.maxLife = rr(0.3f, 0.8f); q.size0 = 0.02f * sc; q.drag = 0.3f; q.seed = rnd();
+        add(q);
+    }
+    addLight(end + Vec3(0, 0.6f * sc, 0), Vec3(0.55f + 0.45f * tint[0], 0.6f + 0.4f * tint[1], 0.7f + 0.3f * tint[2]), 9.f * sc, life * 1.4f, 16.f * pw);
+}
+
+void Particles::shockwave(Vec3 pos, float scale, float power, const float* tint) {
+    float sc = std::max(0.05f, scale), pw = clampf(power, 0.2f, 4.f);
+    float reach = (3.5f + 2.5f * pw) * sc;
+    for (int k = 0; k < 2; k++) {
+        Particle r; r.type = P_RING; r.pos = pos + Vec3(0, 0.03f + 0.01f * k, 0);
+        r.maxLife = k == 0 ? 0.55f : 0.85f; r.size0 = 0.25f * sc; r.size1 = reach * (k == 0 ? 1.f : 0.65f); r.seed = rnd();
+        r.col[0] = tint[0]; r.col[1] = tint[1]; r.col[2] = tint[2];
+        r.alpha = k == 0 ? 1.f : 0.6f;
+        add(r);
+    }
+    Particle g; g.type = P_GLOW; g.pos = pos + Vec3(0, 0.15f * sc, 0); g.maxLife = 0.3f; g.size0 = 0.5f * sc; g.size1 = 1.3f * sc * pw; g.seed = rnd(); g.alpha = 1.3f;
+    g.col[0] = tint[0]; g.col[1] = tint[1]; g.col[2] = tint[2];
+    add(g);
+    int nd = std::min(60, (int)(22 * (0.6f + pw)));
+    for (int i = 0; i < nd; i++) {
+        float a = rr(0.f, 6.2831853f);
+        Particle d; d.type = P_DUST; d.pos = pos + Vec3(std::cos(a), 0.04f, std::sin(a)) * 0.3f * sc;
+        d.vel = Vec3(std::cos(a), 0.03f, std::sin(a)) * rr(0.7f, 1.f) * reach * 1.6f;
+        d.maxLife = rr(0.9f, 1.8f); d.size0 = rr(0.18f, 0.3f) * sc; d.size1 = rr(0.6f, 1.0f) * sc; d.drag = 2.4f; d.rotVel = rr(-1.f, 1.f); d.seed = rnd(); d.alpha = 0.7f;
+        add(d);
+    }
+    addLight(pos + Vec3(0, 0.5f * sc, 0), Vec3(tint[0], tint[1], tint[2]) * 0.8f + Vec3(0.2f, 0.2f, 0.2f), 6.f * sc, 0.35f, 7.f * pw);
+}
+
+void Particles::auraEmit(Vec3 pos, float scale, float dt, float* acc, int variant, const float* tint) {
+    float sc = std::max(0.05f, scale);
+    float rate = variant == 1 ? 34.f : 48.f;
+    acc[0] += dt * rate * sc;
+    while (acc[0] >= 1.f) {
+        acc[0] -= 1.f;
+        float a = rr(0.f, 6.2831853f);
+        Vec3 rad(std::cos(a), 0, std::sin(a)), tan(-std::sin(a), 0, std::cos(a));
+        Particle p; p.type = P_GLOW; p.seed = rnd(); p.rotVel = 0;
+        p.col[0] = tint[0]; p.col[1] = tint[1]; p.col[2] = tint[2];
+        if (variant == 2) {  // заряд: энергия слетается к центру
+            float R = rr(1.1f, 1.8f) * sc;
+            p.pos = pos + rad * R + Vec3(0, rr(0.1f, 1.7f) * sc, 0);
+            Vec3 to = pos + Vec3(0, 0.9f * sc, 0) - p.pos;
+            p.vel = to * (1.f / 0.7f);
+            p.maxLife = 0.7f; p.size0 = rr(0.08f, 0.14f) * sc; p.size1 = 0.03f * sc;
+        } else if (variant == 1) {  // исцеление: мягкие огоньки поднимаются
+            p.pos = pos + rad * rr(0.1f, 0.7f) * sc + Vec3(0, rr(0.f, 0.3f) * sc, 0);
+            p.vel = Vec3(0, rr(0.5f, 1.0f), 0) * sc + tan * 0.1f;
+            p.maxLife = rr(1.1f, 1.8f); p.size0 = rr(0.07f, 0.13f) * sc; p.size1 = 0.05f * sc; p.drag = 0.3f;
+        } else {  // аура: огни кружат вокруг и поднимаются
+            p.pos = pos + rad * rr(0.45f, 0.65f) * sc + Vec3(0, rr(0.f, 0.2f) * sc, 0);
+            p.vel = Vec3(0, rr(0.9f, 1.8f), 0) * sc + tan * rr(0.6f, 1.2f) * sc;
+            p.maxLife = rr(0.8f, 1.4f); p.size0 = rr(0.1f, 0.2f) * sc; p.size1 = 0.05f * sc; p.drag = 0.2f;
+        }
+        p.alpha = 1.f;
+        add(p);
+    }
+    acc[1] += dt * (variant == 1 ? 1.4f : (variant == 2 ? 2.2f : 1.1f));
+    while (acc[1] >= 1.f) {  // кольцо у земли
+        acc[1] -= 1.f;
+        Particle r; r.type = P_RING; r.pos = pos + Vec3(0, 0.03f, 0); r.maxLife = 0.8f; r.size0 = (variant == 2 ? 1.6f : 0.25f) * sc; r.size1 = (variant == 2 ? 0.3f : 1.5f) * sc;
+        r.seed = rnd(); r.alpha = 0.55f; r.col[0] = tint[0]; r.col[1] = tint[1]; r.col[2] = tint[2];
+        add(r);
+    }
+}
+
+void Particles::slashStep(Vec3 pos, Vec3 axisU, Vec3 axisV, float scale, float a0, float a1, const float* tint) {
+    float sc = std::max(0.05f, scale);
+    axisU = normalize(axisU); axisV = normalize(axisV);
+    float R = 1.3f * sc;
+    int n = std::max(1, (int)std::ceil(std::fabs(a1 - a0) / 0.12f));
+    for (int i = 0; i < n; i++) {
+        float t0 = a0 + (a1 - a0) * ((float)i / (float)n), t1 = a0 + (a1 - a0) * ((float)(i + 1) / (float)n);
+        Vec3 pa = pos + (axisU * std::cos(t0) + axisV * std::sin(t0)) * R, pb = pos + (axisU * std::cos(t1) + axisV * std::sin(t1)) * R;
+        Particle q; q.type = P_SEG; q.pos = (pa + pb) * 0.5f; q.vel = (pb - pa) * 0.5f;
+        q.maxLife = rr(0.22f, 0.3f); q.size0 = 0.07f * sc; q.seed = rnd(); q.alpha = 1.f;
+        q.col[0] = tint[0]; q.col[1] = tint[1]; q.col[2] = tint[2];
+        add(q);
+        Particle q2 = q; q2.size0 = 0.13f * sc; q2.alpha = 0.35f; q2.maxLife = q.maxLife * 1.3f;  // широкое мягкое свечение
+        add(q2);
+    }
+    Vec3 tip = pos + (axisU * std::cos(a1) + axisV * std::sin(a1)) * R;
+    Particle g; g.type = P_GLOW; g.pos = tip; g.maxLife = 0.16f; g.size0 = 0.22f * sc; g.size1 = 0.1f * sc; g.seed = rnd(); g.alpha = 1.f;
+    g.col[0] = tint[0]; g.col[1] = tint[1]; g.col[2] = tint[2];
+    add(g);
+    for (int i = 0; i < 2; i++) {
+        Particle sp; sp.type = P_SPARK; sp.pos = tip; sp.vel = (rndDir() + (pos - tip) * (-0.2f)) * rr(1.5f, 4.f) * sc;
+        sp.maxLife = rr(0.25f, 0.6f); sp.size0 = 0.018f * sc; sp.drag = 0.4f; sp.seed = rnd();
+        add(sp);
+    }
+}
+
+void Particles::portalEmit(Vec3 pos, Vec3 axisU, Vec3 axisV, float scale, float dt, float* acc, const float* tint) {
+    float sc = std::max(0.05f, scale);
+    axisU = normalize(axisU); axisV = normalize(axisV);
+    float R = 0.95f * sc;
+    acc[0] += dt * 110.f * sc;
+    while (acc[0] >= 1.f) {
+        acc[0] -= 1.f;
+        float a = rr(0.f, 6.2831853f);
+        Vec3 rad = axisU * std::cos(a) + axisV * std::sin(a), tan = axisU * -std::sin(a) + axisV * std::cos(a);
+        Particle p; p.type = P_GLOW; p.seed = rnd();
+        p.pos = pos + rad * R * rr(0.92f, 1.05f);
+        p.vel = tan * rr(1.4f, 2.2f) * sc - rad * rr(0.3f, 0.8f) * sc;
+        p.maxLife = rr(0.3f, 0.55f); p.size0 = rr(0.06f, 0.11f) * sc; p.size1 = 0.03f * sc; p.drag = 0.5f; p.alpha = 1.f;
+        p.col[0] = tint[0]; p.col[1] = tint[1]; p.col[2] = tint[2];
+        add(p);
+    }
+    acc[1] += dt * 7.f;
+    while (acc[1] >= 1.f) {  // мягкое свечение в центре
+        acc[1] -= 1.f;
+        Particle p; p.type = P_GLOW; p.pos = pos; p.vel = Vec3(); p.seed = rnd();
+        p.maxLife = 0.55f; p.size0 = R * 1.5f; p.size1 = R * 1.9f; p.alpha = 0.32f;
+        p.col[0] = tint[0] * 0.8f; p.col[1] = tint[1] * 0.8f; p.col[2] = tint[2] * 0.8f;
+        add(p);
+    }
+    acc[2] += dt * 5.f;
+    while (acc[2] >= 1.f) {
+        acc[2] -= 1.f;
+        Particle sp; sp.type = P_SPARK; float a = rr(0.f, 6.2831853f);
+        sp.pos = pos + (axisU * std::cos(a) + axisV * std::sin(a)) * R; sp.vel = (rndDir() * 1.2f) * sc; sp.maxLife = rr(0.4f, 0.9f); sp.size0 = 0.016f * sc; sp.drag = 0.4f; sp.seed = rnd();
+        add(sp);
+    }
+}
+
+void Particles::dustBurst(Vec3 pos, float scale, float power) {
+    float sc = std::max(0.05f, scale), pw = clampf(power, 0.2f, 4.f);
+    int n = std::min(70, (int)(26 * pw));
+    for (int i = 0; i < n; i++) {
+        float a = rr(0.f, 6.2831853f);
+        Particle d; d.type = P_DUST; d.pos = pos + Vec3(std::cos(a), 0.05f, std::sin(a)) * rr(0.f, 0.4f) * sc;
+        d.vel = Vec3(std::cos(a) * rr(0.8f, 3.2f), rr(0.2f, 1.6f), std::sin(a) * rr(0.8f, 3.2f)) * sc * (0.6f + 0.4f * pw);
+        d.maxLife = rr(1.3f, 2.8f); d.size0 = rr(0.2f, 0.35f) * sc; d.size1 = rr(0.9f, 1.5f) * sc; d.drag = 1.6f; d.buoy = 0.2f; d.rotVel = rr(-0.8f, 0.8f); d.seed = rnd(); d.alpha = 0.8f;
+        add(d);
+    }
+}
+
+void Particles::addImpactSparks(Vec3 pos, float scale, float power) {
+    float sc = std::max(0.1f, scale), pw = clampf(power, 0.2f, 4.f);
+    int n = std::min(90, (int)(26 * pw));
+    for (int i = 0; i < n; i++) {
+        Particle q; q.type = P_SPARK; q.pos = pos; q.vel = (rndDir() + Vec3(0, 0.5f, 0)) * rr(2.f, 8.f) * pw * 0.6f;
+        q.maxLife = rr(0.3f, 0.9f); q.size0 = 0.02f * sc; q.drag = 0.3f; q.seed = rnd();
+        add(q);
+    }
+    addLight(pos, Vec3(1.f, 0.8f, 0.5f), 5.f * sc, 0.16f, 6.f * pw);
 }
 
 }  // namespace eng

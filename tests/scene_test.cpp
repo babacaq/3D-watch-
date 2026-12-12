@@ -876,7 +876,7 @@ int main(int argc, char** argv) {
                 int gp = cont >= 0 ? back->nodes[(size_t)cont].parent : -1;
                 if (constant) CHECK(gp >= 0 && back->nodes[(size_t)gp].name == "ArmR", "item hangs on the bone: %s", gp >= 0 ? back->nodes[(size_t)gp].name.c_str() : "?");
                 else {
-                    CHECK(gp >= 0 && back->nodes[(size_t)gp].name == "Root", "baked item under Root: %s", gp >= 0 ? back->nodes[(size_t)gp].name.c_str() : "?");
+                    CHECK(gp < 0 || back->nodes[(size_t)gp].name != "Root", "thrown item is world-space, not under Root: %s", gp >= 0 ? back->nodes[(size_t)gp].name.c_str() : "top");
                     bool moves = false;
                     if (!back->clips.empty()) for (auto& c : back->clips[0].channels) if (c.node == cont) moves = true;
                     CHECK(moves, "baked item has animation channels");
@@ -885,6 +885,50 @@ int main(int argc, char** argv) {
         };
         runCase(true);
         runCase(false);
+    }
+
+    // --- несколько персонажей: драка, передача предмета ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameStart = 1; r.proj.frameEnd = 40;
+        int a = r.addModel(makeRig(false), "rigA", "Борис");
+        int b = r.addModel(makeRig(false), "rigB", "Анна");
+        r.setLocal(a, {-1, 0, 0}, {0, 0, 0}, {1, 1, 1});
+        r.setLocal(b, {1.5f, 0, 0}, {0, 0.5f, 0}, {1, 1, 1});
+        int gun = r.addPrimitive("cube");
+        r.setLocal(gun, {0, 0.3f, 0}, {0, 0, 0}, {0.1f, 0.5f, 0.1f});
+        r.setBoneKey(a, 3, 1, Vec3(), Quat());
+        r.setBoneKey(a, 3, 20, Vec3(), quatAxisAngle({0, 0, 1}, 1.0f));
+        r.setBoneKey(b, 3, 1, Vec3(), Quat());
+        r.setBoneKey(b, 3, 30, Vec3(), quatAxisAngle({0, 1, 0}, 1.0f));
+        CHECK(r.attach(gun, a, 3, 1), "A holds item");
+        r.evaluate(15); CHECK(r.attach(gun, b, 3, 15), "B takes item");
+        GlbOptions op; op.f0 = 1; op.f1 = 40; op.fps = 24;
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+        std::string err;
+        CHECK(exportCharactersGlb(r, {a, b}, op, false, files, err) && files.size() == 1, "all characters in one glb: %s", err.c_str());
+        FileReader none = [](const std::string&, std::vector<uint8_t>&) { return false; };
+        std::string e2;
+        auto back = files.empty() ? nullptr : importModel("fight.glb", files[0].second.data(), files[0].second.size(), none, &e2);
+        CHECK(back, "re-import merged: %s", e2.c_str());
+        if (back) {
+            int boris = -1, anna = -1, guns = 0;
+            for (size_t i = 0; i < back->nodes.size(); i++) {
+                if (back->nodes[i].name == "Борис") boris = (int)i;
+                if (back->nodes[i].name == "Анна") anna = (int)i;
+                if (back->nodes[i].name.find("Cube") != std::string::npos) guns++;
+            }
+            CHECK(boris >= 0 && anna >= 0, "two character roots (%d, %d)", boris, anna);
+            CHECK(back->clips.size() >= 2, "two animation clips: %zu", back->clips.size());
+            CHECK(back->skins.size() == 2, "two skeletons: %zu", back->skins.size());
+            (void)guns;
+            size_t tris = 0;
+            for (auto& mm : back->meshes) tris += mm.indices.size() / 3;
+            CHECK(tris == 5 + 5 + 12, "item exported once, rigs intact: %zu triangles", tris);
+            std::printf("merged glb: %zu nodes, %zu meshes, %zu tris, %zu clips\n", back->nodes.size(), back->meshes.size(), tris, back->clips.size());
+        }
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> sep;
+        CHECK(exportCharactersGlb(r, {a, b}, op, true, sep, err) && sep.size() == 2, "separate files: %zu", sep.size());
     }
 
     // --- видео на экране ---
@@ -1274,6 +1318,142 @@ int main(int argc, char** argv) {
         struct stat st4;
         CHECK(stat("evil.txt", &st4) != 0 && stat("pk_t/evil.txt", &st4) != 0, "путь с .. отвергнут");
         system("rm -rf pk_t");
+    }
+
+    // --- камера: угол обзора по ключам, слежение, тряска
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameStart = 1; r.proj.frameEnd = 60;
+        int cam = r.addCamera();
+        int cube = r.addPrimitive("cube");
+        r.setLocal(cube, {4, 0, 0}, {0, 0, 0}, {1, 1, 1});
+        r.setLocal(cam, {0, 1, 6}, {0, 0, 0}, {1, 1, 1});
+        Object* c = r.find(cam);
+        c->fovKeys.push_back({1, 60.f, 1});
+        c->fovKeys.push_back({41, 20.f, 0});
+        r.evaluate(1);  CHECK(std::fabs(r.find(cam)->fovNow - 60.f) < 0.01f, "fov key start %.2f", r.find(cam)->fovNow);
+        r.evaluate(21); CHECK(std::fabs(r.find(cam)->fovNow - 40.f) < 1.5f, "fov key middle %.2f", r.find(cam)->fovNow);
+        r.evaluate(60); CHECK(std::fabs(r.find(cam)->fovNow - 20.f) < 0.01f, "fov key end %.2f", r.find(cam)->fovNow);
+        r.evaluate(21); CHECK(std::fabs(r.find(cam)->fovNow - 40.f) < 1.5f, "fov scrub back %.2f", r.find(cam)->fovNow);
+        c = r.find(cam);
+        c->lookAtId = cube;
+        r.evaluate(5);
+        {
+            Vec3 fwd = normalize(transformDir(r.find(cam)->world, {0, 0, -1}));
+            Vec3 to = normalize(transformPoint(r.find(cube)->world, {0, 0, 0}) - transformPoint(r.find(cam)->world, {0, 0, 0}));
+            CHECK(dot(fwd, to) > 0.97f || dot(fwd, normalize(to + Vec3(0, 0.15f, 0))) > 0.97f, "camera looks at target: %.3f", dot(fwd, to));
+        }
+        c->lookAtId = -1; c->shake = 0.8f;
+        r.evaluate(7); Mat4 w7 = r.find(cam)->world;
+        r.evaluate(8); Mat4 w8 = r.find(cam)->world;
+        r.evaluate(7); Mat4 w7b = r.find(cam)->world;
+        float d78 = 0, d77 = 0;
+        for (int i = 0; i < 16; i++) { d78 += std::fabs(w7.m[i] - w8.m[i]); d77 += std::fabs(w7.m[i] - w7b.m[i]); }
+        CHECK(d78 > 1e-4f && d77 < 1e-6f, "shake moves between frames and is repeatable (%g / %g)", d78, d77);
+        std::string js = r.toJson();
+        Scene r2; std::string err;
+        CHECK(r2.fromJson(js, &err), "camera json: %s", err.c_str());
+        const Object* c2 = nullptr;
+        for (auto& op : r2.objects) if (op->type == ObjType::Camera) c2 = op.get();
+        CHECK(c2 && c2->fovKeys.size() == 2 && std::fabs(c2->shake - 0.8f) < 1e-4f, "camera keys survive save/load");
+    }
+
+
+    // --- разрушение: куски покрывают всю поверхность, падают по физике и лежат на полу ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 120;
+        int cube = r.addPrimitive("cube");
+        Object* co = r.find(cube);
+        co->t = Vec3(0, 2.5f, 0);
+        co->phys.enabled = true; co->phys.start = 1; co->phys.mass = 1.f;
+        r.evaluate(1);
+        // чистая геометрия
+        {
+            std::vector<FracTri> tris;
+            CHECK(r.fractureSource(*r.find(cube), tris) && tris.size() == 12, "fracture source tris=%zu", tris.size());
+            double a0 = 0;
+            for (auto& t : tris) a0 += 0.5 * length(cross(t.v[1].p - t.v[0].p, t.v[2].p - t.v[0].p));
+            FractureOptions fo; fo.pieces = 20; fo.seed = 3;
+            auto ch = fractureTriangles(tris, fo);
+            double a1 = 0;
+            size_t nv = 0;
+            for (auto& c : ch) { a1 += c.area; nv += c.verts.size(); }
+            CHECK(ch.size() >= 12 && ch.size() <= 20, "pieces %zu", ch.size());
+            CHECK(std::fabs(a0 - a1) < 1e-3 * a0, "area kept %.4f vs %.4f", a1, a0);
+            CHECK(nv % 3 == 0 && nv >= 36, "chunk verts %zu", nv);
+            fo.hasImpact = true; fo.impact = Vec3(0, 3.2f, 0); fo.focus = 1.f;
+            auto ch2 = fractureTriangles(tris, fo);
+            float nearA = 1e9f, farA = 0;  // у удара куски мельче
+            for (auto& c : ch2) { float d = length(c.center - fo.impact); if (d < 0.9f) nearA = std::min(nearA, c.area); else farA = std::max(farA, c.area); }
+            CHECK(ch2.size() >= 10 && nearA <= farA * 1.01f, "impact focus near %.3f far %.3f", nearA, farA);
+        }
+        // кадр удара: куб падает на пол
+        int imp = 0; Vec3 where, dir; float spd = 0;
+        CHECK(r.findImpactFrame(cube, imp, &where, &dir, &spd), "impact frame found");
+        CHECK(imp > 8 && imp < 40 && spd > 3.f && dir.y < -0.5f, "impact frame %d speed %.2f dir.y %.2f", imp, spd, dir.y);
+        CHECK(std::fabs(r.frame() - 1.f) < 1e-3f, "frame restored after scan");
+        // эффект разрушения
+        int e = r.addEffect(FxKind::Break);
+        Object* eo = r.find(e);
+        CHECK(eo->fxTarget == cube, "break targets the cube");
+        eo->fxStart = 30; eo->fxEnd = 120; eo->fxCount = 18; eo->fxPower = 1.f;
+        eo->t = Vec3(0, 0.5f, 0.6f);
+        r.resetEffects(); r.simulateTo(29);
+        CHECK(r.find(cube)->visibleNow && r.particles().chunkCount() == 0, "whole before break");
+        r.simulateTo(31);
+        CHECK(!r.find(cube)->visibleNow && r.particles().chunkCount() >= 10, "broken: %d chunks", r.particles().chunkCount());
+        r.resetEffects(); r.simulateTo(110);
+        int n1 = r.particles().chunkCount();
+        bool allDown = true, allRest = true;
+        float x0 = 0;
+        for (int i = 0; i < n1; i++) {
+            const Chunk* c = r.particles().chunk(i);
+            if (i == 0) x0 = c->pos.x;
+            Mat4 R = fromQuat(c->q);
+            for (auto& v : c->v) if (c->pos.y + transformDir(R, v.p).y < -0.02f) { allDown = false; printf("below: chunk %d y=%.3f rest=%d\n", i, c->pos.y + transformDir(R, v.p).y, (int)c->rest); break; }
+            if (!c->rest) allRest = false;
+            if (i < 0) { float mn = 1e9f; for (auto& v : c->v) mn = std::min(mn, c->pos.y + transformDir(R, v.p).y); printf("chunk %d pos(%.2f %.2f %.2f) minY %.3f rest %d vel %.2f spin %.2f contacts %zu r %.2f\n", i, c->pos.x, c->pos.y, c->pos.z, mn, (int)c->rest, length(c->vel), length(c->spin), c->contact.size(), c->radius); }
+        }
+        CHECK(allDown, "no chunk below floor");
+        CHECK(allRest, "chunks come to rest");
+        r.resetEffects(); for (int f = 1; f <= 110; f++) r.simulateTo(f);
+        CHECK(r.particles().chunkCount() == n1 && std::fabs(r.particles().chunk(0)->pos.x - x0) < 1e-4f, "break deterministic");
+        // сохранение
+        std::string js = r.toJson();
+        Scene r2; std::string err;
+        CHECK(r2.fromJson(js, &err), "break json: %s", err.c_str());
+        const Object* e2 = nullptr;
+        for (auto& op : r2.objects) if (op->type == ObjType::Effect && op->fx == FxKind::Break) e2 = op.get();
+        CHECK(e2 && e2->fxCount == 18 && e2->fxTarget >= 0, "break settings survive save/load");
+    }
+
+    // --- VFX: молния, волна, аура, росчерк, портал, пыль ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameEnd = 60;
+        struct Case { FxKind k; int variant; const char* name; };
+        const Case cases[] = {{FxKind::Lightning, 0, "lightning sky"}, {FxKind::Lightning, 1, "lightning arc"}, {FxKind::Shockwave, 0, "shockwave"}, {FxKind::Aura, 0, "aura"}, {FxKind::Aura, 1, "heal"},
+                              {FxKind::Aura, 2, "charge"}, {FxKind::Slash, 0, "slash"}, {FxKind::Portal, 0, "portal"}, {FxKind::Dust, 0, "dust"}};
+        for (auto& cs : cases) {
+            Scene q;
+            q.proj.fps = 24; q.proj.frameEnd = 60;
+            int e = q.addEffect(cs.k);
+            Object* eo = q.find(e);
+            eo->fxVariant = cs.variant; eo->fxStart = 5; eo->fxEnd = cs.k == FxKind::Aura || cs.k == FxKind::Portal ? 60 : 20;
+            q.resetEffects();
+            q.simulateTo(4);
+            int before = q.particles().count();
+            q.simulateTo(9);
+            CHECK(q.particles().count() > before + 5, "%s emits particles: %d -> %d", cs.name, before, q.particles().count());
+            std::string js = q.toJson();
+            Scene q2; std::string err;
+            CHECK(q2.fromJson(js, &err), "%s json", cs.name);
+            bool ok = false;
+            for (auto& op : q2.objects) if (op->type == ObjType::Effect && (int)op->fx == (int)cs.k && op->fxVariant == cs.variant && std::fabs(op->fxColor[0] - eo->fxColor[0]) < 1e-4f) ok = true;
+            CHECK(ok, "%s survives save/load", cs.name);
+        }
+        (void)r;
     }
 
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);

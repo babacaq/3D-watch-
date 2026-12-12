@@ -983,7 +983,7 @@ View Renderer::cameraView(const Object& cam, float aspect) {
     r.m[0] = c0.x; r.m[1] = c0.y; r.m[2] = c0.z; r.m[4] = c1.x; r.m[5] = c1.y; r.m[6] = c1.z; r.m[8] = c2.x; r.m[9] = c2.y; r.m[10] = c2.z;
     r.m[12] = w.m[12]; r.m[13] = w.m[13]; r.m[14] = w.m[14];
     v.view = inverse(r);
-    v.proj = perspective(cam.fovDeg * kPi / 180.f, aspect, 0.1f, 150.f);
+    v.proj = perspective(cam.fovNow * kPi / 180.f, aspect, 0.1f, 150.f);
     v.eye = {w.m[12], w.m[13], w.m[14]};
     return v;
 }
@@ -1657,7 +1657,7 @@ void Renderer::buildOverlay(Scene& sc, const View& v, const Overlay& ov) {
     for (auto& op : sc.objects) {
         const Object& o = *op;
         if (!o.visibleNow) continue;
-        bool sel = o.id == sc.selected;
+        bool sel = sc.isSel(o.id);
         const float* col = sel ? orange : (o.type == ObjType::Model ? dim : white);
         Vec3 pos = transformPoint(o.world, {0, 0, 0});
         Vec3 ax = normalize(transformDir(o.world, {1, 0, 0})), ay = normalize(transformDir(o.world, {0, 1, 0})), az = normalize(transformDir(o.world, {0, 0, 1}));
@@ -1681,7 +1681,7 @@ void Renderer::buildOverlay(Scene& sc, const View& v, const Overlay& ov) {
         float lw = (sel ? 2.4f : 1.6f) * px;
         if (o.type == ObjType::Camera) {
             float asp = (float)sc.render.exportW / std::max(1, sc.render.exportH);
-            float hh = std::tan(o.fovDeg * kPi / 360.f) * 0.8f, hw = hh * asp;
+            float hh = std::tan(o.fovNow * kPi / 360.f) * 0.8f, hw = hh * asp;
             Vec3 c = pos - az * 0.8f;
             Vec3 q[4] = {c + ax * hw + ay * hh, c - ax * hw + ay * hh, c - ax * hw - ay * hh, c + ax * hw - ay * hh};
             for (int i = 0; i < 4; i++) { L.add(pos, q[i], col, lw); L.add(q[i], q[(i + 1) % 4], col, lw); }
@@ -1711,7 +1711,7 @@ void Renderer::buildOverlay(Scene& sc, const View& v, const Overlay& ov) {
                 L.add(pos, {pos.x, 0.f, pos.z}, dim, 1.f * px);
             }
         } else if (o.type == ObjType::Effect) {
-            static const float fxc[7][4] = {{1.f, 0.5f, 0.1f, 1.f}, {0.7f, 0.7f, 0.75f, 1.f}, {1.f, 0.9f, 0.3f, 1.f}, {1.f, 0.3f, 0.2f, 1.f}, {1.f, 0.85f, 0.5f, 1.f}, {0.8f, 0.05f, 0.1f, 1.f}, {0.6f, 0.9f, 1.f, 1.f}};
+            static const float fxc[14][4] = {{1.f, 0.5f, 0.1f, 1.f}, {0.7f, 0.7f, 0.75f, 1.f}, {1.f, 0.9f, 0.3f, 1.f}, {1.f, 0.3f, 0.2f, 1.f}, {1.f, 0.85f, 0.5f, 1.f}, {0.8f, 0.05f, 0.1f, 1.f}, {0.6f, 0.9f, 1.f, 1.f}, {0.85f, 0.7f, 0.5f, 1.f}, {0.6f, 0.75f, 1.f, 1.f}, {1.f, 0.85f, 0.6f, 1.f}, {0.6f, 0.4f, 1.f, 1.f}, {0.8f, 0.9f, 1.f, 1.f}, {0.4f, 0.8f, 1.f, 1.f}, {0.75f, 0.65f, 0.5f, 1.f}};
             const float* c2 = sel ? orange : fxc[(int)o.fx];
             float k = 0.2f;
             L.add(pos - ax * k, pos + ax * k, c2, lw); L.add(pos - ay * k, pos + ay * k, c2, lw); L.add(pos - az * k, pos + az * k, c2, lw);
@@ -1897,13 +1897,14 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     glDisable(GL_DEPTH_TEST);
     fullscreen();
     glEnable(GL_DEPTH_TEST);
-    if (ov.selection) outlinePass(sc, v, rw, rh, targetFbo, r, scale);
+    if (ov.selection) {
+        for (int id : sc.selection()) outlinePass(sc, v, rw, rh, targetFbo, r, scale, sc.find(id));
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
 }
 
 // Оранжевая обводка выбранной 3D-модели по силуэту: маска (белый силуэт) -> внешняя кромка шейдером.
-void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale) {
-    Object* o = sc.find(sc.selected);
+void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale, Object* o) {
     if (!o || o->type != ObjType::Model || !o->visibleNow || o->model < 0 || o->model >= (int)sc.models.size() || !sc.models[o->model].model || !o->anim) return;
     Mat4 vp = v.proj * v.view;
     // экранный прямоугольник модели: обводку и маску считаем только в нём

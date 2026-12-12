@@ -326,7 +326,7 @@ void App::drawHome() {
         }
         g.icon(Icon::Plus, Rect(r.cx() - 17 * S, r.y + 14 * S, 34 * S, 34 * S), Col(1, 1, 1, 1));
         g.textIn(Rect(r.x, r.y + 56 * S, r.w, 34 * S), "Новый проект", 22 * S, Col(1, 1, 1, 1), 1);
-        if (tap) { newProject(); home_ = false; }
+        if (tap) openNewProject();
         if (hasAutosave_) {
             Rect rr(x0, y - 6 * S, cw, 52 * S);
             y += 52 * S + 12 * S;

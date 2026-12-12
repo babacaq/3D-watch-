@@ -30,6 +30,26 @@ final class VideoJobs {
     static final int PURPOSE_SCREEN = 0, PURPOSE_POSE = 1, PURPOSE_AUDIO = 2, PURPOSE_IMAGE_MASK = 3, PURPOSE_IMAGE_TEX = 4, PURPOSE_FILE = 5;
     private static final int MAX_SECONDS_SCREEN = 30, MAX_SECONDS_POSE = 20;
     private static final String POSE_MODEL = "pose_landmarker_lite.task";
+    private static final String POSE_MODEL_HEAVY = "pose_landmarker_heavy.task";  // точнее lite: скачивается при сборке, если есть сеть
+
+    private static boolean hasAsset(Context ctx, String name) {
+        try (java.io.InputStream in = ctx.getAssets().open(name)) { return in != null; } catch (Throwable e) { return false; }
+    }
+
+    private static com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker createLandmarker(Context ctx, String model) {
+        com.google.mediapipe.tasks.core.BaseOptions base = com.google.mediapipe.tasks.core.BaseOptions.builder().setModelAssetPath(model).build();
+        com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.PoseLandmarkerOptions opts =
+                com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.PoseLandmarkerOptions.builder()
+                        .setBaseOptions(base)
+                        .setRunningMode(com.google.mediapipe.tasks.vision.core.RunningMode.VIDEO)
+                        .setNumPoses(MAX_TRACKS)
+                        // порог ниже обычного: в танце и при размытии поза иначе теряется на быстрых кадрах
+                        .setMinPoseDetectionConfidence(0.4f)
+                        .setMinPosePresenceConfidence(0.4f)
+                        .setMinTrackingConfidence(0.4f)
+                        .build();
+        return com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.createFromOptions(ctx, opts);
+    }
 
     private VideoJobs() { }
 
@@ -349,22 +369,19 @@ final class VideoJobs {
             int[] info = probe(r);
             if (info[0] <= 0 || info[1] <= 0 || info[2] <= 0) { sink.post(line("err", PURPOSE_POSE, "Не удалось прочитать видео (формат не поддерживается)", null)); return; }
             try {
-                com.google.mediapipe.tasks.core.BaseOptions base = com.google.mediapipe.tasks.core.BaseOptions.builder().setModelAssetPath(POSE_MODEL).build();
-                com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.PoseLandmarkerOptions opts =
-                        com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.PoseLandmarkerOptions.builder()
-                                .setBaseOptions(base)
-                                .setRunningMode(com.google.mediapipe.tasks.vision.core.RunningMode.VIDEO)
-                                .setNumPoses(MAX_TRACKS)
-                                .build();
-                landmarker = com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker.createFromOptions(ctx, opts);
+                // сначала точная модель; если её нет или она не запустилась на этом телефоне - обычная
+                if (hasAsset(ctx, POSE_MODEL_HEAVY)) {
+                    try { landmarker = createLandmarker(ctx, POSE_MODEL_HEAVY); } catch (Throwable heavyFail) { landmarker = null; }
+                }
+                if (landmarker == null) landmarker = createLandmarker(ctx, POSE_MODEL);
             } catch (Throwable e) {
                 sink.post(line("err", PURPOSE_POSE, "Нет модели распознавания позы в приложении (" + POSE_MODEL + "). Её скачивает сборка; пересоберите приложение с доступом к сети. " + e.getMessage(), null));
                 return;
             }
-            final int fps = 15;
+            final int fps = 24;  // чаще кадров - плавнее быстрые движения
             int ms = Math.min(info[2], MAX_SECONDS_POSE * 1000);
             int count = Math.max(1, (int) Math.round(ms / 1000.0 * fps));
-            float k = Math.min(1f, 640f / Math.max(info[0], info[1]));
+            float k = Math.min(1f, 832f / Math.max(info[0], info[1]));
             int dw = Math.max(2, Math.round(info[0] * k)), dh = Math.max(2, Math.round(info[1] * k));
             // Дорожек в памяти больше, чем людей: ложные куски потом склеиваются или отбрасываются
             final int MAXT = 12;

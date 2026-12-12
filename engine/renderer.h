@@ -119,7 +119,7 @@ private:
     void drawSky(Scene& sc, const View& v, const FrameLights& fl);
     void drawBeams(const FrameLights& fl, const View& v);
     void buildOverlay(Scene& sc, const View& v, const Overlay& ov);
-    void outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale);
+    void outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targetFbo, RectI r, float scale, Object* o);
     void ssaoPass(TargetSet& s, const View& v, int pass, float strength);
     void bloomPass(TargetSet& s, GLuint srcTex, float threshold);
     void tonemap(TargetSet& s, GLuint hdrTex, bool useAo, GLuint dstFbo, RectI r, Scene& sc, bool fxaa);

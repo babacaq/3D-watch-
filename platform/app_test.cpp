@@ -810,6 +810,65 @@ int main(int argc, char** argv) {
     app.goHome(); run(4);
     CHECK(app.atHome(), "went home");
     shot("19_home_with_project");
+    {   // выделение нескольких объектов
+        std::vector<int> ids;
+        for (auto& op : sc.objects) if (op->type == ObjType::Model && ids.size() < 2) ids.push_back(op->id);
+        CHECK(ids.size() == 2, "two models for multi-select");
+        if (ids.size() == 2) {
+            app.leaveHomeForTest(); app.setTab(Tab::None); sc.selected = ids[0]; sc.multi.clear(); run(3);
+            app.setMultiMode(true); app.toggleSelect(ids[1]); run(3);
+            CHECK(sc.selection().size() == 2 && sc.isSel(ids[0]) && sc.isSel(ids[1]), "two objects selected (%zu)", sc.selection().size());
+            run(200); shot("08l_multi_select");
+            Vec3 t0a, r0, s0, t0b;
+            sc.localTRS(*sc.find(ids[0]), t0a, r0, s0);
+            sc.localTRS(*sc.find(ids[1]), t0b, r0, s0);
+            // групповое гизмо: тянем по оси X
+            app.setGizmoMode(0);
+            app.dragGizmoForTest(0, 1.0f); run(2);
+            Vec3 t1a, t1b;
+            sc.localTRS(*sc.find(ids[0]), t1a, r0, s0);
+            sc.localTRS(*sc.find(ids[1]), t1b, r0, s0);
+            CHECK(std::fabs((t1a.x - t0a.x) - (t1b.x - t0b.x)) < 1e-3f && std::fabs(t1a.x - t0a.x) > 0.1f, "group move: %.3f / %.3f", t1a.x - t0a.x, t1b.x - t0b.x);
+            size_t before = sc.objects.size();
+            app.duplicateSelection(); run(2);
+            CHECK(sc.objects.size() == before + 2 && sc.selection().size() == 2, "group copy: %zu objects, %zu selected", sc.objects.size(), sc.selection().size());
+            app.setMultiMode(false);
+            sc.selected = ids[0]; sc.multi.clear();
+        }
+    }
+    {   // разрушение и новые VFX из меню
+        int mid = -1;
+        for (auto& op : sc.objects) if (op->type == ObjType::Model && !op->glass) { mid = op->id; break; }
+        CHECK(mid >= 0, "model for break");
+        if (mid >= 0) {
+            app.leaveHomeForTest(); sc.selected = mid; sc.multi.clear();
+            app.addItem(25); run(3);
+            Object* e = sc.find(sc.selected);
+            CHECK(e && e->type == ObjType::Effect && e->fx == FxKind::Break && e->fxTarget == mid, "break effect added for the selected model");
+            app.setTab(Tab::Fx); run(4);
+            shot("08m_break_panel");
+            sc.simulateTo(e ? e->fxStart + 30 : 40); run(2);
+            CHECK(sc.particles().chunkCount() > 0, "chunks appear (%d)", sc.particles().chunkCount());
+            run(30); shot("08n_break_chunks");
+            app.addItem(26); run(3);
+            Object* l = sc.find(sc.selected);
+            CHECK(l && l->fx == FxKind::Lightning, "lightning added");
+            app.setTab(Tab::Fx); run(4);
+            shot("08o_lightning_panel");
+            for (int k = 27; k <= 34; k++) { app.addItem(k); run(2); }
+            sc.resetEffects(); sc.simulateTo(40); run(6);
+            CHECK(sc.particles().count() > 20, "vfx particles alive (%d)", sc.particles().count());
+            shot("08p_vfx_all");
+        }
+    }
+    {   // окно «Новый проект»: FPS, формат, длительность
+        app.openNewProject(); run(3); shot("08k_new_project");
+        CHECK(app.modalOpen(), "new project dialog opens");
+        app.npFps_ = 2; app.npFormat_ = 1; app.npDur_ = 2; app.npRes_ = 0; run(2);
+        tapW("Создать"); run(4);
+        CHECK(!app.modalOpen() && sc.proj.fps == 60 && sc.proj.frameEnd == 1800, "new project 60 fps x 30 s: fps=%d end=%d", sc.proj.fps, sc.proj.frameEnd);
+        CHECK(sc.render.exportW == 1280 && sc.render.exportH == 720, "new project landscape 720p: %dx%d", sc.render.exportW, sc.render.exportH);
+    }
     printf(fails ? "FAILED %d\n" : "app tests OK\n", fails);
     return fails ? 1 : 0;
 }

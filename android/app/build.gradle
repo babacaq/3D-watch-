@@ -87,3 +87,26 @@ tasks.register('downloadPoseModel') {
     }
 }
 tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn 'downloadPoseModel' }
+
+// Точная модель позы (heavy, около 30 МБ) нужна для сложных движений, например танца. Не скачалась - приложение использует обычную.
+def poseHeavyFile = new File(projectDir, 'src/main/assets/pose_landmarker_heavy.task')
+tasks.register('downloadPoseModelHeavy') {
+    outputs.file(poseHeavyFile)
+    doLast {
+        if (poseHeavyFile.exists() && poseHeavyFile.length() > 10000000) return
+        try {
+            poseHeavyFile.parentFile.mkdirs()
+            def tmp = new File(poseHeavyFile.parentFile, 'pose_landmarker_heavy.task.part')
+            new URL('https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task').withInputStream { i ->
+                tmp.withOutputStream { o -> o << i }
+            }
+            if (tmp.length() < 10000000) throw new IOException("файл модели слишком мал: " + tmp.length())
+            tmp.renameTo(poseHeavyFile)
+            println "POSE MODEL HEAVY: скачана, " + poseHeavyFile.length() + " байт"
+        } catch (Exception e) {
+            println "POSE MODEL HEAVY WARNING: не удалось скачать точную модель позы: " + e
+            poseHeavyFile.delete()
+        }
+    }
+}
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn 'downloadPoseModelHeavy' }

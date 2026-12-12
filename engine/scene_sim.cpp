@@ -894,4 +894,121 @@ bool Scene::placeEffectOnSurface(int effectId, const SurfaceHit& h, bool followB
     return true;
 }
 
+
+// ============================================================ разрушение
+bool Scene::fractureSource(const Object& o, std::vector<FracTri>& out) const {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)models.size() || !models[(size_t)o.model].model) return false;
+    const Model& m = *models[(size_t)o.model].model;
+    for (size_t mi = 0; mi < m.meshes.size(); mi++) {
+        const MeshData& md = m.meshes[mi];
+        if (md.verts.empty() || md.indices.size() < 3 || md.alphaMode == 2) continue;
+        const bool skinned = md.skin >= 0 && o.anim && md.skin < (int)o.anim->jointMat.size();
+        Mat4 M = o.world * o.fit;
+        if (!skinned && o.anim) {
+            for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
+                if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), (int)mi) != m.nodes[ni].meshes.end()) { M = M * o.anim->world[ni]; break; }
+        }
+        const Texture* tex = md.texture >= 0 && md.texture < (int)m.textures.size() && !m.textures[(size_t)md.texture].rgba.empty() ? &m.textures[(size_t)md.texture] : nullptr;
+        std::vector<FracVert> fv(md.verts.size());
+        for (size_t vi = 0; vi < md.verts.size(); vi++) {
+            const Vertex& v = md.verts[vi];
+            Vec3 lp = skinned ? skinPoint(v, o.anim->jointMat[(size_t)md.skin]) : Vec3(v.p[0], v.p[1], v.p[2]);
+            fv[vi].p = transformPoint(M, lp);
+            Vec3 n = transformDir(M, Vec3(v.n[0], v.n[1], v.n[2]));
+            float nl = length(n);
+            fv[vi].n = nl > 1e-6f ? n * (1.f / nl) : Vec3(0, 1, 0);
+            float c[3] = {v.c[0] / 255.f, v.c[1] / 255.f, v.c[2] / 255.f};
+            if (tex) {
+                float u = v.uv[0] - std::floor(v.uv[0]), w = v.uv[1] - std::floor(v.uv[1]);
+                int px = std::min(tex->w - 1, (int)(u * (float)tex->w)), py = std::min(tex->h - 1, (int)(w * (float)tex->h));
+                const uint8_t* t = &tex->rgba[((size_t)py * (size_t)tex->w + (size_t)px) * 4];
+                for (int k = 0; k < 3; k++) { float x = t[k] / 255.f; if (tex->srgb) x = x * x * (0.35f + 0.65f * x); c[k] *= x; }  // sRGB -> линейный (приближение)
+            }
+            if (o.matOverride) for (int k = 0; k < 3; k++) c[k] = o.color[k];
+            else if (!tex && c[0] > 0.999f && c[1] > 0.999f && c[2] > 0.999f) for (int k = 0; k < 3; k++) c[k] = 0.72f;
+            for (int k = 0; k < 3; k++) fv[vi].c[k] = c[k];
+        }
+        for (size_t i = 0; i + 2 < md.indices.size(); i += 3) {
+            uint32_t a = md.indices[i], b = md.indices[i + 1], c = md.indices[i + 2];
+            if (a >= fv.size() || b >= fv.size() || c >= fv.size()) continue;
+            FracTri t;
+            t.v[0] = fv[a]; t.v[1] = fv[b]; t.v[2] = fv[c];
+            out.push_back(t);
+        }
+    }
+    return !out.empty();
+}
+
+bool Scene::findImpactFrame(int objId, int& frame, Vec3* where, Vec3* dir, float* speed) {
+    Object* tg = find(objId);
+    if (!tg || tg->type != ObjType::Model) return false;
+    const float keep = frame_;
+    const bool keepBaking = baking_;
+    baking_ = true;
+    const int f0 = proj.frameStart, f1 = proj.frameEnd, n = f1 - f0 + 1;
+    if (n < 3) { baking_ = keepBaking; return false; }
+    const float fps = (float)std::max(1, proj.fps);
+    struct Track { int id; std::vector<Vec3> p; float rad = 0.3f; Vec3 c; };
+    std::vector<Track> tr;
+    for (auto& op : objects) {
+        if (op->type != ObjType::Model || op->glass) continue;
+        Vec3 lo, hi;
+        if (!localBox(*op, lo, hi)) continue;
+        Track t; t.id = op->id; t.c = (lo + hi) * 0.5f;
+        tr.push_back(std::move(t));
+    }
+    std::vector<Vec3> tmin((size_t)n), tmax((size_t)n);
+    for (int i = 0; i < n; i++) {
+        evaluate((float)(f0 + i));
+        for (auto& t : tr) {
+            Object* o = find(t.id);
+            Mat4 M = o->world * o->fit;
+            t.p.push_back(transformPoint(M, t.c));
+            if (i == 0) { Vec3 lo, hi; localBox(*o, lo, hi); t.rad = std::max(0.05f, length(hi - lo) * 0.5f * length(transformDir(M, Vec3(1, 0, 0)))); }
+        }
+        Vec3 lo, hi;
+        localBox(*tg, lo, hi);
+        Mat4 M = tg->world * tg->fit;
+        Vec3 mn(1e9f, 1e9f, 1e9f), mx(-1e9f, -1e9f, -1e9f);
+        for (int c = 0; c < 8; c++) {
+            Vec3 q = transformPoint(M, Vec3(c & 1 ? hi.x : lo.x, c & 2 ? hi.y : lo.y, c & 4 ? hi.z : lo.z));
+            mn = Vec3(std::min(mn.x, q.x), std::min(mn.y, q.y), std::min(mn.z, q.z));
+            mx = Vec3(std::max(mx.x, q.x), std::max(mx.y, q.y), std::max(mx.z, q.z));
+        }
+        tmin[(size_t)i] = mn; tmax[(size_t)i] = mx;
+    }
+    bool found = false;
+    int bestI = 0;
+    Vec3 bw, bd;
+    float bs = 0;
+    for (auto& t : tr) {
+        for (int i = 2; i < n && (!found || i < bestI); i++) {
+            Vec3 v0 = (t.p[(size_t)i - 1] - t.p[(size_t)i - 2]) * fps, v1 = (t.p[(size_t)i] - t.p[(size_t)i - 1]) * fps;
+            float s0 = length(v0), s1 = length(v1);
+            if (s0 < 1.5f) continue;
+            if (!(s1 < 0.55f * s0 || dot(v0, v1) < 0.f)) continue;
+            if (t.id != objId) {  // другой предмет бьёт по цели: должен быть рядом с её габаритами
+                Vec3 q = t.p[(size_t)i];
+                Vec3 mn = tmin[(size_t)i], mx = tmax[(size_t)i];
+                Vec3 cl(std::max(mn.x, std::min(mx.x, q.x)), std::max(mn.y, std::min(mx.y, q.y)), std::max(mn.z, std::min(mx.z, q.z)));
+                if (length(q - cl) > t.rad + 0.35f) continue;
+            }
+            found = true; bestI = i; bw = t.p[(size_t)i]; bd = normalize(v0); bs = s0;
+            if (t.id != objId) {  // точка удара на поверхности цели: ближайшая к ударяющему
+                Vec3 mn = tmin[(size_t)i], mx = tmax[(size_t)i];
+                bw = Vec3(std::max(mn.x, std::min(mx.x, bw.x)), std::max(mn.y, std::min(mx.y, bw.y)), std::max(mn.z, std::min(mx.z, bw.z)));
+            }
+            break;
+        }
+    }
+    baking_ = keepBaking;
+    evaluate(keep);
+    if (!found) return false;
+    frame = f0 + bestI;
+    if (where) *where = bw;
+    if (dir) *dir = bd;
+    if (speed) *speed = bs;
+    return true;
+}
+
 }  // namespace eng

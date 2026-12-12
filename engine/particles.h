@@ -2,12 +2,13 @@
 #pragma once
 #include <vector>
 
+#include "fracture.h"
 #include "gl_api.h"
 #include "math3d.h"
 
 namespace eng {
 
-enum PType { P_FIRE = 0, P_SMOKE = 1, P_FLASH = 2, P_SPARK = 3, P_DUST = 4, P_BLOOD = 5 };
+enum PType { P_FIRE = 0, P_SMOKE = 1, P_FLASH = 2, P_SPARK = 3, P_DUST = 4, P_BLOOD = 5, P_GLOW = 6, P_RING = 7, P_SEG = 8 };
 
 struct Particle {
     Vec3 pos, vel;
@@ -16,6 +17,7 @@ struct Particle {
     float rot = 0, rotVel = 0;
     float seed = 0, drag = 0, buoy = 0, alpha = 1;
     int type = P_FIRE;
+    float col[3] = {1, 1, 1};  // оттенок (свечение, кольцо, молния)
 };
 
 struct Shard {
@@ -23,6 +25,17 @@ struct Shard {
     Quat q;
     float seed = 0;
     float th = 0.005f;  // толщина стекла, м
+    bool rest = false;
+};
+
+// Кусок разрушенного предмета: твёрдое тело (вершины относительно центра), падает и катится по земле.
+struct Chunk {
+    Vec3 pos, vel, spin;
+    Quat q;
+    std::vector<FracVert> v;
+    std::vector<Vec3> contact;  // крайние точки для столкновения с землёй
+    float radius = 0.1f;
+    int still = 0;
     bool rest = false;
 };
 
@@ -66,6 +79,18 @@ public:
     // стекло: осколки по плоскости (центр c, оси u, v, нормаль n, полуразмеры hu, hv); удар в точке impact толкает вдоль push
     void glassBreak(Vec3 c, Vec3 u, Vec3 v, Vec3 n, float hu, float hv, Vec3 impact, Vec3 push, float power, float shardScale);
     int shardCount() const { return (int)shards_.size(); }
+    // разрушение: куски падают и катятся; impact - точка удара, push - направление удара
+    void spawnChunks(const std::vector<FracChunk>& chunks, Vec3 impact, Vec3 push, float power, float bounce, float friction);
+    int chunkCount() const { return (int)chunks_.size(); }
+    const Chunk* chunk(int i) const { return i >= 0 && i < (int)chunks_.size() ? &chunks_[(size_t)i] : nullptr; }
+    // VFX: tint - цвет (rgb)
+    void lightning(Vec3 pos, Vec3 dir, float scale, float power, const float* tint, int variant);
+    void shockwave(Vec3 pos, float scale, float power, const float* tint);
+    void auraEmit(Vec3 pos, float scale, float dt, float* acc, int variant, const float* tint);
+    void slashStep(Vec3 pos, Vec3 axisU, Vec3 axisV, float scale, float a0, float a1, const float* tint);
+    void portalEmit(Vec3 pos, Vec3 axisU, Vec3 axisV, float scale, float dt, float* acc, const float* tint);
+    void dustBurst(Vec3 pos, float scale, float power);
+    void addImpactSparks(Vec3 pos, float scale, float power);
     void setSun(Vec3 d) { sun_ = d; }
     void impact(Vec3 pos, Vec3 normal, float speed, bool dust);
     void smokePuff(Vec3 pos, float size, float life);
@@ -94,6 +119,12 @@ private:
     GLint shVP_ = -1, shCam_ = -1, shSun_ = -1, shLight_ = -1, shOut_ = -1;
     Vec3 sun_{0.4f, 0.8f, 0.4f};
     void drawShards(const Mat4& vp, Vec3 cam);
+    std::vector<Chunk> chunks_;
+    float chunkBounce_ = 0.25f, chunkFric_ = 0.6f;
+    GLuint chProg_ = 0, chVao_ = 0, chBuf_ = 0;
+    GLint chVP_ = -1, chSun_ = -1, chLight_ = -1, chOut_ = -1;
+    void drawChunks(const Mat4& vp);
+    void updateChunks(float dt, float groundY);
     void updateShards(float dt, float groundY);
     std::vector<Splat> splats_;
     GLuint splatProg_ = 0, splatVao_ = 0, splatBuf_ = 0;

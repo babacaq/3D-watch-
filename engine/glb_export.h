@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "scene.h"
@@ -14,10 +15,19 @@ struct GlbOptions {
     bool mesh = true;         // сетка, кожа, материалы и текстуры (иначе только скелет и анимация)
     bool rootMotion = true;   // узел Root с движением объекта по сцене; иначе модель в исходном масштабе на месте
     std::string animName = "PrismLab";
+    const std::vector<int>* onlyItems = nullptr;  // если задано: из предметов берутся только эти (при экспорте нескольких персонажей у предмета один владелец)
 };
 
 // Каждый кадр диапазона запекается из текущей сцены: клипы, ключи костей и рэгдолл. Ткань (вершинная) в glTF не попадает.
 // Сцена временно перематывается и возвращается на прежний кадр.
 bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vector<uint8_t>& out, std::string& err);
+
+// Несколько персонажей (драка, толпа): у каждого свой скелет и клип, предметы достаются тому, у кого были в руках дольше всего;
+// брошенные и переданные предметы запекаются в мировых координатах. Все персонажи собираются в один GLB.
+// separate: вернуть отдельный файл на каждого (files[i].first - имя, files[i].second - GLB).
+bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOptions& opt, bool separate, std::vector<std::pair<std::string, std::vector<uint8_t>>>& files, std::string& err);
+
+// Склейка нескольких GLB в один (индексы узлов, мешей, материалов, текстур, скинов и анимаций сдвигаются).
+bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err);
 
 }  // namespace eng

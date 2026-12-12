@@ -3,8 +3,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <functional>
+#include <map>
 
+#include "json.h"
 #include "png_writer.h"
 
 namespace eng {
@@ -82,6 +85,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     struct ItemBake {
         int id = -1;
         std::vector<Mat4> rel;  // положение предмета относительно модели по кадрам
+        std::vector<Mat4> world;  // положение предмета в сцене по кадрам (для брошенных и переданных предметов)
+        std::vector<int> act;     // кость, к которой предмет прицеплен в этом кадре (-1 - не прицеплен к этой модели)
         bool constBone = true;  // всё время прицеплен к одной кости с неизменным смещением
         int node = -2;
         Mat4 off;
@@ -93,7 +98,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             if (it->id == objectId || it->type != ObjType::Model || it->model < 0 || it->model >= (int)sc.models.size() || !sc.models[it->model].model) continue;
             bool att = false;
             for (auto& pk : it->parents) if (pk.parent == objectId && pk.frame <= f1) att = true;
-            if (att) { ItemBake b; b.id = it->id; b.rel.resize((size_t)F); items.push_back(std::move(b)); }
+            if (att && opt.onlyItems && std::find(opt.onlyItems->begin(), opt.onlyItems->end(), it->id) == opt.onlyItems->end()) att = false;
+            if (att) { ItemBake b; b.id = it->id; b.rel.resize((size_t)F); b.world.resize((size_t)F); b.act.assign((size_t)F, -1); items.push_back(std::move(b)); }
         }
     }
     std::vector<std::vector<Vec3>> T(N, std::vector<Vec3>((size_t)F)), S(N, std::vector<Vec3>((size_t)F));
@@ -121,7 +127,9 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 const Object* it = sc.find(b.id);
                 if (!it) { b.constBone = false; b.rel[(size_t)k] = Mat4(); continue; }
                 b.rel[(size_t)k] = invRoot * it->world;
+                b.world[(size_t)k] = it->world;
                 const ParentKey* pk = sc.activeParent(*it, (float)(f0 + k));
+                if (pk && pk->parent == objectId) b.act[(size_t)k] = pk->node;
                 if (!pk || pk->parent != objectId || pk->node < 0) b.constBone = false;
                 else if (k == 0 || b.node == -2) { b.node = pk->node; b.off = pk->offset; }
                 else if (pk->node != b.node) b.constBone = false;
@@ -276,6 +284,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         }
     }
     // ---- прицепленные предметы ----
+    std::vector<int> worldItems;
     struct ItemOut { int cont; size_t bi; };
     std::vector<ItemOut> itemOut;
     for (size_t bi = 0; bi < items.size(); bi++) {
@@ -313,10 +322,29 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         }
         Vec3 bt, bs;
         Quat bq;
-        decompose(b.constBone ? b.off : b.rel[0], bt, bq, bs);
+        const bool worldBake = !b.constBone && opt.rootMotion;  // брошен, поднят или передан: в мировых координатах рядом с Root, а не вслед за персонажем
+        decompose(b.constBone ? b.off : (worldBake ? b.world[0] : b.rel[0]), bt, bq, bs);
+        // подсказка для Godot: когда и к какой кости предмет был в руке (BoneAttachment3D / RemoteTransform3D)
+        std::string extras;
+        {
+            std::string ev;
+            int cur = -1, st = 0;
+            for (int k = 0; k <= F; k++) {
+                int a = k < F ? b.act[(size_t)k] : -1;
+                if (k == F || a != cur) {
+                    if (cur >= 0) {
+                        if (!ev.empty()) ev += ",";
+                        ev += "{\"bone\":\"" + esc(m.nodes[(size_t)std::min(cur, N - 1)].name) + "\",\"from\":" + num((double)st / fps) + ",\"to\":" + num((double)k / fps) + "}";
+                    }
+                    cur = a; st = k;
+                }
+            }
+            extras = ",\"extras\":{\"prismlab_item\":true,\"world_baked\":" + std::string(worldBake ? "true" : "false") + ",\"held\":[" + ev + "]}";
+        }
         extraNodes.insert(extraNodes.begin() + (long)(cont - (N + (opt.rootMotion ? 1 : 0))),
-                          "{\"name\":\"" + esc(it->name) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(bt) + ",\"rotation\":" + quats(normalize(bq)) + ",\"scale\":" + vec3s(bs) + "}");
+                          "{\"name\":\"" + esc(it->name) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(bt) + ",\"rotation\":" + quats(normalize(bq)) + ",\"scale\":" + vec3s(bs) + extras + "}");
         if (b.constBone && b.node >= 0 && b.node < N) kids[(size_t)b.node].push_back(cont);
+        else if (worldBake) worldItems.push_back(cont);
         else if (opt.rootMotion) kids[(size_t)N].push_back(cont);
         else topNodes.push_back(cont);
         itemOut.push_back({cont, bi});
@@ -378,8 +406,9 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             if (b.constBone) continue;  // прицеплен к кости: двигается вместе с ней
             std::vector<Vec3> it((size_t)F), is((size_t)F);
             std::vector<Quat> iq((size_t)F);
+            const bool worldBake = opt.rootMotion;
             for (int k = 0; k < F; k++) {
-                decompose(b.rel[(size_t)k], it[(size_t)k], iq[(size_t)k], is[(size_t)k]);
+                decompose(worldBake ? b.world[(size_t)k] : b.rel[(size_t)k], it[(size_t)k], iq[(size_t)k], is[(size_t)k]);
                 if (k > 0 && dot(iq[(size_t)k], iq[(size_t)k - 1]) < 0) iq[(size_t)k] = Quat(-iq[(size_t)k].x, -iq[(size_t)k].y, -iq[(size_t)k].z, -iq[(size_t)k].w);
             }
             genChans(io.cont, it[0], iq[0], is[0], it, iq, is, true);
@@ -394,7 +423,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
 
     // ---- сборка JSON ----
     std::string top;
-    if (opt.rootMotion) top = std::to_string(N);
+    if (opt.rootMotion) { top = std::to_string(N); for (int wi : worldItems) top += "," + std::to_string(wi); }
     else top = childList(topNodes);
     std::string j = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"PrismLab\"},\"scene\":0,\"scenes\":[{\"name\":\"" + esc(sc.name) + "\",\"nodes\":[" + top + "]}],\"nodes\":[" + jNodes + "]";
     if (!jMeshes.empty()) j += ",\"meshes\":[" + jMeshes + "]";
@@ -416,6 +445,211 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     out.insert(out.end(), js.begin(), js.end());
     u32((uint32_t)w.bin.size()); u32(0x004E4942);
     out.insert(out.end(), w.bin.begin(), w.bin.end());
+    return true;
+}
+
+// ============================================================ несколько персонажей
+namespace {
+
+void dumpJson(const Json& j, std::string& o) {
+    switch (j.type) {
+        case Json::Null: o += "null"; break;
+        case Json::Bool: o += j.b ? "true" : "false"; break;
+        case Json::Num: o += num(j.num); break;
+        case Json::Str: o += "\"" + esc(j.str) + "\""; break;
+        case Json::Arr:
+            o += "[";
+            for (size_t i = 0; i < j.arr.size(); i++) { if (i) o += ","; dumpJson(j.arr[i], o); }
+            o += "]";
+            break;
+        case Json::Obj:
+            o += "{";
+            for (size_t i = 0; i < j.obj.size(); i++) { if (i) o += ","; o += "\"" + esc(j.obj[i].first) + "\":"; dumpJson(j.obj[i].second, o); }
+            o += "}";
+            break;
+    }
+}
+
+Json* member(Json& o, const char* k) {
+    for (auto& p : o.obj) if (p.first == k) return &p.second;
+    return nullptr;
+}
+void setMember(Json& o, const char* k, Json v) {
+    if (Json* m = member(o, k)) { *m = std::move(v); return; }
+    o.type = Json::Obj;
+    o.obj.emplace_back(k, std::move(v));
+}
+Json numJ(double d) { Json j; j.type = Json::Num; j.num = d; return j; }
+void addTo(Json& j, const char* k, int d) {
+    if (Json* m = member(j, k)) if (m->type == Json::Num) m->num += d;
+}
+
+bool readGlb(const std::vector<uint8_t>& g, Json& js, std::vector<uint8_t>& bin) {
+    if (g.size() < 20 || std::memcmp(g.data(), "glTF", 4) != 0) return false;
+    auto rd = [&](size_t o) { return (uint32_t)g[o] | ((uint32_t)g[o + 1] << 8) | ((uint32_t)g[o + 2] << 16) | ((uint32_t)g[o + 3] << 24); };
+    size_t off = 12;
+    bool gotJson = false;
+    while (off + 8 <= g.size()) {
+        uint32_t len = rd(off), type = rd(off + 4);
+        off += 8;
+        if (off + len > g.size()) return false;
+        if (type == 0x4E4F534A) {
+            JsonParser p((const char*)&g[off], len);
+            if (!p.parse(js)) return false;
+            gotJson = true;
+        } else if (type == 0x004E4942 && bin.empty()) bin.assign(g.begin() + (long)off, g.begin() + (long)(off + len));
+        off += len;
+    }
+    return gotJson;
+}
+
+}  // namespace
+
+bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err) {
+    if (parts.empty()) { err = "Нечего склеивать"; return false; }
+    Json R;
+    R.type = Json::Obj;
+    Json asset; asset.type = Json::Obj;
+    { Json v; v.type = Json::Str; v.str = "2.0"; setMember(asset, "version", v); Json g; g.type = Json::Str; g.str = "PrismLab"; setMember(asset, "generator", g); }
+    setMember(R, "asset", asset);
+    const char* arrays[] = {"nodes", "meshes", "skins", "materials", "textures", "images", "samplers", "animations", "accessors", "bufferViews"};
+    for (const char* a : arrays) { Json e; e.type = Json::Arr; setMember(R, a, e); }
+    std::vector<uint8_t> bin;
+    Json sceneNodes; sceneNodes.type = Json::Arr;
+    for (size_t pi = 0; pi < parts.size(); pi++) {
+        Json J;
+        std::vector<uint8_t> B;
+        if (!readGlb(parts[pi], J, B)) { err = "Не удалось собрать части сцены"; return false; }
+        auto cnt = [&](const char* k) { return (int)(member(R, k) ? member(R, k)->arr.size() : 0); };
+        const int nodeBase = cnt("nodes"), meshBase = cnt("meshes"), skinBase = cnt("skins"), matBase = cnt("materials"), texBase = cnt("textures"),
+                  imgBase = cnt("images"), smpBase = cnt("samplers"), accBase = cnt("accessors"), viewBase = cnt("bufferViews");
+        while (bin.size() % 4) bin.push_back(0);
+        const int binBase = (int)bin.size();
+        bin.insert(bin.end(), B.begin(), B.end());
+        auto sub = [&](const char* k) -> Json* { return member(J, k); };
+        if (Json* v = sub("bufferViews")) for (Json& e : v->arr) { addTo(e, "byteOffset", binBase); if (!e.has("byteOffset")) setMember(e, "byteOffset", numJ(binBase)); addTo(e, "buffer", 0); }
+        if (Json* v = sub("accessors")) for (Json& e : v->arr) addTo(e, "bufferView", viewBase);
+        if (Json* v = sub("images")) for (Json& e : v->arr) addTo(e, "bufferView", viewBase);
+        if (Json* v = sub("textures")) for (Json& e : v->arr) { addTo(e, "sampler", smpBase); addTo(e, "source", imgBase); }
+        if (Json* v = sub("materials")) for (Json& e : v->arr) {
+            if (Json* pb = member(e, "pbrMetallicRoughness")) {
+                if (Json* t = member(*pb, "baseColorTexture")) addTo(*t, "index", texBase);
+                if (Json* t = member(*pb, "metallicRoughnessTexture")) addTo(*t, "index", texBase);
+            }
+            for (const char* k : {"normalTexture", "occlusionTexture", "emissiveTexture"}) if (Json* t = member(e, k)) addTo(*t, "index", texBase);
+        }
+        if (Json* v = sub("meshes")) for (Json& e : v->arr) if (Json* pr = member(e, "primitives")) for (Json& p : pr->arr) {
+            if (Json* at = member(p, "attributes")) for (auto& kv : at->obj) if (kv.second.type == Json::Num) kv.second.num += accBase;
+            addTo(p, "indices", accBase);
+            addTo(p, "material", matBase);
+        }
+        if (Json* v = sub("skins")) for (Json& e : v->arr) {
+            addTo(e, "inverseBindMatrices", accBase);
+            addTo(e, "skeleton", nodeBase);
+            if (Json* jn = member(e, "joints")) for (Json& x : jn->arr) x.num += nodeBase;
+        }
+        if (Json* v = sub("nodes")) for (Json& e : v->arr) {
+            addTo(e, "mesh", meshBase);
+            addTo(e, "skin", skinBase);
+            if (Json* ch = member(e, "children")) for (Json& x : ch->arr) x.num += nodeBase;
+        }
+        std::string anim = pi < names.size() ? names[pi] : "";
+        if (Json* v = sub("animations")) for (Json& e : v->arr) {
+            if (Json* sm = member(e, "samplers")) for (Json& x : sm->arr) { addTo(x, "input", accBase); addTo(x, "output", accBase); }
+            if (Json* chn = member(e, "channels")) for (Json& x : chn->arr) if (Json* tg = member(x, "target")) addTo(*tg, "node", nodeBase);
+            if (!anim.empty()) { Json nm; nm.type = Json::Str; nm.str = anim; setMember(e, "name", nm); }
+        }
+        // контейнер персонажа: у каждого свой корень с именем, чтобы одинаковые имена костей не путались
+        Json roots; roots.type = Json::Arr;
+        if (Json* sc = sub("scenes")) if (!sc->arr.empty()) if (Json* sn = member(sc->arr[0], "nodes")) for (Json& x : sn->arr) roots.arr.push_back(numJ(x.num + nodeBase));
+        auto append = [&](const char* k) {
+            Json* dst = member(R, k);
+            if (Json* src = sub(k)) for (Json& e : src->arr) dst->arr.push_back(std::move(e));
+        };
+        append("nodes"); append("meshes"); append("skins"); append("materials"); append("textures"); append("images"); append("samplers");
+        append("animations"); append("accessors"); append("bufferViews");
+        Json cont; cont.type = Json::Obj;
+        { Json nm; nm.type = Json::Str; nm.str = anim.empty() ? "Character" + std::to_string(pi + 1) : anim; setMember(cont, "name", nm); }
+        setMember(cont, "children", roots);
+        member(R, "nodes")->arr.push_back(cont);
+        sceneNodes.arr.push_back(numJ((double)member(R, "nodes")->arr.size() - 1));
+    }
+    Json scn; scn.type = Json::Obj;
+    { Json nm; nm.type = Json::Str; nm.str = "PrismLab"; setMember(scn, "name", nm); }
+    setMember(scn, "nodes", sceneNodes);
+    Json scenes; scenes.type = Json::Arr; scenes.arr.push_back(scn);
+    setMember(R, "scenes", scenes);
+    setMember(R, "scene", numJ(0));
+    Json bufs; bufs.type = Json::Arr;
+    { Json b; b.type = Json::Obj; setMember(b, "byteLength", numJ((double)bin.size())); bufs.arr.push_back(b); }
+    setMember(R, "buffers", bufs);
+    for (const char* a : arrays) if (Json* m = member(R, a)) if (m->arr.empty()) {
+        for (size_t i = 0; i < R.obj.size(); i++) if (R.obj[i].first == a) { R.obj.erase(R.obj.begin() + (long)i); break; }
+    }
+    std::string js;
+    dumpJson(R, js);
+    while (js.size() % 4) js += ' ';
+    while (bin.size() % 4) bin.push_back(0);
+    uint32_t total = 12 + 8 + (uint32_t)js.size() + 8 + (uint32_t)bin.size();
+    out.clear();
+    out.reserve(total);
+    auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; b++) out.push_back((uint8_t)(v >> (8 * b))); };
+    u32(0x46546C67); u32(2); u32(total);
+    u32((uint32_t)js.size()); u32(0x4E4F534A);
+    out.insert(out.end(), js.begin(), js.end());
+    u32((uint32_t)bin.size()); u32(0x004E4942);
+    out.insert(out.end(), bin.begin(), bin.end());
+    return true;
+}
+
+bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOptions& opt, bool separate, std::vector<std::pair<std::string, std::vector<uint8_t>>>& files, std::string& err) {
+    files.clear();
+    if (chars.empty()) { err = "В сцене нет персонажей со скелетом"; return false; }
+    const int f0 = std::min(opt.f0, opt.f1), f1 = std::max(opt.f0, opt.f1);
+    // у каждого предмета один владелец: тот, у кого он был прицеплен больше всего кадров
+    std::map<int, std::vector<int>> owned;  // персонаж -> предметы
+    if (opt.mesh) {
+        for (auto& op : sc.objects) {
+            const Object* it = op.get();
+            if (it->type != ObjType::Model || std::find(chars.begin(), chars.end(), it->id) != chars.end()) continue;
+            std::map<int, int> frames;
+            for (int f = f0; f <= f1; f++) {
+                const ParentKey* pk = sc.activeParent(*it, (float)f);
+                if (pk && std::find(chars.begin(), chars.end(), pk->parent) != chars.end()) frames[pk->parent]++;
+            }
+            int best = -1, bc = 0;
+            for (auto& kv : frames) if (kv.second > bc) { bc = kv.second; best = kv.first; }
+            if (best >= 0) owned[best].push_back(it->id);
+        }
+    }
+    std::vector<std::vector<uint8_t>> parts;
+    std::vector<std::string> names;
+    std::map<std::string, int> used;
+    for (int id : chars) {
+        const Object* o = sc.find(id);
+        if (!o) continue;
+        GlbOptions op = opt;
+        std::string nm = o->name.empty() ? "Character" : o->name;
+        for (char& ch : nm) if (!(std::isalnum((unsigned char)ch) || ch == '_' || ch == '-' || (unsigned char)ch >= 0x80)) ch = '_';
+        int n = ++used[nm];
+        if (n > 1) nm += "_" + std::to_string(n);
+        op.animName = nm;
+        static thread_local std::vector<int> only;
+        only = owned[id];
+        op.onlyItems = &only;
+        std::vector<uint8_t> glb;
+        if (!exportSkeletalGlb(sc, id, op, glb, err)) { err = "«" + nm + "»: " + err; return false; }
+        parts.push_back(std::move(glb));
+        names.push_back(nm);
+    }
+    if (parts.empty()) { err = "В сцене нет персонажей со скелетом"; return false; }
+    if (separate || parts.size() == 1) {
+        for (size_t i = 0; i < parts.size(); i++) files.emplace_back(names[i], std::move(parts[i]));
+        return true;
+    }
+    std::vector<uint8_t> all;
+    if (!mergeGlbs(parts, names, all, err)) return false;
+    files.emplace_back("Scene", std::move(all));
     return true;
 }
 

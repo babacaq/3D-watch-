@@ -342,6 +342,49 @@ void Scene::updateVideos(float f) {
     }
 }
 
+// Камеры: угол обзора по ключам, слежение за объектом, тряска. Всё зависит только от кадра (можно листать шкалу в любую сторону).
+float Scene::sampleScalarKeys(const std::vector<ScalarKey>& k, float f, float def) {
+    if (k.empty()) return def;
+    if (f <= (float)k.front().frame) return k.front().v;
+    if (f >= (float)k.back().frame) return k.back().v;
+    size_t i = 0;
+    while (i + 1 < k.size() && (float)k[i + 1].frame <= f) i++;
+    const ScalarKey &a = k[i], &b = k[std::min(i + 1, k.size() - 1)];
+    float t = b.frame > a.frame ? (f - (float)a.frame) / (float)(b.frame - a.frame) : 1.f;
+    if (a.ease == 2) t = 0.f;
+    else if (a.ease == 1) t = t * t * (3.f - 2.f * t);
+    return a.v + (b.v - a.v) * t;
+}
+
+void Scene::evalCameras(float f) {
+    for (auto& op : objects) {
+        Object& o = *op;
+        if (o.type != ObjType::Camera) continue;
+        o.fovNow = clampf(sampleScalarKeys(o.fovKeys, f, o.fovDeg), 5.f, 150.f);
+        Vec3 pos = transformPoint(o.world, {0, 0, 0});
+        bool changed = false;
+        Mat4 w = o.world;
+        if (o.lookAtId >= 0 && o.lookAtId != o.id) {
+            if (const Object* tg = find(o.lookAtId)) {
+                Vec3 c = transformPoint(tg->world, {0, 0, 0});
+                if (tg->type == ObjType::Model) c = c + Vec3(0, 0.9f * std::max(0.1f, tg->s.y), 0);  // не в пятки, а в центр тела
+                if (length(c - pos) > 1e-3f) { w = inverse(lookAt(pos, c, {0, 1, 0})); changed = true; }
+            }
+        }
+        if (o.shake > 0.001f) {
+            float t = f / (float)std::max(1, proj.fps) * 7.f * std::max(0.1f, o.shakeSpeed);
+            float a = o.shake * 0.035f;  // до ~2° при максимуме
+            float yaw = a * (std::sin(t * 1.0f + 1.3f) * 0.6f + std::sin(t * 2.3f + 0.4f) * 0.3f + std::sin(t * 4.1f) * 0.1f);
+            float pit = a * (std::sin(t * 1.2f + 2.1f) * 0.6f + std::sin(t * 2.7f + 1.1f) * 0.3f + std::sin(t * 3.7f + 0.2f) * 0.1f);
+            float rol = a * 0.5f * std::sin(t * 0.9f + 0.7f);
+            Mat4 rot = trs(Vec3(0, 0, 0), quatEuler(pit, yaw, rol), Vec3(1, 1, 1));
+            w = w * rot;
+            changed = true;
+        }
+        if (changed) o.world = w;
+    }
+}
+
 void Scene::evalMaterialKeys(float f) {
     for (auto& op : objects) {
         Object& o = *op;
@@ -452,21 +495,44 @@ int Scene::addCamera() {
 }
 
 int Scene::addEffect(FxKind k) {
-    static const char* names[] = {"Огонь", "Дым", "Вспышка", "Взрыв", "Искры", "Кровь", "Разбитое стекло"};
+    static const char* names[] = {"Огонь", "Дым", "Вспышка", "Взрыв", "Искры", "Кровь", "Разбитое стекло", "Разрушение", "Молния", "Ударная волна", "Аура", "Росчерк", "Портал", "Облако пыли"};
     Object* o = new Object();
     o->id = nextId_++;
     o->type = ObjType::Effect;
     o->fx = k;
     o->name = uniqueName(names[(int)k]);
     o->fxStart = (int)std::lround(frame_);
-    o->fxEnd = k == FxKind::Explosion || k == FxKind::Muzzle || k == FxKind::Blood || k == FxKind::Glass ? o->fxStart + (k == FxKind::Muzzle ? 24 : 12) : proj.frameEnd;
+    {
+        const bool shortFx = k == FxKind::Explosion || k == FxKind::Muzzle || k == FxKind::Blood || k == FxKind::Glass || k == FxKind::Break || k == FxKind::Lightning ||
+                             k == FxKind::Shockwave || k == FxKind::Slash || k == FxKind::Dust;
+        o->fxEnd = shortFx ? o->fxStart + (k == FxKind::Muzzle ? 24 : (k == FxKind::Slash ? 6 : 12)) : proj.frameEnd;
+    }
     if (k == FxKind::Muzzle) o->fxRate = 4;
+    if (k == FxKind::Lightning) { o->fxColor[0] = 0.55f; o->fxColor[1] = 0.7f; o->fxColor[2] = 1.f; o->fxPower = 1.f; }
+    if (k == FxKind::Shockwave) { o->fxColor[0] = 1.f; o->fxColor[1] = 0.85f; o->fxColor[2] = 0.6f; o->fxPower = 1.f; }
+    if (k == FxKind::Aura) { o->fxColor[0] = 0.55f; o->fxColor[1] = 0.35f; o->fxColor[2] = 1.f; }
+    if (k == FxKind::Slash) { o->fxColor[0] = 0.8f; o->fxColor[1] = 0.9f; o->fxColor[2] = 1.f; }
+    if (k == FxKind::Portal) { o->fxColor[0] = 0.4f; o->fxColor[1] = 0.8f; o->fxColor[2] = 1.f; }
+    if (k == FxKind::Break) {  // по умолчанию ломает выбранную модель, иначе последнюю добавленную
+        const Object* sel = find(selected);
+        if (sel && sel->type == ObjType::Model && !sel->glass) o->fxTarget = sel->id;
+        else for (auto& q : objects) if (q->type == ObjType::Model && !q->glass) o->fxTarget = q->id;
+        o->fxPower = 1.f;
+    }
     if (k == FxKind::Glass) {  // по умолчанию бьёт в последнее добавленное стекло
         for (auto& q : objects) if (q->glass) { o->fxTarget = q->id; }
         o->fxPower = 1.f;
     }
     o->t = {0, 0.2f, 0};
-    if (k == FxKind::Muzzle || k == FxKind::Sparks || k == FxKind::Blood || k == FxKind::Glass) o->t = {0, 1.f, 0};
+    if (k == FxKind::Muzzle || k == FxKind::Sparks || k == FxKind::Blood || k == FxKind::Glass || k == FxKind::Break || k == FxKind::Slash) o->t = {0, 1.f, 0};
+    if (k == FxKind::Lightning || k == FxKind::Shockwave || k == FxKind::Dust || k == FxKind::Aura) o->t = {0, 0.02f, 0};
+    if (k == FxKind::Portal) o->t = {0, 1.1f, 0};
+    if (k == FxKind::Break) {
+        if (const Object* g = find(o->fxTarget)) {  // точка удара - у середины предмета, сзади по оси Z
+            Vec3 lo, hi;
+            if (localBox(*g, lo, hi)) { Vec3 mid = transformPoint(g->world * g->fit, (lo + hi) * 0.5f); o->t = mid + Vec3(0, 0, 0.6f); o->r = Vec3(0, 3.14159265f, 0); }
+        }
+    }
     if (k == FxKind::Glass) {
         if (const Object* g = find(o->fxTarget)) { Vec3 gt, gr, gs; localTRS(*g, gt, gr, gs); o->t = gt + Vec3(0, 0, 0.5f); o->r = Vec3(0, 3.14159265f, 0); }
     }
@@ -497,8 +563,8 @@ int Scene::duplicate(int id) {
     std::memcpy(o->color, s->color, sizeof o->color);
     o->metallic = s->metallic; o->roughness = s->roughness; o->emission = s->emission; o->castShadow = s->castShadow; o->glass = s->glass; o->glassAlpha = s->glassAlpha; o->fxTarget = s->fxTarget;
     o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
-    o->fovDeg = s->fovDeg; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
-    o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks;
+    o->fovDeg = s->fovDeg; o->fovKeys = s->fovKeys; o->lookAtId = s->lookAtId; o->shake = s->shake; o->shakeSpeed = s->shakeSpeed; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
+    o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->fxCount = s->fxCount; o->fxFocus = s->fxFocus; o->fxBounce = s->fxBounce; o->fxFriction = s->fxFriction; std::memcpy(o->fxColor, s->fxColor, sizeof o->fxColor); o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks;
     o->name = uniqueName(s->name);
     for (auto& k : o->keys) k.t = k.t + Vec3(0.5f, 0, 0.5f);
     int nid = o->id;
@@ -851,7 +917,7 @@ void Scene::evaluate(float f) {
     std::vector<char> state(objects.size(), 0);
     for (auto& o : objects) worldOf(*o, f, state);
     for (auto& o : objects)
-        if (o->type == ObjType::Effect && o->fx == FxKind::Glass && o->visibleNow && f >= (float)o->fxStart)
+        if (o->type == ObjType::Effect && (o->fx == FxKind::Glass || o->fx == FxKind::Break) && o->visibleNow && f >= (float)o->fxStart)
             if (Object* tg = find(o->fxTarget)) tg->visibleNow = false;
     if (!baking_) {
         for (auto& o : objects) {
@@ -864,6 +930,7 @@ void Scene::evaluate(float f) {
         }
     }
     evalMaterialKeys(f);
+    evalCameras(f);
     if (!baking_) updateVideos(f);
 }
 
@@ -918,6 +985,50 @@ void Scene::stepEffects(int f) {
                         fx_.glassBreak(c, u, v, n, hu, hv, imp, dir, o.fxPower, sc);
                     }
                     break;
+                case FxKind::Break:
+                    if (sub == 0 && f == o.fxStart) {
+                        if (const Object* tg = find(o.fxTarget)) {
+                            std::vector<FracTri> tris;
+                            if (fractureSource(*tg, tris)) {
+                                FractureOptions fo;
+                                fo.pieces = o.fxCount; fo.hasImpact = true; fo.impact = pos; fo.focus = o.fxFocus;
+                                fo.seed = hash3((uint32_t)o.id, (uint32_t)o.fxStart, 77u);
+                                auto chunks = fractureTriangles(std::move(tris), fo);
+                                fx_.spawnChunks(chunks, pos, dir, o.fxPower, o.fxBounce, o.fxFriction);
+                                Vec3 lo, hi;
+                                float dsz = 1.f;
+                                if (localBox(*tg, lo, hi)) dsz = std::max(0.3f, length(hi - lo) * 0.5f * length(transformDir(tg->world * tg->fit, {1, 0, 0})));
+                                fx_.dustBurst(pos, 0.5f * dsz, 0.8f + 0.4f * o.fxPower);
+                                fx_.addImpactSparks(pos, dsz, o.fxPower);
+                            }
+                        }
+                    }
+                    break;
+                case FxKind::Lightning: {
+                    bool shot = o.fxRate <= 0 ? f == o.fxStart : ((f - o.fxStart) % o.fxRate == 0);
+                    if (sub == 0 && shot) fx_.lightning(pos, dir, sc, o.fxPower, o.fxColor, o.fxVariant);
+                    break;
+                }
+                case FxKind::Shockwave:
+                    if (sub == 0 && f == o.fxStart) fx_.shockwave(pos, sc, o.fxPower, o.fxColor);
+                    break;
+                case FxKind::Aura: fx_.auraEmit(pos, sc, dt, o.fxAcc, o.fxVariant, o.fxColor); break;
+                case FxKind::Portal: {
+                    Vec3 ax = normalize(transformDir(o.world, {1, 0, 0})), ay = normalize(transformDir(o.world, {0, 1, 0}));
+                    fx_.portalEmit(pos, ax, ay, sc, dt, o.fxAcc, o.fxColor);
+                    break;
+                }
+                case FxKind::Slash: {
+                    Vec3 ax = normalize(transformDir(o.world, {1, 0, 0})), ay = normalize(transformDir(o.world, {0, 1, 0})), az = dir;
+                    Vec3 v = o.fxVariant == 0 ? az : (o.fxVariant == 1 ? ay : normalize(ay + az));
+                    const float dur = 5.f;  // замах длится 5 кадров
+                    float p0 = ((float)(f - o.fxStart) + 0.5f * (float)sub) / dur, p1 = ((float)(f - o.fxStart) + 0.5f * (float)(sub + 1)) / dur;
+                    if (p0 < 1.f) fx_.slashStep(pos, ax, v, sc, -1.0f + 3.4f * std::min(1.f, p0), -1.0f + 3.4f * std::min(1.f, p1), o.fxColor);
+                    break;
+                }
+                case FxKind::Dust:
+                    if (sub == 0 && f == o.fxStart) fx_.dustBurst(pos, sc, o.fxPower);
+                    break;
                 case FxKind::Blood:
                     if (o.fxVariant == 0) { if (sub == 0 && f == o.fxStart) fx_.bloodBurst(pos, dir, sc, o.fxPower); }
                     else fx_.bloodFlow(pos, dir, sc, o.fxPower, dt, o.fxAcc);
@@ -931,7 +1042,7 @@ void Scene::stepEffects(int f) {
 void Scene::simulateTo(int frame) {
     int warm = 5 * std::max(1, proj.fps);
     bool anyFx = false;
-    for (auto& o : objects) if (o->type == ObjType::Effect) { anyFx = true; if (o->fx == FxKind::Blood || o->fx == FxKind::Glass) warm = 1 << 20; }  // пятна крови остаются навсегда
+    for (auto& o : objects) if (o->type == ObjType::Effect) { anyFx = true; if (o->fx == FxKind::Blood || o->fx == FxKind::Glass || o->fx == FxKind::Break) warm = 1 << 20; }  // пятна крови остаются навсегда
     if (!anyFx) { evaluate((float)frame); simFrame_ = frame; return; }
     if (frame == simFrame_) { evaluate((float)frame); return; }
     int begin;
@@ -1443,9 +1554,19 @@ std::string Scene::toJson() const {
         }
         o.key("light"); o.num((int)b.light); o.raw(","); o.key("lcolor"); o.arr3(b.lcolor); o.raw(","); o.key("energy"); o.num(b.energy); o.raw(","); o.key("lradius"); o.num(b.lradius); o.raw(","); o.key("spotAngle"); o.num(b.spotAngle); o.raw(","); o.key("spotSoft"); o.num(b.spotSoft); o.raw(","); o.key("beam"); o.num(b.beam); o.raw(",");
         o.key("fov"); o.num(b.fovDeg); o.raw(",");
+        if (b.type == ObjType::Camera && (!b.fovKeys.empty() || b.lookAtId >= 0 || b.shake > 0.f)) {
+            o.key("cam"); o.raw("{"); o.key("look"); o.num(b.lookAtId); o.raw(","); o.key("shake"); o.num(b.shake); o.raw(","); o.key("shakeSpeed"); o.num(b.shakeSpeed); o.raw(",");
+            o.key("fovKeys"); o.raw("[");
+            for (size_t i = 0; i < b.fovKeys.size(); i++) { if (i) o.raw(","); o.num(b.fovKeys[i].frame); o.raw(","); o.num(b.fovKeys[i].v); o.raw(","); o.num(b.fovKeys[i].ease); }
+            o.raw("]},");
+        }
         o.key("fx"); o.num((int)b.fx); o.raw(","); o.key("fxStart"); o.num(b.fxStart); o.raw(","); o.key("fxEnd"); o.num(b.fxEnd); o.raw(",");
         o.key("fxScale"); o.num(b.fxScale); o.raw(","); o.key("fxRate"); o.num(b.fxRate); o.raw(",");
         o.key("fxVar"); o.num(b.fxVariant); o.raw(","); o.key("fxPower"); o.num(b.fxPower); o.raw(","); o.key("fxPush"); o.raw(b.fxPush ? "true," : "false,");
+        if (b.type == ObjType::Effect) {
+            o.key("fxb"); o.raw("{"); o.key("count"); o.num(b.fxCount); o.raw(","); o.key("focus"); o.num(b.fxFocus); o.raw(","); o.key("bounce"); o.num(b.fxBounce); o.raw(",");
+            o.key("fric"); o.num(b.fxFriction); o.raw(","); o.key("color"); o.vec(Vec3(b.fxColor[0], b.fxColor[1], b.fxColor[2])); o.raw("},");
+        }
         o.key("phys"); o.raw("{"); o.key("on"); o.raw(b.phys.enabled ? "true," : "false,"); o.key("kind"); o.num(b.phys.kind); o.raw(",");
         o.key("shape"); o.num(b.phys.shape); o.raw(","); o.key("mass"); o.num(b.phys.mass); o.raw(","); o.key("bounce"); o.num(b.phys.bounce); o.raw(",");
         o.key("fric"); o.num(b.phys.friction); o.raw(","); o.key("start"); o.num(b.phys.start); o.raw(","); o.key("end"); o.num(b.phys.end); o.raw(","); o.key("inherit"); o.raw(b.phys.inherit ? "true," : "false,");
@@ -1546,8 +1667,19 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         o->energy = (float)b["energy"].number(20); o->lradius = (float)b["lradius"].number(8);
         o->spotAngle = (float)b["spotAngle"].number(30); o->spotSoft = (float)b["spotSoft"].number(0.3); o->beam = (float)b["beam"].number(0.25);
         o->fovDeg = (float)b["fov"].number(40);
+        {
+            const Json& cj = b["cam"];
+            o->lookAtId = cj["look"].integer(-1); o->shake = (float)cj["shake"].number(0); o->shakeSpeed = (float)cj["shakeSpeed"].number(1);
+            for (size_t i = 0; i + 2 < cj["fovKeys"].size(); i += 3) { ScalarKey k; k.frame = cj["fovKeys"][i].integer(1); k.v = (float)cj["fovKeys"][i + 1].number(40); k.ease = cj["fovKeys"][i + 2].integer(1); o->fovKeys.push_back(k); }
+            std::sort(o->fovKeys.begin(), o->fovKeys.end(), [](const ScalarKey& a, const ScalarKey& c) { return a.frame < c.frame; });
+        }
         o->fx = (FxKind)clampf((float)b["fx"].integer(0), 0, (float)(kFxKinds - 1));
         o->fxVariant = b["fxVar"].integer(0); o->fxPower = (float)b["fxPower"].number(1); o->fxPush = jbool(b["fxPush"], true);
+        {
+            const Json& fj = b["fxb"];
+            o->fxCount = std::max(2, std::min(400, fj["count"].integer(24))); o->fxFocus = (float)fj["focus"].number(0.7); o->fxBounce = (float)fj["bounce"].number(0.25); o->fxFriction = (float)fj["fric"].number(0.6);
+            if (fj["color"].size() >= 3) { Vec3 c = jvec(fj["color"]); o->fxColor[0] = c.x; o->fxColor[1] = c.y; o->fxColor[2] = c.z; }
+        }
         {
             const Json& pj = b["phys"];
             o->phys.enabled = jbool(pj["on"], false); o->phys.kind = pj["kind"].integer(0); o->phys.shape = pj["shape"].integer(0);
