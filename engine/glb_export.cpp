@@ -602,6 +602,20 @@ bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector
     return true;
 }
 
+std::vector<int> rigItemsOf(Scene& sc, int charId, int f0, int f1) {
+    std::vector<int> out;
+    if (f1 < f0) std::swap(f0, f1);
+    for (auto& op : sc.objects) {
+        const Object* it = op.get();
+        if (it->type != ObjType::Model || it->id == charId || sc.boneCount(*it) < 2) continue;
+        for (int f = f0; f <= f1; f++) {
+            const ParentKey* pk = sc.activeParent(*it, (float)f);
+            if (pk && pk->parent == charId) { out.push_back(it->id); break; }
+        }
+    }
+    return out;
+}
+
 bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOptions& opt, bool separate, std::vector<std::pair<std::string, std::vector<uint8_t>>>& files, std::string& err) {
     files.clear();
     if (chars.empty()) { err = "В сцене нет персонажей со скелетом"; return false; }

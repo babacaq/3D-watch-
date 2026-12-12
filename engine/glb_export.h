@@ -27,6 +27,10 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
 // separate: вернуть отдельный файл на каждого (files[i].first - имя, files[i].second - GLB).
 bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOptions& opt, bool separate, std::vector<std::pair<std::string, std::vector<uint8_t>>>& files, std::string& err);
 
+// Предметы со своим скелетом (пистолет с затвором и магазином на костях), прицепленные к персонажу хотя бы на одном кадре диапазона.
+// Такие предметы экспортируются отдельным скелетом со своей анимацией (положение в мире запечено), а не набором обычных деталей.
+std::vector<int> rigItemsOf(Scene& sc, int charId, int f0, int f1);
+
 // Склейка нескольких GLB в один (индексы узлов, мешей, материалов, текстур, скинов и анимаций сдвигаются).
 bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err);
 

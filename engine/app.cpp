@@ -1207,7 +1207,7 @@ void App::skeletalExportMenu() {
     std::vector<Icon> icons;
     std::vector<int> modes;
     if (selOk) {
-        items.push_back("«" + o->name + "»: модель + скелет + анимация"); icons.push_back(Icon::Rig); modes.push_back(0);
+        items.push_back("«" + o->name + "»: модель + скелет + анимация + предметы"); icons.push_back(Icon::Rig); modes.push_back(0);
         items.push_back("«" + o->name + "»: на месте (без движения по сцене)"); icons.push_back(Icon::Rig); modes.push_back(1);
         items.push_back("«" + o->name + "»: только скелет и анимация"); icons.push_back(Icon::Bone); modes.push_back(2);
     }
@@ -1230,9 +1230,19 @@ void App::exportSkeletalAnimation(int mode) {
         scene.evaluate((float)frameF_);
         scene.simulateTo(curFrame());
     };
-    if (mode >= 3) {
-        std::vector<int> chars;
+    std::vector<int> chars;
+    bool multi = mode >= 3;
+    if (multi) {
         for (auto& o2 : scene.objects) if (o2->type == ObjType::Model && scene.boneCount(*o2) >= 2) chars.push_back(o2->id);
+    } else if (mode == 0) {
+        // предмет со своими костями (пистолет: затвор, магазин) идёт отдельным скелетом с анимацией, иначе кости терялись бы
+        const Object* so = scene.find(scene.selected);
+        if (so && so->type == ObjType::Model && scene.boneCount(*so) >= 2) {
+            std::vector<int> rigs = rigItemsOf(scene, so->id, op.f0, op.f1);
+            if (!rigs.empty()) { chars.push_back(so->id); chars.insert(chars.end(), rigs.begin(), rigs.end()); multi = true; }
+        }
+    }
+    if (multi) {
         std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
         bool ok = exportCharactersGlb(scene, chars, op, mode == 4, files, err);
         finish();

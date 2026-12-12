@@ -931,6 +931,58 @@ int main(int argc, char** argv) {
         CHECK(exportCharactersGlb(r, {a, b}, op, true, sep, err) && sep.size() == 2, "separate files: %zu", sep.size());
     }
 
+
+    // --- предмет со своими костями (пистолет: затвор и магазин) попадает в файл со скелетом и анимацией ---
+    {
+        Scene r;
+        r.proj.fps = 24; r.proj.frameStart = 1; r.proj.frameEnd = 40;
+        int a = r.addModel(makeRig(false), "rigA", "Стрелок");
+        int pist = r.addModel(makeRig(false), "rigP", "Пистолет");
+        r.setLocal(a, {0, 0, 0}, {0, 0, 0}, {1, 1, 1});
+        r.setLocal(pist, {0, 0.3f, 0}, {0, 0, 0}, {0.4f, 0.4f, 0.4f});
+        r.setBoneKey(pist, 3, 1, Vec3(), Quat());
+        r.setBoneKey(pist, 3, 10, Vec3(0.1f, 0, 0), Quat());   // затвор откатывается
+        r.setBoneKey(pist, 3, 14, Vec3(), Quat());
+        r.setBoneKey(a, 3, 1, Vec3(), Quat());
+        r.setBoneKey(a, 3, 30, Vec3(), quatAxisAngle({0, 0, 1}, 1.0f));
+        CHECK(r.attach(pist, a, 3, 1), "pistol in hand");
+        auto rigs = rigItemsOf(r, a, 1, 40);
+        CHECK(rigs.size() == 1 && rigs[0] == pist, "rig item detected (%zu)", rigs.size());
+        GlbOptions op; op.f0 = 1; op.f1 = 40; op.fps = 24;
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+        std::string err;
+        CHECK(exportCharactersGlb(r, {a, pist}, op, false, files, err) && files.size() == 1, "character + armed item: %s", err.c_str());
+        FileReader none = [](const std::string&, std::vector<uint8_t>&) { return false; };
+        std::string e2;
+        auto back = files.empty() ? nullptr : importModel("armed.glb", files[0].second.data(), files[0].second.size(), none, &e2);
+        CHECK(back, "re-import: %s", e2.c_str());
+        if (back) {
+            CHECK(back->skins.size() == 2, "pistol keeps its own skeleton: %zu skins", back->skins.size());
+            bool pistolClip = false, moves = false;
+            for (auto& c : back->clips) {
+                if (c.name.find("Пистолет") == std::string::npos) continue;
+                pistolClip = true;
+                for (auto& ch : c.channels) {
+                    if (ch.path != Path::Translation && ch.path != Path::Rotation) continue;
+                    size_t n = ch.path == Path::Translation ? 3 : 4;
+                    for (size_t k = 1; k * n + n <= ch.values.size(); k++) for (size_t j = 0; j < n; j++) if (std::fabs(ch.values[k * n + j] - ch.values[j]) > 1e-4f) moves = true;
+                }
+            }
+            CHECK(pistolClip && moves, "pistol animation exported (clip %d, moves %d)", (int)pistolClip, (int)moves);
+            // пистолет в руке: его корень в файле следует за рукой (запечённое положение в мире), а не стоит на месте
+            bool follows = false;
+            for (auto& c : back->clips) {
+                if (c.name.find("Пистолет") == std::string::npos) continue;
+                for (auto& ch : c.channels) {
+                    if (ch.node < 0 || ch.node >= (int)back->nodes.size() || back->nodes[(size_t)ch.node].name != "Root") continue;
+                    size_t n = ch.path == Path::Translation ? 3 : (ch.path == Path::Rotation ? 4 : 0);
+                    for (size_t k = 1; n && k * n + n <= ch.values.size(); k++) for (size_t j = 0; j < n; j++) if (std::fabs(ch.values[k * n + j] - ch.values[j]) > 1e-3f) follows = true;
+                }
+            }
+            CHECK(follows, "pistol root follows the hand");
+        }
+    }
+
     // --- видео на экране ---
     {
         Scene v;
