@@ -109,12 +109,115 @@ int main(int argc, char** argv) {
             auto it = app.ui.rects.find(k);
             Rect pr = app.panelRect();
             if (it != app.ui.rects.end() && it->second.y > pr.y && it->second.b() < pr.b()) return true;
-            drag(W / 2, pr.b() - 40, W / 2, pr.y + 40, 8);
+            drag(pr.cx(), pr.b() - 40, pr.cx(), pr.y + 40, 8);
             run(40);
         }
         return false;
     };
     shot("01_start");
+    auto miniUi = [&]() {
+  // минималистичный интерфейс (Update10): пилюля, список сцены, сетка «+», блок анимации, нижняя панель, «Ещё»
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        app.addItem(1); run(3);   // куб
+        Scene& s2 = app.scene;
+        CHECK(s2.selected > 0, "cube added");
+        int cube = s2.selected;
+        shot("10a_minimal");
+        // список сцены
+        tapW("pill:expand"); run(3);
+        CHECK(app.hierOpen(), "hierarchy opens");
+        shot("10b_hierarchy");
+        { Rect hp = widget("hier"); CHECK(hp.w <= app.viewportRect().w * 0.45f + 2, "hierarchy <=45%% width (%.0f)", hp.w); }
+        tapW("pill:expand"); run(3);
+        CHECK(!app.hierOpen(), "hierarchy closes");
+        // сетка «+»
+        size_t n0 = s2.objects.size();
+        tapW("pill:add"); run(3);
+        CHECK(app.addGridOpen(), "add grid opens");
+        shot("10c_addgrid");
+        tapW("add:Сфера"); run(3);
+        CHECK(!app.addGridOpen() && s2.objects.size() == n0 + 1, "sphere created and grid closed (%zu)", s2.objects.size());
+        tapW("pill:add"); run(3); tapW("add:Камера"); run(3);
+        CHECK(s2.find(s2.selected) && s2.find(s2.selected)->type == ObjType::Camera, "camera created from grid");
+        int camId = s2.selected;
+        // камера: чипы Поле зр. / Фон / Войти
+        shot("10d_camera_bar");
+        { Object* c = s2.find(camId); float f0 = c->fovNow; Rect r = widget("quick:Поле зр."); drag(r.cx() - 30 * S, r.cy(), r.cx() + 50 * S, r.cy(), 10); CHECK(c->fovNow > f0 + 3.f, "fov swipe %.1f -> %.1f", f0, c->fovNow); }
+        tapW("quick:Войти"); run(3);
+        CHECK(app.camViewOn() && s2.activeCamera == camId, "camera view entered");
+        tapW("bar:back"); run(3);
+        CHECK(!app.camViewOn(), "back leaves camera view");
+        // клип: «+» создаёт двухсекундный блок
+        s2.selected = cube; s2.multi.clear(); run(3);
+        { Object* o = s2.find(cube); CHECK(o->keys.empty(), "cube has no keys yet"); }
+        tapW("tl:empty"); run(3);
+        int fps = s2.proj.fps;
+        {
+            Object* o = s2.find(cube);
+            CHECK(o->keys.size() == 2 && o->keys[1].frame - o->keys[0].frame == 2 * fps, "clip of 2 s created (%zu keys)", o->keys.size());
+            shot("10e_clip");
+            // перенос блока
+            int k0 = o->keys[0].frame;
+            Rect b = widget("tl:block");
+            drag(b.cx(), b.cy(), b.cx() + 60 * S, b.cy(), 12);
+            CHECK(o->keys.size() == 2 && o->keys[0].frame > k0, "block moved: %d -> %d", k0, o->keys[0].frame);
+            int len = o->keys[1].frame - o->keys[0].frame;
+            CHECK(len == 2 * fps, "block length kept (%d)", len);
+            shot("10f_clip_moved");
+            // правое «ушко» тянет границу
+            Rect er = widget("tl:earR");
+            int e0 = o->keys.back().frame;
+            drag(er.cx(), er.cy(), er.cx() + 40 * S, er.cy(), 10);
+            CHECK(o->keys.back().frame > e0, "right ear stretches: %d -> %d", e0, o->keys.back().frame);
+            Rect el = widget("tl:earL");
+            int s0 = o->keys.front().frame;
+            drag(el.cx(), el.cy(), el.cx() + 20 * S, el.cy(), 10);
+            CHECK(o->keys.front().frame > s0, "left ear trims: %d -> %d", s0, o->keys.front().frame);
+            // «+» после блока продолжает анимацию
+            size_t nk = o->keys.size();
+            tapW("tl:plus"); run(3);
+            CHECK(o->keys.size() == nk + 1, "plus after block adds a key (%zu)", o->keys.size());
+            shot("10g_clip_plus");
+            // ключ кнопкой
+            app.setFrame(o->keys.back().frame - 3); run(2);
+            tapW("tl:addkey"); run(3);
+            CHECK(o->keys.size() == nk + 2, "add-key button adds a key (%zu)", o->keys.size());
+        }
+        // чипы нижней панели: первый тап - режим гизмо, второй - числовая панель
+        tapW("quick:Вращение"); run(3);
+        CHECK(app.gizmoMode() == 1, "rotate gizmo via chip");
+        tapW("quick:Вращение"); run(3);
+        CHECK(app.tab() != Tab::None, "second tap opens numeric panel");
+        shot("10h_panel");
+        tapW("bar:back"); run(3);
+        CHECK(app.tab() == Tab::None, "back closes panel");
+        // «Ещё»
+        tapW("bar:more"); run(3);
+        CHECK(app.moreOpen(), "more opens");
+        shot("10i_more");
+        tapW("more:Кости"); run(3);
+        CHECK(app.bonesOn(), "bones toggled from more");
+        tapW("bar:more"); run(3);
+        CHECK(app.moreOpen(), "more reopens");
+        tapW("bar:more"); run(3);
+        CHECK(!app.moreOpen(), "more closes");
+        // полный таймлайн по стрелке и обратно
+        tapW("tl:expand"); run(3);
+        CHECK(app.tlFullNow(), "full timeline opens");
+        shot("10j_full_timeline");
+        tapW("tl:collapse"); run(3);
+        CHECK(!app.tlFullNow(), "full timeline collapses");
+        // экспорт: компактный список без затемнения
+        tapW("top:share"); run(3);
+        CHECK(app.modalOpen(), "share list opens");
+        shot("10k_share_list");
+        { Rect card = widget("list:card"); CHECK(card.w < app.viewportRect().w, "list is compact (%.0f)", card.w); }
+        tap(W * 0.5f, H * 0.12f); run(3);
+        CHECK(!app.modalOpen(), "tap outside closes list");
+        tapW("top:reset"); run(3);
+    };
+    if (std::getenv("MINI_ONLY")) { miniUi(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
 
     // --- выбор тапом: пустое место снимает выбор, модель выбирает
     {
@@ -577,6 +680,15 @@ int main(int argc, char** argv) {
         shot("08f_quick_bar");
         if (!land) {  // в альбомной панели быстрых действий нет (окно низкое)
         CHECK(app.ui.rects.count("quick:Кости") && app.ui.rects.count("quick:Физика"), "quick bar shows for selected model");
+        {   // полоса чипов прокручивается: подводим «Физику» в видимую часть короткими свайпами
+            for (int i = 0; i < 12; i++) {
+                Rect r = widget("quick:Физика"), bk = widget("bar:back"), mo = widget("bar:more");
+                if (r.x > bk.r() && r.r() < mo.x) break;
+                float dir = r.x <= bk.r() ? 1.f : -1.f;
+                float cx = (bk.r() + mo.x) * 0.5f;
+                drag(cx - dir * 40 * S, bk.cy(), cx + dir * 40 * S, bk.cy(), 8); run(60);
+            }
+        }
         tapW("quick:Физика");
         CHECK(app.tabNow() == Tab::Physics, "quick bar: physics opens physics panel (tab %d)", (int)app.tabNow());
         app.setTab(Tab::None); run(3);
@@ -861,6 +973,7 @@ int main(int argc, char** argv) {
             shot("08p_vfx_all");
         }
     }
+    miniUi();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

@@ -10,7 +10,7 @@ namespace eng {
 
 static const char* kFxNames[] = {"Огонь", "Дым", "Вспышка выстрела", "Взрыв", "Искры", "Кровь", "Разбитое стекло"};
 
-static Icon typeIcon(const Object& o) {
+Icon typeIcon(const Object& o) {
     switch (o.type) {
         case ObjType::Model: return Icon::Cube;
         case ObjType::Light: return o.light == LightKind::Sun ? Icon::Sun : (o.light == LightKind::Spot ? Icon::Bolt : Icon::Bulb);
@@ -266,16 +266,19 @@ void App::addItem(int i) {
 
 // ============================================================ верх, вьюпорт
 void App::drawTopBar() {
+    // Плавающие кнопки поверх сцены: слева «Домой», справа «Сбросить вид» и «Экспорт». Остальное - в пилюле объекта, нижней панели и «Ещё».
     Gfx& g = ui.g;
     float S = ui.S;
-    g.rect(rTop_, theme::bg, 0);
-    float pad = 8 * S, bs = (land_ ? 40 : 46) * S, y = rTop_.y + (rTop_.h - bs) * 0.5f;
-    auto pill = [&](const Rect& r) { g.rect(r, theme::panel, 14 * S); g.stroke(r, theme::line, 14 * S, 1.f * S); };
-    // справа налево: Экспорт, отмена/повтор
-    float xr = rTop_.r() - pad;
-    Rect exp(xr - (land_ ? 126 : 118) * S, y, (land_ ? 126 : 118) * S, bs);
-    pill(exp.inset(-2 * S));
-    if (ui.button(exp, "", 1, 14)) {
+    float bs = (land_ ? 40 : 44) * S, m = 8 * S;
+    auto back = [&](const Rect& r) { g.rect(r, theme::overlay, 12 * S); g.stroke(r, theme::line, 12 * S, 1.f * S); };
+    Rect home(rVP_.x + m, rVP_.y + m, bs, bs);
+    Rect share(rVP_.r() - m - bs, rVP_.y + m, bs, bs);
+    Rect reset(share.x - 6 * S - bs, rVP_.y + m, bs, bs);
+    if (ui.record) { ui.rects.emplace("top:home", home); ui.rects.emplace("top:reset", reset); ui.rects.emplace("top:share", share); }
+    back(home); back(reset); back(share);
+    if (ui.iconBtn(home, Icon::Home, false, nullptr, false)) { goHome(); return; }
+    if (ui.iconBtn(reset, Icon::Refresh, false, nullptr, false)) { camView_ = false; viewPreset(5); toast("Вид сброшен"); }
+    if (ui.iconBtn(share, Icon::Share, false, nullptr, false)) {
         int n = scene.proj.frameEnd - scene.proj.frameStart + 1;
         pickList("Экспорт из камеры",
                  {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
@@ -287,35 +290,7 @@ void App::drawTopBar() {
                  },
                  {Icon::Image, Icon::Film, Icon::Rig, Icon::Gear});
     }
-    {
-        // иконка «выгрузить» и подпись (на синей кнопке)
-        float ix = exp.x + 14 * S, iy = exp.cy();
-        g.line(ix + 10 * S, iy + 8 * S, ix + 10 * S, iy - 9 * S, 2.2f * S, theme::onAccent);
-        g.line(ix + 10 * S, iy - 9 * S, ix + 4 * S, iy - 3 * S, 2.2f * S, theme::onAccent);
-        g.line(ix + 10 * S, iy - 9 * S, ix + 16 * S, iy - 3 * S, 2.2f * S, theme::onAccent);
-        g.line(ix + 2 * S, iy + 2 * S, ix + 2 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
-        g.line(ix + 18 * S, iy + 2 * S, ix + 18 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
-        g.line(ix + 2 * S, iy + 11 * S, ix + 18 * S, iy + 11 * S, 2.2f * S, theme::onAccent);
-        g.text("Экспорт", exp.x + 40 * S, exp.cy() + 5.5f * S, 15 * S, theme::onAccent);
-    }
-    xr = exp.x - 10 * S;
-    Rect ur(xr - bs * 2 - 10 * S, y, bs * 2 + 10 * S, bs);
-    pill(ur);
-    Rect ud(ur.x + 2 * S, y, bs, bs), rd(ud.r() + 4 * S, y, bs, bs);
-    Col dim = theme::textDim;
-    if (ui.iconBtn(rd, Icon::Redo, false, scene.canRedo() ? nullptr : &dim, false)) { if (scene.redo()) { scene.resetEffects(); scene.simulateTo(curFrame()); } }
-    if (ui.iconBtn(ud, Icon::Undo, false, scene.canUndo() ? nullptr : &dim, false)) { if (scene.undo()) { scene.resetEffects(); scene.simulateTo(curFrame()); } }
-    // слева: домой + логотип + имя проекта в одной плашке
-    Rect left(pad, y, ur.x - pad - 10 * S, bs);
-    pill(left);
-    if (ui.iconBtn(Rect(left.x + 2 * S, y, bs, bs), Icon::Home, false, nullptr, true)) { goHome(); return; }
-    Rect lg(left.x + bs + 6 * S, y + 8 * S, bs - 16 * S, bs - 16 * S);
-    drawPrismLogo(g, lg, 1.f);
-    float nx = lg.r() + 8 * S, nw = left.r() - nx - 6 * S;
-    std::string nm = (scene.name.empty() || scene.name == "Untitled") ? "PrismLab" : scene.name;
-    Rect nr(nx, y, std::max(40 * S, nw), bs);
-    g.textIn(nr, g.fit(nm, 16 * S, nr.w - 8 * S), 16 * S, theme::text, 0);
-    if (ui.button(nr, "", 3, 16)) projectMenu();
+    drawObjectPill();
 }
 
 bool App::boneScreenPos(const Object& o, int node, float& sx, float& sy) const {
@@ -416,7 +391,7 @@ void App::drawViewportOverlay() {
         else {
             std::string msg = "Коснитесь модели — сюда встанет «" + fx->name + "»";
             float fs = 13 * S, w = g.textWidth(msg, fs) + 100 * S, h = 38 * S;
-            Rect r(rVP_.x + (rVP_.w - w) * 0.5f, rVP_.y + 8 * S, w, h);
+            Rect r(rVP_.x + (rVP_.w - w) * 0.5f, rVP_.y + 64 * S, w, h);
             g.rect(r, theme::popup, 12 * S);
             g.stroke(r, theme::accent, 12 * S, 1.5f * S);
             g.text(msg, r.x + 14 * S, r.y + 24 * S, fs, theme::text);
@@ -424,44 +399,6 @@ void App::drawViewportOverlay() {
             if (ui.button(cb, "Отмена", 0, 12)) placeFx_ = -1;
         }
     }
-    float bs = (land_ ? 40 : 46) * S, gap = 6 * S;
-    int maxRows = std::max(1, (int)((rVP_.h - 16 * S) / (bs + gap)));
-    auto slot = [&](bool left, int k) {
-        int col = k / maxRows, rw = k % maxRows;
-        float x = left ? rVP_.x + 8 * S + col * (bs + gap) : rVP_.r() - 8 * S - bs - col * (bs + gap);
-        return Rect(x, rVP_.y + 8 * S + rw * (bs + gap), bs, bs);
-    };
-    const Col back(0.04f, 0.03f, 0.1f, 0.55f);
-    const Icon ic[3] = {Icon::Move, Icon::Rotate, Icon::Scale};
-    for (int i = 0; i < 3; i++) {
-        Rect r = slot(true, i);
-        g.rect(r, back, 10 * S);
-        if (ui.iconBtn(r, ic[i], gizmoEff() == i, nullptr, gizmoEff() == i)) gizmoMode_ = i;
-    }
-    {
-        Rect sr = slot(true, 3);
-        g.rect(sr, back, 10 * S);
-        if (ui.iconBtn(sr, Icon::Snap, snap_, nullptr, snap_)) snap_ = !snap_;
-    }    {
-        Rect mr = slot(true, 4);
-        g.rect(mr, back, 10 * S);
-        if (ui.iconBtn(mr, Icon::Menu, false, nullptr, false)) mainMenu();
-    }
-    int k = 0;
-    auto side = [&](Icon icn, bool act, const Col* tint = nullptr) {
-        Rect r = slot(false, k++);
-        g.rect(r, back, 10 * S);
-        return ui.iconBtn(r, icn, act, tint, act);
-    };
-    if (side(Icon::Camera, camView_)) camView_ = !camView_;
-    if (side(Icon::Rig, showBones_ || tab_ == Tab::Bones)) {
-        showBones_ = !showBones_;
-        if (!showBones_ && tab_ == Tab::Bones) tab_ = Tab::None;
-    }
-    if (side(Icon::Eye, false)) focusSelected();
-    if (side(Icon::Layers, false)) viewPresetMenu();
-    if (side(Icon::Search, false)) openSearch();
-    drawQuickBar();
     drawMultiChip();
     const Object* sel = scene.find(scene.selected);
     if (sel && sel->type == ObjType::Camera) {
@@ -473,14 +410,11 @@ void App::drawViewportOverlay() {
             if (ui.button(r2, "Сделать активной", 1, 12.5f)) { scene.pushUndo(); scene.activeCamera = sel->id; }
         }
     }
-    // подпись внизу
-    std::string cap;
-    if (camView_) cap = "Вид из камеры · тяните: поворот, щипок: приближение";
-    else if (sel) cap = sel->name;
-    if (!cap.empty()) {
+    // подпись внизу: подсказка режима «вид из камеры» (имя объекта теперь в пилюле сверху)
+    if (camView_) {
+        std::string cap = "Вид из камеры · тяните: поворот, щипок: приближение";
         float fs = 13 * S, w = std::min(rVP_.w - 16 * S, g.textWidth(cap, fs) + 24 * S);
-        bool quick = sel && tab_ == Tab::None && !camView_ && !land_ && rVP_.h > 330 * S;  // над панелью быстрых действий
-        Rect r(rVP_.x + 8 * S, rVP_.b() - (quick ? 104 : 36) * S, w, 28 * S);
+        Rect r(rVP_.cx() - w * 0.5f, rVP_.b() - 36 * S, w, 28 * S);
         g.rect(r, theme::overlay, 14 * S);
         g.textIn(r, g.fit(cap, fs, w - 14 * S), fs, theme::text, 1);
     }
@@ -1390,6 +1324,84 @@ void App::drawTabs() {
         if (act) g.rect(Rect(r.cx() - 24 * S, land_ ? r.y + 4 * S : r.y, 48 * S, 3 * S), theme::accent2, 1.5f * S);
     }
     contentBar_ = 0;
+}
+
+// ============================================================ нижняя панель контекста и «Ещё»
+void App::drawBottomBar() {
+    Gfx& g = ui.g;
+    float S = ui.S;
+    g.rect(rTab_, theme::bg, 0);
+    Rect card = rTab_.inset(3 * S, 3 * S);
+    g.rect(card, theme::panel, 18 * S);
+    g.stroke(card, theme::line, 18 * S, 1.f * S);
+    ui.zone(rTab_);
+    float bh = card.h - 10 * S;
+    Rect back(card.x + 6 * S, card.y + 5 * S, bh, bh);
+    Rect more(card.r() - 6 * S - 62 * S, card.y + 2 * S, 62 * S, card.h - 4 * S);
+    if (ui.record) { ui.rects.emplace("bar:back", back); ui.rects.emplace("bar:more", more); }
+    g.rect(back, theme::widget, 12 * S);
+    if (ui.iconBtn(back, Icon::Back, false, nullptr, false)) {
+        if (moreOpen_) moreOpen_ = false;
+        else if (addGridOpen_ || objPanelOpen_) addGridOpen_ = objPanelOpen_ = false;
+        else if (tab_ != Tab::None) tab_ = Tab::None;
+        else if (camView_) camView_ = false;
+        else if (scene.selected >= 0) { scene.selected = -1; scene.multi.clear(); }
+    }
+    Rect view(back.r() + 6 * S, card.y, more.x - back.r() - 10 * S, card.h);
+    if (quickSel_ != scene.selected) { quickSel_ = scene.selected; scrollQuick_.off = 0; scrollQuick_.vel = 0; }
+    if (scene.find(scene.selected)) drawQuickBar(view);
+    else ui.label(view, "Выберите объект в сцене", 13.f, theme::textDim, 1);
+    if (moreOpen_) g.rect(more.inset(2 * S), theme::accent.alpha(0.22f), 12 * S);
+    if (ui.iconLabelBtn(more, Icon::Dots3, "Ещё", moreOpen_, 11.f)) { moreOpen_ = !moreOpen_; if (moreOpen_) addGridOpen_ = objPanelOpen_ = false; }
+    contentBar_ = 0;
+    if (moreOpen_) drawMoreSheet();
+}
+
+void App::drawMoreSheet() {
+    Gfx& g = ui.g;
+    float S = ui.S;
+    const auto& cats = categories();
+    struct Cell { std::string name; Icon icon; bool act; std::function<void()> run; };
+    std::vector<Cell> cells;
+    for (size_t i = 0; i < cats.size(); i++) {
+        int ci = (int)i;
+        cells.push_back({cats[i].name, i == 5 ? Icon::Text : cats[i].icon, tab_ != Tab::None && cat_ == ci, [this, ci]() { openCategory(ci); }});
+    }
+    cells.push_back({"Привязка", Icon::Snap, snap_, [this]() { snap_ = !snap_; moreOpen_ = false; }});
+    cells.push_back({"Кости", Icon::Rig, showBones_ || tab_ == Tab::Bones, [this]() {
+        showBones_ = !showBones_;
+        if (!showBones_ && tab_ == Tab::Bones) tab_ = Tab::None;
+        moreOpen_ = false;
+    }});
+    cells.push_back({"Фокус", Icon::Eye, false, [this]() { focusSelected(); }});
+    cells.push_back({"Виды", Icon::Layers, false, [this]() { viewPresetMenu(); }});
+    cells.push_back({"Вид камеры", Icon::Camera, camView_, [this]() { camView_ = !camView_; moreOpen_ = false; }});
+    cells.push_back({"Поиск", Icon::Search, false, [this]() { openSearch(); }});
+    cells.push_back({"Эффект", Icon::Flame, false, [this]() { addFxMenu(); }});
+    cells.push_back({"Звук", Icon::Sound, false, [this]() { goTo(Tab::Audio); moreOpen_ = false; }});
+    cells.push_back({"Рендер", Icon::Film, false, [this]() { openSub(1, 5); moreOpen_ = false; }});
+    cells.push_back({"Проект", Icon::Save, false, [this]() { projectMenu(); }});
+    cells.push_back({"Меню", Icon::Menu, false, [this]() { mainMenu(); }});
+    cells.push_back({"Настройки", Icon::Gear, false, [this]() { openSettings(); }});
+    int cols = land_ ? 6 : 4;
+    int rows = ((int)cells.size() + cols - 1) / cols;
+    float cw = std::min(82.f * S, (std::min((float)W_, 520.f * S) - 24 * S) / cols), ch = 62 * S;
+    float w = cols * cw + 16 * S, h = rows * ch + 16 * S;
+    Rect sh(rTab_.r() - 8 * S - w, rTab_.y - 6 * S - h, w, h);
+    g.rect(sh, theme::popup, 18 * S);
+    g.stroke(sh, theme::line, 18 * S, 1.f * S);
+    ui.zone(sh);
+    if (ui.record) ui.rects.emplace("more:sheet", sh);
+    std::function<void()> fire;
+    for (size_t i = 0; i < cells.size(); i++) {
+        Rect r(sh.x + 8 * S + (int)(i % cols) * cw, sh.y + 8 * S + (int)(i / cols) * ch, cw, ch);
+        if (ui.record) ui.rects.emplace("more:" + cells[i].name, r);
+        if (cells[i].act) g.rect(r.inset(2 * S), theme::accent.alpha(0.22f), 12 * S);
+        if (ui.iconLabelBtn(r, cells[i].icon, cells[i].name, cells[i].act, 11.f)) fire = cells[i].run;
+    }
+    // касание мимо листа закрывает его (сцена под ним остаётся доступной)
+    if (ui.pressedNow() && !sh.has(ui.px(), ui.py()) && !rTab_.has(ui.px(), ui.py())) moreOpen_ = false;
+    if (fire) fire();
 }
 
 static const char* tabTitle(Tab t) {
@@ -2420,7 +2432,8 @@ void App::drawModal() {
     Gfx& g = ui.g;
     float S = ui.S;
     Rect full(0, 0, (float)W_, (float)H_);
-    g.rect(full, theme::shade, 0);
+    const bool compactList = modal_.kind == Modal::List && modal_.pics.empty();
+    if (!compactList) g.rect(full, theme::shade, 0);  // обычный список - плашка без затемнения, сцена остаётся видна
     uint32_t dimId = ui.zone(full);
     bool dimTap = ui.tapOn(dimId, full);
     bool closable = modal_.kind != Modal::Progress;
@@ -2493,6 +2506,43 @@ void App::drawModal() {
         ui.zone(card);
         drawKeypad(card);
         if (dimTap && closable) modal_ = Modal();
+        return;
+    }
+    if (compactList) {
+        int n = (int)modal_.items.size();
+        float rowH = 44 * S, gap = 2 * S;
+        float w2 = std::min(W_ - 24 * S, 340.f * S);
+        float baseY = home_ ? H_ - 24 * S : rTab_.y - 8 * S;
+        float ch = std::min(std::min(H_ * 0.5f, baseY - 12 * S), 34 * S + n * (rowH + gap) + 10 * S);
+        Rect card((W_ - w2) * 0.5f, baseY - ch, w2, ch);
+        g.rect(card, theme::popup.alpha(0.96f), 18 * S);
+        g.stroke(card, theme::line, 18 * S, 1.f * S);
+        ui.zone(card);
+        if (ui.record) ui.rects.emplace("list:card", card);
+        g.text(g.fit(modal_.title, 12.5f * S, card.w - 28 * S), card.x + 16 * S, card.y + 22 * S, 12.5f * S, theme::textDim);
+        Rect view(card.x + 6 * S, card.y + 32 * S, card.w - 12 * S, ch - 32 * S - 6 * S);
+        float contentH = n * (rowH + gap);
+        ui.beginScroll(view, modal_.scroll, contentH);
+        int pick = -1;
+        for (int i = 0; i < n; i++) {
+            Rect rr(view.x, view.y + i * (rowH + gap) - modal_.scroll.off, view.w - 4 * S, rowH);
+            if (rr.b() < view.y || rr.y > view.b()) { if (ui.record) ui.rects.emplace("item:" + modal_.items[i], rr); continue; }
+            bool tap = false;
+            ui.listRow(rr, false, &tap);
+            if (ui.record) ui.rects.emplace("item:" + modal_.items[i], rr);
+            float tx = rr.x + 12 * S;
+            if (i < (int)modal_.icons.size()) { g.icon(modal_.icons[i], Rect(rr.x + 8 * S, rr.cy() - 11 * S, 22 * S, 22 * S), theme::accent2); tx = rr.x + 42 * S; }
+            ui.label(Rect(tx, rr.y, rr.r() - tx - 8 * S, rr.h), modal_.items[i], 14.5f, theme::text, 0);
+            if (tap) pick = i;
+        }
+        ui.endScroll();
+        if (pick >= 0) {
+            auto cb = modal_.onPick;
+            modal_ = Modal();
+            if (cb) cb(pick);
+            return;
+        }
+        if (dimTap) modal_ = Modal();   // касание мимо плашки закрывает её
         return;
     }
     if (modal_.kind == Modal::List) {

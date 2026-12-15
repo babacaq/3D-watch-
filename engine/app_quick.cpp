@@ -205,66 +205,99 @@ void App::drawSearchResults(float bottomY, float x0, float x1) {
 }
 
 // ------------------------------------------------------------ быстрые действия
-void App::drawQuickBar() {
+// Полоса контекста внизу: что можно сделать с выбранным объектом. Позиция/Вращение/Масштаб переключают гизмо прямо на модели,
+// повторное касание активной кнопки открывает числовую панель. У камеры: Поле зрения (число меняется свайпом), Фон, Войти.
+void App::drawQuickBar(const Rect& view) {
     Object* sel = scene.find(scene.selected);
-    if (!sel || tab_ != Tab::None || camView_ || placeFx_ >= 0 || home_) return;
+    if (!sel || placeFx_ >= 0 || home_) return;
     Gfx& g = ui.g;
     float S = ui.S;
-    struct Q { const char* name; Icon icon; std::function<void()> run; bool act; };
+    struct Q { std::string name; Icon icon; std::function<void()> run; bool act; int kind; };  // kind: 0 обычная, 1 поле зрения, 2 фон неба
     int id = sel->id;
     std::vector<Q> q;
     const bool model = sel->type == ObjType::Model;
-    q.push_back({"Позиция", Icon::Move, [this]() { gizmoMode_ = 0; goTo(Tab::Object, "Положение"); }, gizmoEff() == 0});
-    q.push_back({"Вращение", Icon::Rotate, [this]() { gizmoMode_ = 1; goTo(Tab::Object, "Положение"); }, gizmoEff() == 1});
-    if (sel->type != ObjType::Light && sel->type != ObjType::Camera) q.push_back({"Масштаб", Icon::Scale, [this]() { gizmoMode_ = 2; goTo(Tab::Object, "Положение"); }, gizmoEff() == 2});
-    if (model) {
-        q.push_back({"Материал", Icon::Palette, [this]() { goTo(Tab::Object, "Материал"); }, false});
-        q.push_back({"Кости", Icon::Rig, [this]() { showBones_ = true; goTo(Tab::Bones); }, false});
-        q.push_back({"Физика", Icon::Ball, [this]() { goTo(Tab::Physics); }, false});
+    const bool cam = sel->type == ObjType::Camera;
+    auto gz = [this](int k) {
+        return [this, k]() {
+            if (gizmoEff() == k) { if (tab_ == Tab::Object) tab_ = Tab::None; else goTo(Tab::Object, "Положение"); }
+            else gizmoMode_ = k;
+        };
+    };
+    // у камеры первыми идут Вращение, Поле зр., Фон, Войти; «Позиция» после них (ряд прокручивается)
+    if (!cam) q.push_back({"Позиция", Icon::Move, gz(0), gizmoEff() == 0, 0});
+    q.push_back({"Вращение", Icon::Rotate, gz(1), gizmoEff() == 1, 0});
+    if (!cam && sel->type != ObjType::Light) q.push_back({"Масштаб", Icon::Scale, gz(2), gizmoEff() == 2, 0});
+    if (cam) {
+        q.push_back({"Поле зр.", Icon::Camera, [this]() { goTo(Tab::Object, "Камера"); }, false, 1});
+        q.push_back({"Фон", Icon::Sun, [this]() { openSub(1, 0); }, false, 2});
+        q.push_back({"Войти", Icon::Eye, [this, id]() {
+            if (scene.activeCamera != id) { scene.pushUndo(); scene.activeCamera = id; }
+            camView_ = !camView_;
+        }, camView_, 0});
+        q.push_back({"Позиция", Icon::Move, gz(0), gizmoEff() == 0, 0});
     }
-    if (sel->type == ObjType::Effect) q.push_back({"Эффект", Icon::Flame, [this]() { goTo(Tab::Fx); }, false});
-    if (model && !scene.isText(*sel)) q.push_back({"Эффекты", Icon::Flame, [this]() { goTo(Tab::Fx); }, false});
-    if (sel->type == ObjType::Light) q.push_back({"Свет", Icon::Bulb, [this]() { goTo(Tab::Object, "Свет"); }, false});
-    if (sel->type == ObjType::Camera) q.push_back({"Камера", Icon::Camera, [this]() { goTo(Tab::Object, "Камера"); }, false});
-    if (scene.isText(*sel)) q.push_back({"Текст", Icon::Image, [this]() { goTo(Tab::Object, "Надпись"); }, false});
-    q.push_back({"Анимация", Icon::Film, [this]() { goTo(Tab::Anim); }, false});
-    if (sel->type != ObjType::Light || true) q.push_back({"Прицепить", Icon::Link, [this, id]() { attachFlow(id); }, false});
-    q.push_back({"Несколько", Icon::Layers, [this]() { setMultiMode(!multiMode_); }, multiMode_});
-    q.push_back({"Копия", Icon::Copy, [this]() { duplicateSelection(); }, false});
-    q.push_back({"Удалить", Icon::Trash, [this]() { deleteSelection(); }, false});
+    if (model) {
+        q.push_back({"Материал", Icon::Palette, [this]() { goTo(Tab::Object, "Материал"); }, false, 0});
+        q.push_back({"Кости", Icon::Rig, [this]() { showBones_ = true; goTo(Tab::Bones); }, false, 0});
+        q.push_back({"Физика", Icon::Ball, [this]() { goTo(Tab::Physics); }, false, 0});
+    }
+    if (sel->type == ObjType::Effect) q.push_back({"Эффект", Icon::Flame, [this]() { goTo(Tab::Fx); }, false, 0});
+    if (model && !scene.isText(*sel)) q.push_back({"Эффекты", Icon::Flame, [this]() { goTo(Tab::Fx); }, false, 0});
+    if (sel->type == ObjType::Light) q.push_back({"Свет", Icon::Bulb, [this]() { goTo(Tab::Object, "Свет"); }, false, 0});
+    if (cam) q.push_back({"Камера", Icon::Camera, [this]() { goTo(Tab::Object, "Камера"); }, false, 0});
+    if (scene.isText(*sel)) q.push_back({"Текст", Icon::Image, [this]() { goTo(Tab::Object, "Надпись"); }, false, 0});
+    q.push_back({"Анимация", Icon::Film, [this]() { goTo(Tab::Anim); }, false, 0});
+    q.push_back({"Прицепить", Icon::Link, [this, id]() { attachFlow(id); }, false, 0});
+    q.push_back({"Несколько", Icon::Layers, [this]() { setMultiMode(!multiMode_); }, multiMode_, 0});
+    q.push_back({"Копия", Icon::Copy, [this]() { duplicateSelection(); }, false, 0});
+    q.push_back({"Удалить", Icon::Trash, [this]() { deleteSelection(); }, false, 0});
 
-    float bh = 58 * S, cw = 62 * S;
-    if (rVP_.h < 300 * S) return;  // в низком окне (альбомная ориентация) панель закрыла бы сцену: там работают вкладки панели и поиск
-    float barY = rVP_.b() - 8 * S - bh;
-    // колонки кнопок слева/справа занимают край окна: если не хватает высоты, панель сужается между ними
-    float bs = (land_ ? 40 : 46) * S, gap = 6 * S;
-    int maxRows = std::max(1, (int)((rVP_.h - 16 * S) / (bs + gap)));
-    int colsL = (5 + maxRows - 1) / maxRows, colsR = (5 + maxRows - 1) / maxRows;
-    float colBottom = rVP_.y + 8 * S + std::min(5, maxRows) * (bs + gap);
-    float x0 = rVP_.x + 8 * S, x1 = rVP_.r() - 8 * S;
-    if (barY < colBottom) { x0 += colsL * (bs + gap) + 4 * S; x1 -= colsR * (bs + gap) + 4 * S; }
-    if (x1 - x0 < 150 * S || rVP_.h < bh + 24 * S) return;
-    Rect bar(x0, barY, x1 - x0, bh);
-    g.rect(bar, theme::popup, 16 * S);
-    g.stroke(bar, theme::line, 16 * S, 1.f * S);
-    ui.zone(bar);
+    float cw = 64 * S;
     float total = q.size() * cw + 8 * S;
-    Rect view = bar.inset(2 * S, 0);
     ui.beginScroll(view, scrollQuick_, total, true);
     std::function<void()> fire;
     for (size_t i = 0; i < q.size(); i++) {
-        Rect r(view.x + 4 * S + i * cw - scrollQuick_.off, bar.y + 3 * S, cw, bh - 6 * S);
-        if (r.r() < view.x || r.x > view.r()) { if (ui.record) ui.rects.emplace(std::string("quick:") + q[i].name, r); continue; }
-        if (ui.record) ui.rects.emplace(std::string("quick:") + q[i].name, r);
-        if (q[i].act) g.rect(r.inset(2 * S), theme::accent.alpha(0.28f), 10 * S);
-        if (ui.iconLabelBtn(r, q[i].icon, q[i].name, q[i].act, 11.f)) fire = q[i].run;
+        Rect r(view.x + 4 * S + i * cw - scrollQuick_.off, view.y + 2 * S, cw, view.h - 4 * S);
+        if (ui.record) ui.rects.emplace("quick:" + q[i].name, r);
+        if (r.r() < view.x || r.x > view.r()) continue;
+        if (q[i].act) g.rect(r.inset(2 * S), theme::accent.alpha(0.22f), 12 * S);
+        if (q[i].kind == 0) {
+            if (ui.iconLabelBtn(r, q[i].icon, q[i].name, q[i].act, 11.f)) fire = q[i].run;
+            continue;
+        }
+        // кнопки с «живым» значением: сверху число или цвет, снизу подпись
+        uint32_t zid = ui.zone(r);
+        bool swipe = false;
+        if (q[i].kind == 1) {
+            if (!ui.blocked && ui.pointerDown() && ui.pressedId(zid) && ui.moved() && ui.axis() == 1) {
+                ui.takeOwner(zid);
+                swipe = ui.owner() == zid;
+            }
+            if (swipe) {
+                beginEdit();
+                float nv = clampf(sel->fovNow + ui.dragDx() / S * 0.25f, 8.f, 140.f);
+                int cf = curFrame();
+                sel->fovDeg = nv;
+                if (!sel->fovKeys.empty()) {
+                    bool found = false;
+                    for (auto& k : sel->fovKeys) if (k.frame == cf) { k.v = nv; found = true; }
+                    if (!found) { ScalarKey k; k.frame = cf; k.v = nv; sel->fovKeys.push_back(k); std::sort(sel->fovKeys.begin(), sel->fovKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+                }
+                scene.evalCameras((float)cf);
+            }
+            char nb[16];
+            std::snprintf(nb, sizeof nb, "%.0f°", sel->fovNow);
+            g.textIn(Rect(r.x, r.y + r.h * 0.08f, r.w, r.h * 0.46f), nb, 17 * S, swipe ? theme::accent2 : theme::text, 1);
+        } else {
+            Rect sw(r.cx() - 11 * S, r.y + r.h * 0.12f, 22 * S, 22 * S);
+            Col c(scene.render.skyTop[0], scene.render.skyTop[1], scene.render.skyTop[2], 1.f);
+            g.rect(sw, c, 6 * S);
+            g.stroke(sw, theme::line, 6 * S, 1.2f * S);
+        }
+        g.textIn(Rect(r.x, r.y + r.h * 0.62f, r.w, r.h * 0.3f), q[i].name, 11.f * S, theme::textDim, 1);
+        if (!swipe && ui.tapOn(zid, r)) fire = q[i].run;
     }
     ui.endScroll();
-    if (scrollQuick_.off < total - view.w - 4 * S) {  // стрелка: список листается вбок
-        float ax = bar.r() - 14 * S, ay = bar.cy();
-        g.line(ax - 4 * S, ay - 7 * S, ax + 3 * S, ay, 2.2f * S, theme::textDim);
-        g.line(ax + 3 * S, ay, ax - 4 * S, ay + 7 * S, 2.2f * S, theme::textDim);
-    }
     if (fire) fire();
 }
 
@@ -278,7 +311,7 @@ void App::drawMultiChip() {
     std::string t = multiMode_ ? "Выбрано: " + std::to_string(n) + " · касайтесь объектов" : "Выбрано: " + std::to_string(n);
     float w = std::min(rVP_.w - 130 * S, (multiMode_ ? 330.f : 150.f) * S);
     if (w < 120 * S) return;
-    float x = rVP_.cx() - w * 0.5f, y = rVP_.y + 8 * S;
+    float x = rVP_.cx() - w * 0.5f, y = rVP_.y + 64 * S;
     Rect chip(x, y, w, 36 * S);
     g.rect(chip, theme::popup, 18 * S);
     g.stroke(chip, theme::accent, 18 * S, 1.5f * S);

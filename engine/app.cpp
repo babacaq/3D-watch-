@@ -263,6 +263,7 @@ void App::newProject() {
     playing_ = false;
     selBone_ = -1;
     tab_ = Tab::None;
+    tlZoom_ = 1.f; tlPan_ = 0.f; clipSel_ = -1; objPanelOpen_ = addGridOpen_ = moreOpen_ = false;
     frameF_ = 1.0;
     scene.evaluate(1.f);
     target_ = {0, 0.9f, 0}; yaw_ = 0.55f; pitch_ = 0.32f; dist_ = 7.5f;
@@ -338,6 +339,7 @@ bool App::onBack() {
         return true;
     }
     if (home_) return false;
+    if (moreOpen_ || addGridOpen_ || objPanelOpen_) { moreOpen_ = addGridOpen_ = objPanelOpen_ = false; return true; }
     if (tab_ != Tab::None) { tab_ = Tab::None; return true; }
     if (camView_) { camView_ = false; return true; }
     goHome();
@@ -354,24 +356,25 @@ void App::layout() {
         rTab_ = rTL_ = rPanel_ = Rect();
         return;
     }
-    float topH = (land_ ? 52 : 58) * S;
-    rTop_ = Rect(0, 0, (float)W_, topH);
+    // Минимализм: верх сцены занимают плавающие кнопки, внизу - таймлайн и одна полоса контекста
+    rTop_ = Rect(0, 0, (float)W_, 0);
     bool open = tab_ != Tab::None;
+    float barH = (land_ ? 50 : 62) * S;
     if (!land_) {
-        float barH = 78 * S, tlH = ((open ? 150 : 164) + (tlTall_ ? 104 : 0) + (tlCtxBar_ ? 31 : 0)) * S;
+        float tlH = (tlFull_ ? ((open ? 150 : 164) + (tlTall_ ? 104 : 0) + (tlCtxBar_ ? 31 : 0)) : 136) * S;
         float panelH = open ? std::min(H_ * 0.36f, 330.f * S) : 0.f;
         rTab_ = Rect(0, H_ - barH, (float)W_, barH);
         rTL_ = Rect(0, rTab_.y - tlH, (float)W_, tlH);
         rPanel_ = Rect(0, rTL_.y - panelH, (float)W_, panelH);
-        rVP_ = Rect(0, topH, (float)W_, rPanel_.y - topH);
+        rVP_ = Rect(0, 0, (float)W_, rPanel_.y);
     } else {
-        float barW = 88 * S, tlH = (140 + (tlTall_ ? 100 : 0) + (tlCtxBar_ ? 31 : 0)) * S;
+        float tlH = (tlFull_ ? (140 + (tlTall_ ? 100 : 0) + (tlCtxBar_ ? 31 : 0)) : 102) * S;
         float panelW = open ? std::min(W_ * 0.42f, 380.f * S) : 0.f;
-        rTab_ = Rect(W_ - barW, topH, barW, H_ - topH);
-        rPanel_ = Rect(rTab_.x - panelW, topH, panelW, H_ - topH);
+        rTab_ = Rect(0, H_ - barH, (float)W_, barH);
+        rPanel_ = Rect(W_ - panelW, 0, panelW, rTab_.y);
         float mainW = rPanel_.x;
-        rTL_ = Rect(0, H_ - tlH, mainW, tlH);
-        rVP_ = Rect(0, topH, mainW, rTL_.y - topH);
+        rTL_ = Rect(0, rTab_.y - tlH, mainW, tlH);
+        rVP_ = Rect(0, 0, mainW, rTL_.y);
     }
 }
 
@@ -508,9 +511,9 @@ void App::frame(double now) {
     vpId_ = ui.zone(rVP_);
     drawTopBar();
     drawViewportOverlay();
-    drawTimeline();
+    if (tlFull_) { drawTimeline(); drawTlCollapse(); } else drawMiniTimeline();
     drawPanel();
-    drawTabs();
+    drawBottomBar();
     if (!ui.blocked) viewportGestures();
     ui.blocked = modal_.kind != Modal::None;
     glViewport(0, 0, W_, H_);

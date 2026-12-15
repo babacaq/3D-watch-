@@ -146,6 +146,13 @@ public:
     void selectBone(int n) { selBone_ = n; }
     void enableBones(bool b) { showBones_ = b; }
     Rect toolbarRect() const { return rTab_; }
+    bool hierOpen() const { return objPanelOpen_; }
+    void setTlFull(bool v) { tlFull_ = v; }
+    bool tlFullNow() const { return tlFull_; }
+    bool addGridOpen() const { return addGridOpen_; }
+    bool moreOpen() const { return moreOpen_; }
+    bool camViewOn() const { return camView_; }
+    bool bonesOn() const { return showBones_; }
     void goHome();
     void addItem(int i);
     void focusSel() { focusSelected(); }
@@ -217,12 +224,24 @@ private:
     std::map<int, Mat4> gOthers0_;
     bool gOthersInit_ = false;
     void applyGroupDelta(int primary, const Mat4& W, const Mat4& W0);
-    void drawQuickBar();
     void drawMultiChip();               // быстрые действия выбранного объекта над сценой
     void drawSearchResults(float bottomY, float x0, float x1);
     ScrollState scrollQuick_;
     void tlJumpKey(int dir);
     void drawTabs();
+    // ---- минималистичный интерфейс (Update10) ----
+    void drawBottomBar();                // нижняя панель контекста вместо вкладок
+    void drawMoreSheet();                // «Ещё»: остальные разделы и инструменты, без затемнения
+    void drawObjectPill();               // пилюля объекта, список сцены и сетка «+»
+    void drawTlCollapse();               // ручка «свернуть» у полного таймлайна
+    void drawMiniTimeline();             // полоса анимации + линейка + дорожка с синим блоком
+    void drawQuickBar(const Rect& view);
+    bool objPanelOpen_ = false, addGridOpen_ = false, moreOpen_ = false, tlFull_ = false;
+    ScrollState scrollHier_;
+    int quickSel_ = -2;                  // для чипов нижней полосы: при смене выбора ряд возвращается к началу
+    struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; int fs0 = 0, fe0 = 0; float acc = 0; };
+    ClipDrag clipDrag_;
+    int clipSel_ = -1;                   // объект, чей блок выбран
     void drawPanel();
     void panelScene(const Rect& r);
     void panelObject(const Rect& r);

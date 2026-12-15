@@ -514,6 +514,13 @@ void Gfx::icon(Icon ic, const Rect& rr, const Col& c) {
         case Icon::Dots3: F(0.2f, 0.5f, 0.075f); F(0.5f, 0.5f, 0.075f); F(0.8f, 0.5f, 0.075f); break;
         case Icon::Rig: F(0.5f, 0.16f, 0.09f); L(0.5f, 0.25f, 0.5f, 0.6f); L(0.5f, 0.34f, 0.22f, 0.52f); L(0.5f, 0.34f, 0.78f, 0.52f); L(0.5f, 0.6f, 0.3f, 0.9f); L(0.5f, 0.6f, 0.7f, 0.9f); break;
         case Icon::Palette: R(0.5f, 0.5f, 0.38f); F(0.34f, 0.4f, 0.06f); F(0.52f, 0.28f, 0.06f); F(0.68f, 0.42f, 0.06f); break;
+        case Icon::Refresh: ARC(0.5f, 0.5f, 0.3f, 0.1f, PI * 1.75f); T(0.86f, 0.36f, 0.66f, 0.42f, 0.9f, 0.62f); break;
+        case Icon::Share: L(0.5f, 0.12f, 0.5f, 0.62f); L(0.5f, 0.12f, 0.34f, 0.28f); L(0.5f, 0.12f, 0.66f, 0.28f); L(0.22f, 0.46f, 0.22f, 0.86f); L(0.78f, 0.46f, 0.78f, 0.86f); L(0.22f, 0.86f, 0.78f, 0.86f); break;
+        case Icon::ChevRight: L(0.36f, 0.2f, 0.66f, 0.5f); L(0.66f, 0.5f, 0.36f, 0.8f); break;
+        case Icon::Pencil: L(0.2f, 0.82f, 0.26f, 0.58f); L(0.26f, 0.58f, 0.62f, 0.22f); L(0.62f, 0.22f, 0.78f, 0.38f); L(0.78f, 0.38f, 0.42f, 0.74f); L(0.42f, 0.74f, 0.2f, 0.82f); break;
+        case Icon::Sphere: R(0.5f, 0.5f, 0.36f); ARC(0.5f, 0.5f, 0.36f, 0.f, PI); L(0.14f, 0.5f, 0.86f, 0.5f); break;
+        case Icon::Text: L(0.2f, 0.22f, 0.8f, 0.22f); L(0.5f, 0.22f, 0.5f, 0.82f); L(0.38f, 0.82f, 0.62f, 0.82f); break;
+        case Icon::Import: L(0.5f, 0.62f, 0.5f, 0.12f); L(0.5f, 0.62f, 0.34f, 0.46f); L(0.5f, 0.62f, 0.66f, 0.46f); L(0.2f, 0.62f, 0.2f, 0.86f); L(0.8f, 0.62f, 0.8f, 0.86f); L(0.2f, 0.86f, 0.8f, 0.86f); break;
         case Icon::Gear: R(0.5f, 0.5f, 0.2f); for (int i = 0; i < 8; i++) { float a = PI * 2 * i / 8; L(0.5f + 0.24f * std::cos(a), 0.5f + 0.24f * std::sin(a), 0.5f + 0.38f * std::cos(a), 0.5f + 0.38f * std::sin(a)); } break;
     }
 }
