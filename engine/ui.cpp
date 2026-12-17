@@ -649,6 +649,17 @@ void Gfx::icon(Icon ic, const Rect& rr, const Col& c) {
         case Icon::Sphere: R(0.5f, 0.5f, 0.36f); ARC(0.5f, 0.5f, 0.36f, 0.f, PI); L(0.14f, 0.5f, 0.86f, 0.5f); break;
         case Icon::Text: L(0.2f, 0.22f, 0.8f, 0.22f); L(0.5f, 0.22f, 0.5f, 0.82f); L(0.38f, 0.82f, 0.62f, 0.82f); break;
         case Icon::Import: L(0.5f, 0.62f, 0.5f, 0.12f); L(0.5f, 0.62f, 0.34f, 0.46f); L(0.5f, 0.62f, 0.66f, 0.46f); L(0.2f, 0.62f, 0.2f, 0.86f); L(0.8f, 0.62f, 0.8f, 0.86f); L(0.2f, 0.86f, 0.8f, 0.86f); break;
+        case Icon::Cut: SR(0.12f, 0.3f, 0.76f, 0.4f, 0.05f); L(0.5f, 0.1f, 0.5f, 0.9f); L(0.4f, 0.1f, 0.5f, 0.1f); L(0.4f, 0.9f, 0.5f, 0.9f); break;
+        case Icon::Loop: ARC(0.32f, 0.5f, 0.2f, 0.f, PI * 2); ARC(0.68f, 0.5f, 0.2f, 0.f, PI * 2); break;
+        case Icon::Wire:
+            SR(0.14f, 0.38f, 0.5f, 0.48f, 0.f); SR(0.36f, 0.14f, 0.5f, 0.48f, 0.f);
+            L(0.14f, 0.38f, 0.36f, 0.14f); L(0.64f, 0.38f, 0.86f, 0.14f); L(0.14f, 0.86f, 0.36f, 0.62f); L(0.64f, 0.86f, 0.86f, 0.62f);
+            for (int i = 0; i < 4; i++) R(i % 2 ? 0.64f : 0.14f, i < 2 ? 0.38f : 0.86f, 0.04f);
+            break;
+        case Icon::Export:
+            L(0.18f, 0.82f, 0.2f, 0.58f); L(0.2f, 0.58f, 0.3f, 0.44f); L(0.3f, 0.44f, 0.46f, 0.36f); L(0.46f, 0.36f, 0.62f, 0.34f);
+            T(0.6f, 0.12f, 0.6f, 0.56f, 0.92f, 0.34f);
+            break;
         case Icon::Gear: R(0.5f, 0.5f, 0.2f); for (int i = 0; i < 8; i++) { float a = PI * 2 * i / 8; L(0.5f + 0.24f * std::cos(a), 0.5f + 0.24f * std::sin(a), 0.5f + 0.38f * std::cos(a), 0.5f + 0.38f * std::sin(a)); } break;
     }
 }

@@ -280,19 +280,21 @@ void App::drawTopBar() {
     back(home); back(reset); back(share);
     if (ui.iconBtn(home, Icon::Home, false, nullptr, false)) { goHome(); return; }
     if (ui.iconBtn(reset, Icon::Refresh, false, nullptr, false)) { camView_ = false; viewPreset(5); toast("Вид сброшен"); }
-    if (ui.iconBtn(share, Icon::Share, false, nullptr, false)) {
-        int n = scene.proj.frameEnd - scene.proj.frameStart + 1;
-        pickList("Экспорт из камеры",
-                 {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
-                 [this](int i) {
-                     if (i == 0) startStillExport();
-                     else if (i == 1) startVideoExport();
-                     else if (i == 2) skeletalExportMenu();
-                     else tab_ = Tab::Render;
-                 },
-                 {Icon::Image, Icon::Film, Icon::Rig, Icon::Gear});
-    }
+    if (ui.iconBtn(share, Icon::Share, false, nullptr, false)) exportMenu();
     drawObjectPill();
+}
+
+void App::exportMenu() {
+    int n = scene.proj.frameEnd - scene.proj.frameStart + 1;
+    pickList("Экспорт из камеры",
+             {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
+             [this](int i) {
+                 if (i == 0) startStillExport();
+                 else if (i == 1) startVideoExport();
+                 else if (i == 2) skeletalExportMenu();
+                 else tab_ = Tab::Render;
+             },
+             {Icon::Image, Icon::Film, Icon::Rig, Icon::Gear});
 }
 
 bool App::boneScreenPos(const Object& o, int node, float& sx, float& sy) const {

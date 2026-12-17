@@ -317,6 +317,13 @@ void App::advancePlayback(double dt) {
     double fps = std::max(1, scene.proj.fps);
     frameF_ += dt * fps;
     int a = scene.proj.frameStart, b = scene.proj.frameEnd;
+    if (frameF_ > b + 0.999 && !scene.proj.loop) {  // «Цикл» выключен: стоп на последнем кадре
+        frameF_ = b;
+        playing_ = false;
+        scene.simulateTo(b);
+        lastSimFrame_ = b;
+        return;
+    }
     if (frameF_ > b + 0.999) {
         frameF_ = a + std::fmod(frameF_ - a, (double)(b - a + 1));
         scene.resetEffects();

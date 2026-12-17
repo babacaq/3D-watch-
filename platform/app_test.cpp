@@ -175,6 +175,11 @@ int main(int argc, char** argv) {
             int s0 = o->keys.front().frame;
             drag(el.cx(), el.cy(), el.cx() + 20 * S, el.cy(), 10);
             CHECK(o->keys.front().frame > s0, "left ear trims: %d -> %d", s0, o->keys.front().frame);
+            {   // освобождаем место справа: белая ручка и «+» должны помещаться после блока
+                Rect er2 = widget("tl:earR");
+                drag(er2.cx(), er2.cy(), er2.cx() - 70 * S, er2.cy(), 10);
+                CHECK(o->keys.back().frame < e0 + 30, "right ear shrinks back (%d)", o->keys.back().frame);
+            }
             // «+» после блока продолжает анимацию
             size_t nk = o->keys.size();
             tapW("tl:plus"); run(3);
@@ -184,6 +189,48 @@ int main(int argc, char** argv) {
             app.setFrame(o->keys.back().frame - 3); run(2);
             tapW("tl:addkey"); run(3);
             CHECK(o->keys.size() == nk + 2, "add-key button adds a key (%zu)", o->keys.size());
+        }
+        // перенос ключа удержанием: быстрый свайп с ромба только перематывает, а после 0.3 с удержания ключ едет по кадрам
+        {
+            Object* o = s2.find(cube);
+            int nkeys = (int)o->keys.size();
+            int gi = -1;   // ключ, справа от которого есть свободное место минимум в 4 кадра
+            for (int i = 1; i + 1 < nkeys; i++) if (o->keys[i + 1].frame - o->keys[i].frame >= 4) { gi = i; break; }
+            CHECK(gi >= 1, "have a key with free space to move into");
+            if (gi < 1) gi = 1;
+            int f1 = o->keys[gi].frame, f2 = o->keys[gi + 1].frame;
+            char nm[40], nm2[40];
+            std::snprintf(nm, sizeof nm, "tl:key%d", f1);
+            std::snprintf(nm2, sizeof nm2, "tl:key%d", f2);
+            Rect kr = widget(nm), kr2 = widget(nm2);
+            CHECK(kr.w >= 27.f * S && kr.h >= 27.f * S, "key hit box >= 28 (%.1fx%.1f, S=%.2f)", kr.w, kr.h, S);
+            float pxPer = (kr2.cx() - kr.cx()) / (float)(f2 - f1);
+            float cx = kr.cx(), cy = kr.cy();
+            int cfBefore = app.frameNow();
+            drag(cx, cy, cx + 1.5f * pxPer, cy, 4);   // быстрый свайп
+            o = s2.find(cube);
+            bool still = false;
+            for (auto& k : o->keys) if (k.frame == f1) still = true;
+            CHECK(still && (int)o->keys.size() == nkeys, "quick swipe from a key does not move it");
+            (void)cfBefore;
+            kr = widget(nm);
+            cx = kr.cx(); cy = kr.cy();
+            app.touch(0, 1, cx, cy); run(30);   // удержание ~0.5 с
+            CHECK(app.clipDragState() == 4, "hold grabs the key (state %d)", app.clipDragState());
+            shot("10h_key_grabbed");
+            for (int i = 1; i <= 6; i++) { app.touch(1, 1, cx + 2.f * pxPer * i / 6.f, cy); run(1); }
+            app.touch(2, 1, cx + 2.f * pxPer, cy); run(3);
+            o = s2.find(cube);
+            bool moved = false, gone = true;
+            for (auto& k : o->keys) { if (k.frame == f1 + 2) moved = true; if (k.frame == f1) gone = false; }
+            CHECK(moved && gone && (int)o->keys.size() == nkeys, "held key moved from %d to %d (%d keys)", f1, f1 + 2, (int)o->keys.size());
+            CHECK(app.clipDragState() == 0, "grab released");
+            CHECK(s2.undo(), "key move is in undo");
+            o = s2.find(cube);
+            still = false;
+            for (auto& k : o->keys) if (k.frame == f1) still = true;
+            CHECK(still, "undo returns the key to frame %d", f1);
+            s2.redo();
         }
         // чипы нижней панели: первый тап - режим гизмо, второй - числовая панель
         tapW("quick:Вращение"); run(3);
@@ -256,7 +303,7 @@ int main(int argc, char** argv) {
     // --- таймлайн
     {
         Rect tl = app.timelineRect();
-        tap(tl.x + tl.w * 0.5f, tl.y + 80 * S);
+        tap(tl.x + tl.w * 0.62f, tl.y + 80 * S);
         int f = app.frameNow();
         CHECK(f > 40 && f < 80, "scrub to middle: %d modal=%d tab=%d", f, (int)app.modalOpen(), (int)app.tabNow());
     }
@@ -681,6 +728,58 @@ int main(int argc, char** argv) {
         shot("08f_quick_bar");
         if (!land) {  // в альбомной панели быстрых действий нет (окно низкое)
         CHECK(app.ui.rects.count("quick:Кости") && app.ui.rects.count("quick:Физика"), "quick bar shows for selected model");
+        {   // новые кнопки дока: Вырезать, Копировать, Next, Переименовать, Цикл, Модели, Экспорт
+            auto reveal = [&](const std::string& nm) {
+                for (int i = 0; i < 16; i++) {
+                    auto it = app.ui.rects.find(nm);
+                    Rect bk = widget("bar:back"), mo = widget("bar:more");
+                    if (it != app.ui.rects.end() && it->second.x > bk.r() && it->second.r() < mo.x) return;
+                    float dir = (it == app.ui.rects.end() || it->second.x <= bk.r()) ? 1.f : -1.f;
+                    if (it == app.ui.rects.end()) dir = -1.f;
+                    float cx = (bk.r() + mo.x) * 0.5f;
+                    drag(cx - dir * 40 * S, bk.cy(), cx + dir * 40 * S, bk.cy(), 8); run(60);
+                }
+            };
+            for (const char* nm : {"Вырезать", "Копировать", "Next", "Переименовать", "Цикл", "Модели", "Экспорт", "Материал"})
+                CHECK(app.ui.rects.count(std::string("quick:") + nm), "dock has '%s'", nm);
+            Scene& s3 = app.scene;
+            Object* mo = s3.find(mid);
+            // Next: к следующему ключу; Копировать: ключи на кадре; Вырезать: ключи на кадре разреза
+            s3.insertKey(mid, 5); s3.insertKey(mid, 20);
+            app.setFrame(1); run(2);
+            reveal("quick:Next"); tapW("quick:Next"); run(3);
+            CHECK(app.frameNow() == 5, "Next jumps to the next key (frame %d)", app.frameNow());
+            app.clearKeyClipboard();
+            reveal("quick:Копировать"); tapW("quick:Копировать"); run(3);
+            CHECK(app.keyClipboardSize() > 0, "copy key fills the clipboard");
+            app.setFrame(12); run(2);
+            reveal("quick:Вырезать"); tapW("quick:Вырезать"); run(3);
+            mo = s3.find(mid);
+            bool cutKey = false;
+            for (auto& k : mo->keys) if (k.frame == 12) cutKey = true;
+            CHECK(cutKey, "cut puts a key at the cursor frame");
+            // Цикл: выключен - воспроизведение останавливается на последнем кадре
+            bool loop0 = s3.proj.loop;
+            reveal("quick:Цикл"); tapW("quick:Цикл"); run(3);
+            CHECK(s3.proj.loop == !loop0, "loop toggles");
+            if (!s3.proj.loop) {
+                app.setFrame(s3.proj.frameEnd - 1); app.setPlaying(true); run(40);
+                CHECK(!app.playing() && app.frameNow() == s3.proj.frameEnd, "playback stops at the end when loop is off (frame %d)", app.frameNow());
+            }
+            reveal("quick:Цикл"); tapW("quick:Цикл"); run(3);
+            CHECK(s3.proj.loop == loop0, "loop toggles back");
+            reveal("quick:Переименовать"); tapW("quick:Переименовать"); run(3);
+            CHECK(app.modal().kind == Modal::Text, "rename opens the text dialog");
+            app.onBack(); run(2);
+            reveal("quick:Экспорт"); tapW("quick:Экспорт"); run(3);
+            CHECK(app.modalOpen(), "export opens the export list");
+            app.onBack(); run(2);
+            reveal("quick:Модели"); tapW("quick:Модели"); run(3);
+            CHECK(app.tabNow() != Tab::None, "models opens the models tools");
+            app.setTab(Tab::None); run(2);
+            app.setFrame(1); run(2);
+            shot("08f2_dock_new");
+        }
         {   // полоса чипов прокручивается: подводим «Физику» в видимую часть короткими свайпами
             for (int i = 0; i < 12; i++) {
                 Rect r = widget("quick:Физика"), bk = widget("bar:back"), mo = widget("bar:more");

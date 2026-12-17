@@ -140,6 +140,10 @@ public:
     void goTo(Tab t, const std::string& anchor = "");  // открыть панель и прокрутить к разделу
     void mainMenu();
     void setPlaying(bool p) { playing_ = p; }
+    bool playing() const { return playing_; }
+    int clipDragState() const { return clipDrag_.state; }   // 4 - ключ захвачен удержанием
+    size_t keyClipboardSize() const { return tlClip_.size(); }
+    void clearKeyClipboard() { tlClip_.clear(); }
     void openProjectMenu() { projectMenu(); }
     bool buildAudioMix(MixState& st) const { scene.buildMix(st, audioListener()); return !st.empty(); }
     const AudioOutput& audioOut() const { return audio_; }
@@ -217,6 +221,11 @@ private:
     void panelSimExtras(Object& o);
     void physWindowUI(Object& o, int which);   // ключи «вкл/выкл» физики: 0 твёрдое тело, 1 рэгдолл, 2 ткань, 3 инерция
     void boneKeyNow();
+    void cutClipAtCursor();      // «Вырезать»: фиксирует позу на текущем кадре у тела и всех костей
+    void copyKeyAtCursor();      // «Копиров.»: копирует ключи на текущем кадре (или выбранные)
+    void gotoNextKey();          // «Next»: к следующему ключу выбранного объекта
+    void renameSelected();       // «Переим.»: имя объекта
+    void exportMenu();           // «Экспорт»: тот же список, что и у кнопки «Поделиться»
     void panelBones(const Rect& r);
     void panelPhysics(const Rect& r);
     void panelFx(const Rect& r);
@@ -253,6 +262,10 @@ private:
     int quickSel_ = -2;                  // для чипов нижней полосы: при смене выбора ряд возвращается к началу
     struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; int fs0 = 0, fe0 = 0; float acc = 0; };
     ClipDrag clipDrag_;
+    // перенос ключа удержанием: ключ захватывается, если палец стоит на ромбе >= 0.28 с
+    int keyHoldF_ = -1;                  // кадр ромба, на котором стоит палец
+    double keyHoldT0_ = 0;               // момент касания
+    bool keyHoldMoved_ = false;          // палец ушёл раньше срока: это обычная перемотка
     int clipSel_ = -1;                   // объект, чей блок выбран
     void drawPanel();
     void panelScene(const Rect& r);

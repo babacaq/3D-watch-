@@ -39,6 +39,61 @@ void App::boneKeyNow() {
     writeBonePose(scene, *o, selBone_, curFrame(), t, r);
 }
 
+// «Вырезать»: клип делится на текущем кадре. Модель клипа - один блок от первого до последнего ключа, поэтому разрез
+// фиксирует позу ключами у тела и у всех костей на этом кадре: левую и правую части дальше можно двигать и менять независимо.
+void App::cutClipAtCursor() {
+    Object* o = scene.find(scene.selected);
+    if (!o) { toast("Выберите объект"); return; }
+    int lo = 1 << 30, hi = -(1 << 30);
+    for (auto& k : o->keys) { lo = std::min(lo, k.frame); hi = std::max(hi, k.frame); }
+    for (auto& tr : o->boneTracks) for (auto& k : tr.keys) { lo = std::min(lo, k.frame); hi = std::max(hi, k.frame); }
+    int cf = curFrame();
+    if (lo > hi) { toast("У объекта нет анимации: сначала поставьте ключи"); return; }
+    if (cf <= lo || cf >= hi) { toast("Поставьте курсор внутрь клипа, между первым и последним ключом"); return; }
+    beginEdit();
+    int n = 0;
+    bool bodyHas = false;
+    for (auto& k : o->keys) if (k.frame == cf) bodyHas = true;
+    if (!bodyHas && !o->keys.empty() && scene.insertKey(o->id, cf)) n++;
+    std::vector<int> nodes;
+    for (auto& tr : o->boneTracks) nodes.push_back(tr.node);
+    for (int node : nodes) {
+        bool has = false;
+        for (auto& tr : o->boneTracks) if (tr.node == node) for (auto& k : tr.keys) if (k.frame == cf) has = true;
+        if (has) continue;
+        Vec3 t;
+        Quat r;
+        if (!scene.boneDeltaAt(*o, node, (float)cf, t, r)) continue;
+        writeBonePose(scene, *o, node, cf, t, r);
+        n++;
+    }
+    editStarted_ = false;
+    clipSel_ = o->id;
+    scene.evaluate(frameF_);
+    toast(n ? "Разрез на кадре " + std::to_string(cf) + ": поза зафиксирована (" + std::to_string(n) + ")" : "На кадре " + std::to_string(cf) + " ключи уже есть");
+}
+
+void App::copyKeyAtCursor() {
+    Object* o = scene.find(scene.selected);
+    if (!o) { toast("Выберите объект"); return; }
+    if (tlSelObj_ != o->id) tlSel_.clear();
+    if (tlSel_.empty()) {
+        int cf = curFrame();
+        for (auto& k : o->keys) if (k.frame == cf) tlSel_.push_back({0, -1, cf});
+        for (auto& tr : o->boneTracks) for (auto& k : tr.keys) if (k.frame == cf) tlSel_.push_back({2, tr.node, cf});
+        tlSelObj_ = o->id;
+        if (tlSel_.empty()) { toast("На этом кадре нет ключей: встаньте на ключ или выберите его"); return; }
+    }
+    tlCopy();
+}
+
+void App::renameSelected() {
+    Object* o = scene.find(scene.selected);
+    if (!o) { toast("Выберите объект"); return; }
+    int id = o->id;
+    editText("Имя объекта", o->name, [this, id](const std::string& s) { scene.pushUndo(); scene.rename(id, s); });
+}
+
 // Поворот выбранной кости перетаскиванием: как «трекбол» относительно камеры вида.
 void App::boneDrag(float dx, float dy) {
     Object* o = scene.find(scene.selected);

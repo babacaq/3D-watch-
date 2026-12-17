@@ -332,6 +332,7 @@ struct RenderSettings {
 struct ProjectSettings {
     int fps = 24;
     int frameStart = 1, frameEnd = 120;
+    bool loop = true;  // воспроизведение по кругу (кнопка «Цикл»); выключено - останавливается на последнем кадре
 };
 
 class Scene {

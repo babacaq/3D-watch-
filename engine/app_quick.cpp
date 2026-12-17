@@ -219,7 +219,7 @@ void App::drawQuickBar(const Rect& view) {
     if (!sel || placeFx_ >= 0 || home_) return;
     Gfx& g = ui.g;
     float S = ui.S;
-    struct Q { std::string name; Icon icon; std::function<void()> run; bool act; int kind; };  // kind: 0 обычная, 1 поле зрения, 2 фон неба
+    struct Q { std::string name; Icon icon; std::function<void()> run; bool act; int kind; int tint = 0; };  // tint: 0 обычный, 1 затемнён (#666666), 2 голубой (#5BA4CF)  // kind: 0 обычная, 1 поле зрения, 2 фон неба
     int id = sel->id;
     std::vector<Q> q;
     const bool model = sel->type == ObjType::Model;
@@ -243,8 +243,25 @@ void App::drawQuickBar(const Rect& view) {
         }, camView_, 0});
         q.push_back({"Позиция", Icon::Move, gz(0), gizmoEff() == 0, 0});
     }
+    // Материал: у модели открывает две полосы; у остальных объектов затемнён (материала нет)
+    if (!cam) {
+        if (model) q.push_back({"Материал", Icon::Sphere, [this]() { matStrip_ = true; matPop_ = 0; moreOpen_ = addGridOpen_ = objPanelOpen_ = false; tab_ = Tab::None; }, false, 0});
+        else q.push_back({"Материал", Icon::Sphere, [this]() { toast("У этого объекта нет материала"); }, false, 0, 1});
+    }
+    // инструменты клипа и проекта
+    q.push_back({"Вырезать", Icon::Cut, [this]() { cutClipAtCursor(); }, false, 0});
+    q.push_back({"Копировать", Icon::Key, [this]() { copyKeyAtCursor(); }, false, 0, 2});
+    q.push_back({"Next", Icon::NextKey, [this]() { gotoNextKey(); }, false, 0});
+    q.push_back({"Переименовать", Icon::Pencil, [this]() { renameSelected(); }, false, 0});
+    q.push_back({"Цикл", Icon::Loop, [this]() {
+        scene.pushUndo();
+        scene.proj.loop = !scene.proj.loop;
+        toast(scene.proj.loop ? "Цикл включён: воспроизведение идёт по кругу" : "Цикл выключен: остановка на последнем кадре");
+    }, scene.proj.loop, 0});
+    q.push_back({"Модели", Icon::Wire, [this]() { openCategory(0); }, false, 0});
+    q.push_back({"Экспорт", Icon::Export, [this]() { exportMenu(); }, false, 0});
+    if (!tlClip_.empty()) q.push_back({"Встав.", Icon::Copy, [this]() { tlPaste(curFrame()); }, false, 0});
     if (model) {
-        q.push_back({"Материал", Icon::Palette, [this]() { matStrip_ = true; matPop_ = 0; moreOpen_ = addGridOpen_ = objPanelOpen_ = false; tab_ = Tab::None; }, false, 0});
         q.push_back({"Кости", Icon::Rig, [this]() { showBones_ = true; goTo(Tab::Bones); }, false, 0});
         q.push_back({"Физика", Icon::Ball, [this]() { goTo(Tab::Physics); }, false, 0});
     }
@@ -259,7 +276,7 @@ void App::drawQuickBar(const Rect& view) {
     q.push_back({"Копия", Icon::Copy, [this]() { duplicateSelection(); }, false, 0});
     q.push_back({"Удалить", Icon::Trash, [this]() { deleteSelection(); }, false, 0});
 
-    float cw = 64 * S;
+    float cw = 68 * S;
     float total = q.size() * cw + 8 * S;
     ui.beginScroll(view, scrollQuick_, total, true);
     std::function<void()> fire;
@@ -268,8 +285,16 @@ void App::drawQuickBar(const Rect& view) {
         if (ui.record) ui.rects.emplace("quick:" + q[i].name, r);
         if (r.r() < view.x || r.x > view.r()) continue;
         if (q[i].act) g.rect(r.inset(2 * S), theme::accent.alpha(0.22f), 12 * S);
-        if (q[i].kind == 0) {
+        if (q[i].kind == 0 && q[i].tint == 0) {
             if (ui.iconLabelBtn(r, q[i].icon, q[i].name, q[i].act, 11.f)) fire = q[i].run;
+            continue;
+        }
+        if (q[i].kind == 0) {   // окрашенная кнопка: значок 20 + подпись 11, длинные слова обрезаются
+            Col tc = q[i].tint == 1 ? Col::hex(0x666666) : Col::hex(0x5BA4CF);
+            uint32_t zt = ui.zone(r);
+            g.icon(q[i].icon, Rect(r.cx() - 10 * S, r.y + r.h * 0.12f, 20 * S, 20 * S), tc);
+            g.textIn(Rect(r.x, r.y + r.h * 0.62f, r.w, r.h * 0.3f), g.fit(q[i].name, 11.f * S, r.w - 4 * S), 11.f * S, q[i].tint == 1 ? tc : theme::textDim, 1);
+            if (ui.tapOn(zt, r)) fire = q[i].run;
             continue;
         }
         // кнопки с «живым» значением: сверху число или цвет, снизу подпись

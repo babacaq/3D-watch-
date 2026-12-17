@@ -1453,7 +1453,7 @@ std::string Scene::toJson() const {
     o.key("activeCamera"); o.num(activeCamera); o.raw(",");
     o.key("frame"); o.num(frame_); o.raw(",");
     o.key("autoKey"); o.raw(autoKey ? "true," : "false,");
-    o.key("proj"); o.raw("{"); o.key("fps"); o.num(proj.fps); o.raw(","); o.key("start"); o.num(proj.frameStart); o.raw(","); o.key("end"); o.num(proj.frameEnd); o.raw("},");
+    o.key("proj"); o.raw("{"); o.key("fps"); o.num(proj.fps); o.raw(","); o.key("start"); o.num(proj.frameStart); o.raw(","); o.key("end"); o.num(proj.frameEnd); o.raw(","); o.key("loop"); o.raw(proj.loop ? "true" : "false"); o.raw("},");
     const RenderSettings& r = render;
     o.key("render"); o.raw("{");
     o.key("exposure"); o.num(r.exposure); o.raw(","); o.key("contrast"); o.num(r.contrast); o.raw(","); o.key("saturation"); o.num(r.saturation); o.raw(",");
@@ -1733,7 +1733,7 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     if (activeCamera < 0) for (auto& o : objects) if (o->type == ObjType::Camera) { activeCamera = o->id; break; }
     autoKey = jbool(j["autoKey"], false);
     const Json& p = j["proj"];
-    proj.fps = std::max(1, p["fps"].integer(24)); proj.frameStart = p["start"].integer(1); proj.frameEnd = std::max(proj.frameStart, p["end"].integer(120));
+    proj.fps = std::max(1, p["fps"].integer(24)); proj.frameStart = p["start"].integer(1); proj.frameEnd = std::max(proj.frameStart, p["end"].integer(120)); proj.loop = jbool(p["loop"], true);
     const Json& r = j["render"];
     RenderSettings d;
     render = d;

@@ -207,7 +207,7 @@ void moveKeyFrame(Object& o, int from, int to) {
     for (auto& tr : o.boneTracks) mv(tr.keys);
 }
 
-std::string durText(int frames, int fps) {
+[[maybe_unused]] std::string durText(int frames, int fps) {
     char b[32];
     if (frames % fps == 0) std::snprintf(b, sizeof b, "%dс", frames / fps);
     else std::snprintf(b, sizeof b, "%.1fс", (double)frames / fps);
@@ -263,7 +263,8 @@ void App::drawMiniTimeline() {
     float rulerY = y0 + sh + 3 * S, rulerH = 24 * S;
     float trackY = rulerY + rulerH + 3 * S, trackH = std::max(34 * S, card.b() - 6 * S - trackY);
     float areaX = card.x + pad + labW + 4 * S, areaR = card.r() - pad;
-    float inL = areaX + 10 * S, inW = std::max(1.f, areaR - areaX - 20 * S);
+    const float handleW = 20 * S;                       // белые ручки обрезки выступают за края клипа
+    float inL = areaX + handleW + 6 * S, inW = std::max(1.f, areaR - areaX - 2 * (handleW + 6 * S));
     const float maxZoom = std::max(1.f, span / 8.f);
     tlZoom_ = clampf(tlZoom_, 1.f, maxZoom);
     {
@@ -306,14 +307,14 @@ void App::drawMiniTimeline() {
         int t = cf - a;
         char tc[40];
         std::snprintf(tc, sizeof tc, "%02d:%02d %dк", t / fps / 60, (t / fps) % 60, t % fps);
-        g.text(tc, card.x + pad + 4 * S, rulerY + rulerH * 0.5f + 4.5f * S, 12.f * S, theme::text);
+        g.text(tc, card.x + pad + 4 * S, rulerY + rulerH * 0.5f + 4.f * S, 11.f * S, Col::hex(0x9E9E9E));
     }
     Rect nameR(card.x + pad, trackY, labW, trackH);
     g.rect(Rect(card.x + pad, trackY, areaR - card.x - pad, trackH), theme::bg, 12 * S);  // дорожка #141414
     if (sel) {
-        g.icon(Icon::Pencil, Rect(nameR.x + 6 * S, nameR.cy() - 9 * S, 18 * S, 18 * S), theme::textDim);
+        g.icon(Icon::Pencil, Rect(nameR.x + 6 * S, nameR.cy() - 9 * S, 18 * S, 18 * S), Col::hex(0x9E9E9E));
         float fs = 12.f * S;
-        g.text(g.fit(sel->name, fs, nameR.w - 34 * S), nameR.x + 28 * S, nameR.cy() + fs * 0.36f, fs, theme::text);
+        g.text(g.fit(sel->name, fs, nameR.w - 34 * S), nameR.x + 28 * S, nameR.cy() + fs * 0.36f, fs, Col::hex(0xE0E0E0));
         if (ui.record) ui.rects.emplace("tl:name", nameR);
         if (ui.button(nameR, "", 3, 12)) goTo(Tab::Anim);
     }
@@ -323,9 +324,10 @@ void App::drawMiniTimeline() {
     {
         float pxFrame = pxPer;
         int f0 = std::max(a, (int)std::floor(vis0)), f1 = std::min(b, (int)std::ceil(vis0 + visSpan));
-        if (pxFrame >= 6.f * S) {
-            for (int f = f0; f <= f1; f++) g.circle(fx((float)f), rulerY + rulerH * 0.66f, 1.1f * S, theme::textDim.alpha(0.55f));
-        }
+        // мелкие точки кадров: радиус 1.5, равный шаг (при мелком масштабе - через несколько кадров)
+        int dotStep = std::max(1, (int)std::ceil(6.f * S / std::max(0.01f, pxFrame)));
+        for (int f = f0 + ((dotStep - (f0 - a) % dotStep) % dotStep); f <= f1; f += dotStep)
+            g.circle(fx((float)f), rulerY + rulerH * 0.66f, 1.5f * S, Col::hex(0x6E6E73));
         float labStepSec = 1;
         float secPx = pxPer * fps;
         while (secPx * labStepSec < 44 * S && labStepSec < 3600) labStepSec = labStepSec < 5 ? labStepSec + 1 : labStepSec * 2;
@@ -334,7 +336,7 @@ void App::drawMiniTimeline() {
             float xx = fx((float)(a + s * fps));
             if (s % (int)labStepSec != 0 && secPx < 44 * S) continue;
             g.line(xx, rulerY + rulerH * 0.46f, xx, rulerY + rulerH * 0.86f, 1.2f * S, theme::textDim);
-            g.text(std::to_string(s) + "с", xx + 3 * S, rulerY + rulerH * 0.46f, 10.5f * S, theme::textDim);
+            g.text(std::to_string(s) + "с", xx + 3 * S, rulerY + rulerH * 0.46f, 10.5f * S, Col::hex(0x9E9E9E));
         }
     }
     g.popClip();
@@ -352,63 +354,84 @@ void App::drawMiniTimeline() {
     int ks = 0, ke = 0;
     bool has = sel && clipSpan(*sel, ks, ke);
     float by0 = trackY + 6 * S, bh = trackH - 12 * S;
-    const float earW = 22 * S;
     bool selected = sel && clipSel_ == sel->id;
     if (sel && has) {
         bool fxObj = sel->type == ObjType::Effect;
         float x0 = fx((float)ks), x1 = fx((float)ke);
-        float minW = 3 * earW;
+        float minW = 12 * S;
         if (x1 - x0 < minW) x1 = x0 + minW;
         Rect blk(x0, by0, x1 - x0, bh);
-        // ключи на линейке, над блоком
         std::vector<int> kf = fxObj ? std::vector<int>() : keyFrames(*sel);
-        Rect clipR(areaX, rulerY, areaR - areaX, rulerH);
-        g.pushClip(clipR);
+        // блок: тёмно-синий #1D4E7A, белая рамка 1.5, скругление 6, без надписей
+        g.pushClip(Rect(areaX, trackY, areaR - areaX, trackH));
+        if (selected) g.stroke(blk.inset(-3 * S, -3 * S), Col(1, 1, 1, 0.30f), 9 * S, 1.4f * S);
+        g.rect(blk, Col::hex(0x1D4E7A), 6 * S);
+        // вертикальные риски кадров
+        {
+            g.pushClip(blk);
+            int tickStep = std::max(1, (int)std::ceil(5.f * S / std::max(0.01f, pxPer)));
+            int t0 = std::max(ks, (int)std::floor(vis0)), t1 = std::min(ke, (int)std::ceil(vis0 + visSpan));
+            for (int f = t0 + ((tickStep - (t0 - ks) % tickStep) % tickStep); f <= t1; f += tickStep)
+                g.line(fx((float)f), blk.y + 6 * S, fx((float)f), blk.b() - 6 * S, 1.f * S, Col(1, 1, 1, 0.18f));
+            g.popClip();
+        }
+        g.stroke(blk, Col(1, 1, 1, 1), 6 * S, 1.5f * S);
+        // ключи: полупрозрачные ромбы внутри клипа
+        auto diamond = [&](float cx, float cy, float h, const Col& c) {
+            g.tri(cx, cy - h, cx + h, cy, cx, cy + h, c);
+            g.tri(cx, cy - h, cx - h, cy, cx, cy + h, c);
+        };
         for (int f : kf) {
-            float xx = fx((float)f), yy = rulerY + rulerH * 0.5f;
-            bool ks_ = tlIsSel(0, -1, f) || f == cf;
-            g.circle(xx, yy, (ks_ ? 5.2f : 4.2f) * S, ks_ ? theme::accent2 : Col(1, 1, 1, 1));
+            float xx = fx((float)f);
+            if (xx < areaX || xx > areaR) continue;
+            bool grabbed = clipDrag_.state == 4 && clipDrag_.objId == sel->id && f == clipDrag_.fe0;
+            bool picked = tlIsSel(0, -1, f);
+            if (grabbed) {
+                diamond(xx, blk.cy(), 11.f * S, Col(1, 1, 1, 1));
+                diamond(xx, blk.cy(), 9.f * S, Col::hex(0xE87D0D));
+            } else {
+                diamond(xx, blk.cy(), 7.f * S, picked ? Col(1, 1, 1, 0.8f) : f == cf ? Col(1, 1, 1, 0.6f) : Col(1, 1, 1, 0.35f));
+            }
         }
         g.popClip();
-        // блок
-        Col blue = theme::accent;
-        g.rect(blk.inset(-2 * S, -2 * S), blue.alpha(selected ? 0.28f : 0.f), 14 * S);
-        g.rect(blk, blue, 12 * S);
-        if (selected) g.stroke(blk, Col(1, 1, 1, 0.9f), 12 * S, 1.6f * S);
-        {
-            float fs = 13 * S;
-            std::string t1 = fxObj ? "Эффект" : "Анимация", t2 = durText(std::max(1, ke - ks), fps);
-            float tx = blk.x + earW + 4 * S, tw = blk.w - 2 * earW - 8 * S;
-            g.text(g.fit(t1, fs, tw), tx, blk.cy() - 1 * S, fs, Col(1, 1, 1, 1));
-            g.text(g.fit(t2, 11 * S, tw), tx, blk.cy() + 14 * S, 11 * S, Col(1, 1, 1, 0.8f));
-        }
-        // «ушки»: тянуть за край - растянуть или обрезать
-        Rect earL(blk.x, blk.y, earW, blk.h), earR(blk.r() - earW, blk.y, earW, blk.h);
+        // ручки обрезки снаружи клипа: белые плашки с чёрной стрелкой, скруглены только внешние углы
+        Rect earL(blk.x - handleW, blk.y, handleW, blk.h), earR(blk.r(), blk.y, handleW, blk.h);
         auto ear = [&](const Rect& r, bool left) {
-            Rect p(r.x + (left ? 3 : 6) * S, r.cy() - blk.h * 0.28f, r.w - 9 * S, blk.h * 0.56f);
-            g.rect(p, Col(1, 1, 1, 0.95f), 7 * S);
-            float cx = p.cx(), cy = p.cy(), d = 4.5f * S;
-            Col dk = Col::hex(0x20407A);
-            if (left) { g.line(cx + d * 0.5f, cy - d, cx - d * 0.5f, cy, 1.8f * S, dk); g.line(cx - d * 0.5f, cy, cx + d * 0.5f, cy + d, 1.8f * S, dk); }
-            else { g.line(cx - d * 0.5f, cy - d, cx + d * 0.5f, cy, 1.8f * S, dk); g.line(cx + d * 0.5f, cy, cx - d * 0.5f, cy + d, 1.8f * S, dk); }
+            float ph = std::min(blk.h, std::max(24 * S, blk.h * 0.7f));
+            Rect p(r.x, r.cy() - ph * 0.5f, r.w, ph);
+            g.rect(p, Col(1, 1, 1, 1), 6 * S);
+            if (left) g.rect(Rect(p.x + p.w * 0.5f, p.y, p.w * 0.5f, p.h), Col(1, 1, 1, 1), 0);
+            else g.rect(Rect(p.x, p.y, p.w * 0.5f, p.h), Col(1, 1, 1, 1), 0);
+            float cx = p.cx(), cy = p.cy(), d = 5.f * S;
+            Col dk(0, 0, 0, 1);
+            if (left) { g.line(cx + d * 0.5f, cy - d, cx - d * 0.5f, cy, 2.f * S, dk); g.line(cx - d * 0.5f, cy, cx + d * 0.5f, cy + d, 2.f * S, dk); }
+            else { g.line(cx - d * 0.5f, cy - d, cx + d * 0.5f, cy, 2.f * S, dk); g.line(cx + d * 0.5f, cy, cx - d * 0.5f, cy + d, 2.f * S, dk); }
         };
         ear(earL, true); ear(earR, false);
+        earL = Rect(earL.x - 6 * S, earL.y, earL.w + 6 * S, earL.h);   // зона касания шире рисунка
+        earR = Rect(earR.x, earR.y, earR.w + 6 * S, earR.h);
         if (ui.record) { ui.rects.emplace("tl:block", blk); ui.rects.emplace("tl:earL", earL); ui.rects.emplace("tl:earR", earR); }
         // «+» сразу после блока: продолжить анимацию на секунду
         float ps = std::min(bh, 40 * S);
-        Rect plusR(std::min(blk.r() + 8 * S, areaR - ps - 4 * S), blk.cy() - ps * 0.5f, ps, ps);
-        bool plusOverlap = plusR.x < blk.r();
+        Rect plusR(std::min(blk.r() + handleW + 8 * S, areaR - ps - 4 * S), blk.cy() - ps * 0.5f, ps, ps);
+        bool plusOverlap = plusR.x < blk.r() + handleW + 2 * S;
         if (!plusOverlap) {
-            g.rect(plusR, blue.alpha(0.18f), 11 * S);
-            g.stroke(plusR, blue, 11 * S, 1.4f * S);
-            g.icon(Icon::Plus, plusR.inset(ps * 0.26f), blue);
+            g.rect(plusR, Col::hex(0x5BA4CF), 6 * S);
+            float pc = ps * 0.5f, pl = ps * 0.24f;
+            g.line(plusR.x + pc - pl, plusR.cy(), plusR.x + pc + pl, plusR.cy(), 3.2f * S, Col(1, 1, 1, 1));
+            g.line(plusR.cx(), plusR.y + pc - pl, plusR.cx(), plusR.y + pc + pl, 3.2f * S, Col(1, 1, 1, 1));
             if (ui.record) ui.rects.emplace("tl:plus", plusR);
         }
         // зоны (регистрируются после дорожки - перекрывают прокрутку)
         uint32_t zM = ui.zone(blk), zL = ui.zone(earL), zR = ui.zone(earR);
         uint32_t zP = plusOverlap ? 0u : ui.zone(plusR);
         std::vector<std::pair<int, uint32_t>> zDots;
-        if (selected && !fxObj) for (int f : kf) zDots.push_back({f, ui.zone(Rect(fx((float)f) - 11 * S, rulerY, 22 * S, rulerH))});
+        auto keyHit = [&](int f) {   // невидимая зона касания вокруг ромба: не меньше 28x28
+            float hh = std::max(14 * S, blk.h * 0.5f);
+            float x0 = std::max(fx((float)f) - 14 * S, blk.x), x1 = std::min(fx((float)f) + 14 * S, blk.r());   // у края клипа остаётся место ручке
+            return Rect(x0, blk.cy() - hh, x1 - x0, hh * 2);
+        };
+        if (!fxObj) for (int f : kf) { float xx = fx((float)f); if (xx >= areaX && xx <= areaR) zDots.push_back({f, ui.zone(keyHit(f))}); }
 
         // что можно двигать: снимок на момент нажатия
         if (!ui.pointerDown()) { if (clipDrag_.state != 0) { clipDrag_ = ClipDrag(); scene.resetEffects(); scene.simulateTo(curFrame()); } editStarted_ = false; }
@@ -417,7 +440,6 @@ void App::drawMiniTimeline() {
             if (ui.pressedId(zL)) st = 2;
             else if (ui.pressedId(zR)) st = 3;
             else if (ui.pressedId(zM)) st = 1;
-            else for (auto& d : zDots) if (ui.pressedId(d.second)) { st = 4; dotF = d.first; }
             if (st) {
                 clipDrag_ = ClipDrag();
                 clipDrag_.state = st; clipDrag_.objId = sel->id;
@@ -429,6 +451,33 @@ void App::drawMiniTimeline() {
                 uint32_t zz = st == 2 ? zL : st == 3 ? zR : st == 1 ? zM : 0;
                 for (auto& d : zDots) if (st == 4 && d.first == dotF) zz = d.second;
                 ui.takeOwner(zz);
+            }
+        }
+        // удержание на ромбе ~0.28 с захватывает ключ; уход пальца раньше срока - обычная перемотка
+        {
+            int heldF = -1;
+            uint32_t heldZ = 0;
+            if (!ignore && !ui.blocked && ui.pointerDown() && clipDrag_.state == 0)
+                for (auto& d : zDots) if (ui.pressedId(d.second)) { heldF = d.first; heldZ = d.second; }
+            if (heldF < 0) { if (!ui.pointerDown() || clipDrag_.state == 0) { keyHoldF_ = -1; keyHoldMoved_ = false; } }
+            else if (ui.moved()) keyHoldMoved_ = true;
+            else if (keyHoldF_ != heldF) { keyHoldF_ = heldF; keyHoldT0_ = now_; keyHoldMoved_ = false; }
+            else if (!keyHoldMoved_ && now_ - keyHoldT0_ >= 0.28) {
+                clipDrag_ = ClipDrag();
+                clipDrag_.state = 4; clipDrag_.objId = sel->id;
+                clipDrag_.a0 = ks; clipDrag_.b0 = ke;
+                clipDrag_.fs0 = heldF; clipDrag_.fe0 = heldF;
+                clipDrag_.keys = sel->keys; clipDrag_.tracks = sel->boneTracks;
+                clipSel_ = sel->id;
+                playing_ = false;
+                beginEdit();
+                ui.takeOwner(heldZ);
+            }
+            // палец сошёл с ромба до захвата: двигаем курсор по кадрам, как по линейке
+            if (!ignore && keyHoldMoved_ && heldF >= 0 && clipDrag_.state == 0 && ui.pointerDown()) {
+                ui.takeOwner(heldZ);
+                int f = frameAt(ui.px());
+                if (f != cf) { playing_ = false; gotoFrame(f); }
             }
         }
         if (clipDrag_.state != 0 && clipDrag_.objId == sel->id && ui.pointerDown() && !ignore) {
@@ -503,19 +552,23 @@ void App::drawMiniTimeline() {
             editStarted_ = false;
         }
         for (auto& d : zDots)
-            if (!ignore && ui.tapOn(d.second, Rect(fx((float)d.first) - 11 * S, rulerY, 22 * S, rulerH))) {
+            if (!ignore && ui.tapOn(d.second, keyHit(d.first))) {
                 playing_ = false; gotoFrame(d.first);
                 tlSel_.clear(); tlSel_.push_back({0, -1, d.first}); tlSelObj_ = sel->id;
             }
-        if (ui.record) for (auto& d : zDots) ui.rects.emplace("tl:key" + std::to_string(d.first), Rect(fx((float)d.first) - 11 * S, rulerY, 22 * S, rulerH));
+        if (ui.record) for (auto& d : zDots) ui.rects.emplace("tl:key" + std::to_string(d.first), keyHit(d.first));
     } else if (sel && !has) {
         // клипа нет: синий «+» создаёт двухсекундный блок на месте курсора
         float ps = std::min(bh, 44 * S);
         Rect pr(std::max(areaX + 6 * S, std::min(fx((float)cf) + 8 * S, areaR - ps - 6 * S)), trackY + (trackH - ps) * 0.5f, ps, ps);
-        g.rect(pr, theme::accent, 12 * S);
-        Col wh(1, 1, 1, 1);
+        g.rect(pr, Col::hex(0x5BA4CF), 6 * S);
+        {
+            float pl = ps * 0.24f;
+            g.line(pr.cx() - pl, pr.cy(), pr.cx() + pl, pr.cy(), 3.2f * S, Col(1, 1, 1, 1));
+            g.line(pr.cx(), pr.cy() - pl, pr.cx(), pr.cy() + pl, 3.2f * S, Col(1, 1, 1, 1));
+        }
         if (ui.record) ui.rects.emplace("tl:empty", pr);
-        if (ui.iconBtn(pr, Icon::Plus, false, &wh, false) && !ignore) {
+        if (ui.button(pr, "", 3, 12) && !ignore) {
             beginEdit();
             int f2 = std::min(b, cf + 2 * fps), f1 = cf;
             if (f2 - f1 < fps) f1 = std::max(a, f2 - 2 * fps);
@@ -529,16 +582,21 @@ void App::drawMiniTimeline() {
         }
     }
 
-    // ---- линия курсора: белая, 2px, мягкое свечение, через линейку и дорожку ----
+    // ---- курсор: тонкая сплошная белая линия 1.5 через линейку и дорожку ----
     {
         float xx = fx((float)cf);
-        if (xx >= areaX - 2 * S && xx <= areaR + 2 * S) {
-            float ya = rulerY - 2 * S, yb = trackY + trackH + 1 * S;
-            g.line(xx, ya, xx, yb, 9 * S, Col(1, 1, 1, 0.07f));
-            g.line(xx, ya, xx, yb, 5 * S, Col(1, 1, 1, 0.13f));
-            g.line(xx, ya, xx, yb, 2 * S, Col(1, 1, 1, 1));
-        }
+        if (xx >= areaX - 2 * S && xx <= areaR + 2 * S) g.line(xx, rulerY - 2 * S, xx, trackY + trackH + 1 * S, 1.5f * S, Col(1, 1, 1, 1));
     }
+}
+
+void App::gotoNextKey() {
+    Object* o = scene.find(scene.selected);
+    if (!o) { toast("Выберите объект"); return; }
+    int cf = curFrame();
+    for (int f : keyFrames(*o)) {
+        if (f > cf) { playing_ = false; gotoFrame(f); clipSel_ = o->id; return; }
+    }
+    toast("Дальше ключей нет");
 }
 
 }  // namespace eng
