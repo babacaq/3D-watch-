@@ -187,6 +187,24 @@ int main(int argc, char** argv) {
     sc.resetEffects(); sc.simulateTo(20);
     CHECK(back == sc.particles().count(), "scrub back deterministic");
 
+    // --- настройки размытия движения, DoF и видео-референса переживают сохранение ---
+    {
+        Scene a;
+        RenderSettings& r = a.render;
+        CHECK(!r.mbView && !r.dofView && r.mbExport && r.dofExport && !r.vrShow, "post defaults: viewport off, export on");
+        r.mbView = true; r.dofView = true; r.mbExport = false; r.dofExport = false; r.mbShutter = 0.7f; r.mbStrength = 1.5f; r.mbSamples = 7;
+        r.dofFStop = 1.8f; r.dofFocus = 3.5f; r.dofAuto = true; r.dofTarget = 2; r.dofBone = 5; r.dofSamples = 12;
+        r.vrShow = true; r.vrPath = "x/y.pvid"; r.vrLabel = "clip"; r.vrOffset = -12.f; r.vrOpacity = 0.4f; r.vrMode = 1; r.vrFit = false;
+        std::string pj = a.toJson();
+        Scene b;
+        std::string er;
+        CHECK(b.fromJson(pj, &er), "post settings json: %s", er.c_str());
+        const RenderSettings& q = b.render;
+        CHECK(q.mbView && q.dofView && !q.mbExport && !q.dofExport && std::fabs(q.mbShutter - 0.7f) < 1e-4f && q.mbSamples == 7 && q.dofSamples == 12, "mb/dof flags round trip");
+        CHECK(std::fabs(q.dofFStop - 1.8f) < 1e-4f && std::fabs(q.dofFocus - 3.5f) < 1e-4f && q.dofAuto && q.dofTarget == 2 && q.dofBone == 5, "dof params round trip");
+        CHECK(q.vrShow && q.vrPath == "x/y.pvid" && q.vrLabel == "clip" && q.vrOffset == -12.f && std::fabs(q.vrOpacity - 0.4f) < 1e-4f && q.vrMode == 1 && !q.vrFit, "video ref round trip");
+    }
+
     // --- проект и отмена ---
     std::string js = sc.toJson();
     Scene s2;

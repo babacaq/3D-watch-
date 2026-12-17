@@ -1,4 +1,5 @@
 #include "app.h"
+#include "i18n.h"
 #include "glb_export.h"
 
 #include <dirent.h>
@@ -136,7 +137,7 @@ void App::resize(int w, int h, float density) { W_ = w; H_ = h; density_ = densi
 void App::toast(const std::string& s) {
     toastMsg_ = s;
     toastT_ = 3.0f;
-    if (plat.toast) plat.toast(s);
+    if (plat.toast) plat.toast(tr(s));
 }
 
 void App::uploadPending() {
@@ -339,6 +340,8 @@ bool App::onBack() {
         return true;
     }
     if (home_) return false;
+    if (matPop_) { matPop_ = 0; return true; }
+    if (matStrip_) { matStrip_ = false; return true; }
     if (moreOpen_ || addGridOpen_ || objPanelOpen_) { moreOpen_ = addGridOpen_ = objPanelOpen_ = false; return true; }
     if (tab_ != Tab::None) { tab_ = Tab::None; return true; }
     if (camView_) { camView_ = false; return true; }
@@ -418,7 +421,9 @@ void App::renderViewport() {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(theme::bg.r, theme::bg.g, theme::bg.b, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    renderer.renderView(scene, view_, targetFbo_, r, ov, viewScale_);
+    PostFx fx = Renderer::postFromSettings(scene, view_, false);
+    if (fx.mb) Renderer::trackMotion(scene, view_, cam != nullptr, motion_);
+    renderer.renderView(scene, view_, targetFbo_, r, ov, viewScale_, fx.any() ? &fx : nullptr, fx.mb ? &motion_ : nullptr);
 }
 
 bool App::project(const Vec3& w, float& sx, float& sy) const {
@@ -1335,7 +1340,20 @@ void App::stepExport() {
         scene.simulateTo(exp_.savedFrame);
         cam = scene.find(scene.activeCamera);
         View v = Renderer::cameraView(*cam, (float)w / h);
-        if (!renderer.renderStill(scene, v, w, h, rs.stillSamples, rgba)) { finishExport(false, "Не удалось отрисовать кадр"); return; }
+        PostFx fx = Renderer::postFromSettings(scene, v, true);
+        MotionPrev mp;
+        if (fx.mb && exp_.savedFrame > scene.proj.frameStart) {
+            // прошлый кадр: поза и камера на кадр раньше, затем возвращаемся
+            scene.evaluate((float)(exp_.savedFrame - 1));
+            Renderer::snapPoses(scene, mp.poses);
+            const Object* pc = scene.find(scene.activeCamera);
+            if (pc) { View pv = Renderer::cameraView(*pc, (float)w / h); mp.prevView = pv.view; mp.prevProj = pv.proj; mp.cam = true; }
+            mp.valid = true;
+            scene.evaluate((float)exp_.savedFrame);
+            cam = scene.find(scene.activeCamera);
+            v = Renderer::cameraView(*cam, (float)w / h);
+        }
+        if (!renderer.renderStill(scene, v, w, h, rs.stillSamples, rgba, fx.any() ? &fx : nullptr, fx.mb ? &mp : nullptr)) { finishExport(false, "Не удалось отрисовать кадр"); return; }
         std::vector<uint8_t> png;
         if (!encodePNG(rgba.data(), w, h, png)) { finishExport(false, "Не удалось закодировать PNG"); return; }
         bool ok = plat.savePng ? plat.savePng(exp_.name, png) : false;
@@ -1359,7 +1377,17 @@ void App::stepExport() {
     scene.simulateTo(exp_.frame);
     cam = scene.find(scene.activeCamera);
     View v = Renderer::cameraView(*cam, (float)w / h);
-    if (!renderer.renderStill(scene, v, w, h, rs.videoSamples, rgba)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Не удалось отрисовать кадр"); return; }
+    PostFx fx = Renderer::postFromSettings(scene, v, true);
+    if (fx.mb) {
+        MotionPrev& mp = exp_.motion;
+        if (exp_.index == 0) mp.valid = false;  // первый кадр: прошлого нет
+        mp.cam = mp.valid;
+        if (!renderer.renderStill(scene, v, w, h, rs.videoSamples, rgba, &fx, &mp)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Не удалось отрисовать кадр"); return; }
+        // эта поза станет «прошлой» для следующего кадра
+        Renderer::snapPoses(scene, mp.poses);
+        mp.prevView = v.view; mp.prevProj = v.proj;
+        mp.valid = true;
+    } else if (!renderer.renderStill(scene, v, w, h, rs.videoSamples, rgba, fx.any() ? &fx : nullptr, nullptr)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Не удалось отрисовать кадр"); return; }
     if (!plat.videoFrame(rgba.data(), w, h, exp_.index)) { if (plat.videoCancel) plat.videoCancel(); finishExport(false, "Ошибка кодера видео"); return; }
     audioExportFrame(exp_.index);
     exp_.index++;

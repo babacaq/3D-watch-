@@ -27,7 +27,7 @@ import java.util.List;
 final class VideoJobs {
     interface Sink { void post(String line); }
 
-    static final int PURPOSE_SCREEN = 0, PURPOSE_POSE = 1, PURPOSE_AUDIO = 2, PURPOSE_IMAGE_MASK = 3, PURPOSE_IMAGE_TEX = 4, PURPOSE_FILE = 5;
+    static final int PURPOSE_SCREEN = 0, PURPOSE_POSE = 1, PURPOSE_AUDIO = 2, PURPOSE_IMAGE_MASK = 3, PURPOSE_IMAGE_TEX = 4, PURPOSE_FILE = 5, PURPOSE_VIDEOREF = 6, PURPOSE_FONT = 7;
     private static final int MAX_SECONDS_SCREEN = 30, MAX_SECONDS_POSE = 20;
     private static final String POSE_MODEL = "pose_landmarker_lite.task";
     private static final String POSE_MODEL_HEAVY = "pose_landmarker_heavy.task";  // точнее lite: скачивается при сборке, если есть сеть
@@ -53,7 +53,7 @@ final class VideoJobs {
 
     private VideoJobs() { }
 
-    private static String line(String kind, int purpose, String a, String b) {
+    static String line(String kind, int purpose, String a, String b) {
         return kind + "\t" + purpose + "\t" + a + (b == null ? "" : "\t" + b);
     }
 
@@ -71,7 +71,7 @@ final class VideoJobs {
         return new int[]{w, h, ms};
     }
 
-    private static void le32(ByteBuffer b, long v) { b.putInt((int) v); }
+    static void le32(ByteBuffer b, long v) { b.putInt((int) v); }
 
     // ---------------- картинки (маска крови, текстуры) ----------------
 

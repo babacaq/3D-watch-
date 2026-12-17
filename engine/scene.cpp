@@ -1471,6 +1471,13 @@ std::string Scene::toJson() const {
     o.key("floor"); o.raw(r.floor ? "true," : "false,"); o.key("floorColor"); o.arr3(r.floorColor); o.raw(","); o.key("floorRoughness"); o.num(r.floorRoughness); o.raw(",");
     o.key("vignette"); o.raw(r.vignette ? "true," : "false,");
     o.key("exportW"); o.num(r.exportW); o.raw(","); o.key("exportH"); o.num(r.exportH); o.raw(",");
+    o.key("mbView"); o.raw(r.mbView ? "true," : "false,"); o.key("dofView"); o.raw(r.dofView ? "true," : "false,");
+    o.key("mbExport"); o.raw(r.mbExport ? "true," : "false,"); o.key("dofExport"); o.raw(r.dofExport ? "true," : "false,");
+    o.key("mbShutter"); o.num(r.mbShutter); o.raw(","); o.key("mbStrength"); o.num(r.mbStrength); o.raw(","); o.key("mbSamples"); o.num(r.mbSamples); o.raw(",");
+    o.key("dofF"); o.num(r.dofFStop); o.raw(","); o.key("dofFocus"); o.num(r.dofFocus); o.raw(","); o.key("dofAuto"); o.raw(r.dofAuto ? "true," : "false,");
+    o.key("dofTarget"); o.num(r.dofTarget); o.raw(","); o.key("dofBone"); o.num(r.dofBone); o.raw(","); o.key("dofSamples"); o.num(r.dofSamples); o.raw(",");
+    o.key("vrShow"); o.raw(r.vrShow ? "true," : "false,"); o.key("vrPath"); o.str(r.vrPath); o.raw(","); o.key("vrLabel"); o.str(r.vrLabel); o.raw(",");
+    o.key("vrOffset"); o.num(r.vrOffset); o.raw(","); o.key("vrOpacity"); o.num(r.vrOpacity); o.raw(","); o.key("vrMode"); o.num(r.vrMode); o.raw(","); o.key("vrFit"); o.raw(r.vrFit ? "true," : "false,");
     o.key("stillSamples"); o.num(r.stillSamples); o.raw(","); o.key("videoSamples"); o.num(r.videoSamples); o.raw(","); o.key("videoBitrate"); o.num(r.videoBitrateMbps);
     o.raw("},");
     o.key("master"); o.num(masterVolume); o.raw(",");
@@ -1529,7 +1536,7 @@ std::string Scene::toJson() const {
         o.raw("],");
         o.key("matOverride"); o.raw(b.matOverride ? "true," : "false,"); o.key("color"); o.arr3(b.color); o.raw(",");
         o.key("metallic"); o.num(b.metallic); o.raw(","); o.key("roughness"); o.num(b.roughness); o.raw(","); o.key("emission"); o.num(b.emission); o.raw(",");
-        o.key("castShadow"); o.raw(b.castShadow ? "true," : "false,"); o.key("glass"); o.raw(b.glass ? "true," : "false,"); o.key("glassAlpha"); o.num(b.glassAlpha); o.raw(","); o.key("fxTarget"); o.num(b.fxTarget); o.raw(",");
+        o.key("castShadow"); o.raw(b.castShadow ? "true," : "false,"); o.key("glass"); o.raw(b.glass ? "true," : "false,"); o.key("glassAlpha"); o.num(b.glassAlpha); o.raw(","); o.key("normalMul"); o.num(b.normalMul); o.raw(","); o.key("fxTarget"); o.num(b.fxTarget); o.raw(",");
         if (!b.video.path.empty() || b.video.fx != 1 || b.video.start != 1) {
             const VideoSettings& v = b.video;
             o.key("video"); o.raw("{"); o.key("path"); o.str(v.path); o.raw(","); o.key("label"); o.str(v.label); o.raw(",");
@@ -1639,6 +1646,7 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         jarr3(b["color"], o->color);
         o->metallic = (float)b["metallic"].number(0); o->roughness = (float)b["roughness"].number(0.5); o->emission = (float)b["emission"].number(0);
         o->castShadow = jbool(b["castShadow"], true);
+        o->normalMul = (float)b["normalMul"].number(1.0);
         {
             const Json& vj = b["video"];
             if (vj["path"].type == Json::Str) o->video.path = vj["path"].string();
@@ -1745,6 +1753,18 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     render.exportW = r["exportW"].integer(d.exportW); render.exportH = r["exportH"].integer(d.exportH);
     render.stillSamples = r["stillSamples"].integer(d.stillSamples); render.videoSamples = r["videoSamples"].integer(d.videoSamples);
     render.videoBitrateMbps = r["videoBitrate"].integer(d.videoBitrateMbps);
+    render.mbView = jbool(r["mbView"], d.mbView); render.dofView = jbool(r["dofView"], d.dofView);
+    render.mbExport = jbool(r["mbExport"], d.mbExport); render.dofExport = jbool(r["dofExport"], d.dofExport);
+    render.mbShutter = (float)r["mbShutter"].number(d.mbShutter); render.mbStrength = (float)r["mbStrength"].number(d.mbStrength);
+    render.mbSamples = std::max(4, std::min(16, r["mbSamples"].integer(d.mbSamples)));
+    render.dofFStop = (float)r["dofF"].number(d.dofFStop); render.dofFocus = (float)r["dofFocus"].number(d.dofFocus);
+    render.dofAuto = jbool(r["dofAuto"], d.dofAuto); render.dofTarget = r["dofTarget"].integer(-1); render.dofBone = r["dofBone"].integer(-1);
+    render.dofSamples = std::max(6, std::min(16, r["dofSamples"].integer(d.dofSamples)));
+    render.vrShow = jbool(r["vrShow"], d.vrShow);
+    if (r["vrPath"].type == Json::Str) render.vrPath = r["vrPath"].string();
+    if (r["vrLabel"].type == Json::Str) render.vrLabel = r["vrLabel"].string();
+    render.vrOffset = (float)r["vrOffset"].number(0); render.vrOpacity = (float)r["vrOpacity"].number(d.vrOpacity);
+    render.vrMode = std::max(0, std::min(1, r["vrMode"].integer(0))); render.vrFit = jbool(r["vrFit"], d.vrFit);
     masterVolume = (float)j["master"].number(1);
     {
         const Json& rv = j["reverb"];

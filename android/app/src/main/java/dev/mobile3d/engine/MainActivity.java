@@ -47,7 +47,25 @@ public class MainActivity extends NativeActivity {
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
+        requestMaxRefreshRate();
         handleIntent(getIntent());
+    }
+
+    /** Просит у системы режим экрана с наибольшей частотой (120/144 Гц) при том же разрешении. На устройстве не проверялось. */
+    private void requestMaxRefreshRate() {
+        try {
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode cur = d.getMode();
+            android.view.Display.Mode best = cur;
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate() + 0.5f) best = m;
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredDisplayModeId = best.getModeId();
+            lp.preferredRefreshRate = best.getRefreshRate();
+            getWindow().setAttributes(lp);
+        } catch (Throwable ignored) { }
     }
 
     @Override
@@ -182,7 +200,7 @@ public class MainActivity extends NativeActivity {
                 videoPurpose = purpose;
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType(purpose == VideoJobs.PURPOSE_AUDIO ? "audio/*" : (purpose == VideoJobs.PURPOSE_FILE ? "*/*" : (purpose >= VideoJobs.PURPOSE_IMAGE_MASK ? "image/*" : "video/*")));
+                i.setType(purpose == VideoJobs.PURPOSE_AUDIO ? "audio/*" : ((purpose == VideoJobs.PURPOSE_FILE || purpose == VideoJobs.PURPOSE_FONT) ? "*/*" : (purpose == VideoJobs.PURPOSE_VIDEOREF ? "video/*" : (purpose >= VideoJobs.PURPOSE_IMAGE_MASK ? "image/*" : "video/*"))));
                 startActivityForResult(i, REQ_VIDEO);
             } catch (Exception e) {
                 Toast.makeText(this, "Не удалось открыть выбор видео", Toast.LENGTH_LONG).show();
@@ -212,15 +230,17 @@ public class MainActivity extends NativeActivity {
         new Thread(() -> {
             File base = getExternalFilesDir(null);
             if (base == null) base = getFilesDir();
-            File dir = new File(base, purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : (purpose == VideoJobs.PURPOSE_POSE ? "poses" : (purpose == VideoJobs.PURPOSE_AUDIO ? "audio" : (purpose == VideoJobs.PURPOSE_FILE ? "imports" : "images"))));
+            File dir = new File(base, purpose == VideoJobs.PURPOSE_FONT ? "fonts" : purpose == VideoJobs.PURPOSE_VIDEOREF ? "videorefs" : purpose == VideoJobs.PURPOSE_SCREEN ? "videos" : (purpose == VideoJobs.PURPOSE_POSE ? "poses" : (purpose == VideoJobs.PURPOSE_AUDIO ? "audio" : (purpose == VideoJobs.PURPOSE_FILE ? "imports" : "images"))));
             if (!dir.mkdirs() && !dir.isDirectory()) { postVideoLine("err\t" + purpose + "\tНет места для файлов"); return; }
             String stem = purpose == VideoJobs.PURPOSE_FILE ? label.replaceAll("[^\\p{L}\\p{N}._ -]", "_") : label.replaceAll("[^A-Za-z0-9._-]", "_");
             if (stem.length() > 40) stem = stem.substring(0, 40);
-            String ext = purpose == VideoJobs.PURPOSE_SCREEN ? ".pvid" : (purpose == VideoJobs.PURPOSE_POSE ? ".ppse" : (purpose == VideoJobs.PURPOSE_AUDIO ? ".wav" : (purpose == VideoJobs.PURPOSE_FILE ? ".prismpack" : "")));
+            String ext = (purpose == VideoJobs.PURPOSE_SCREEN || purpose == VideoJobs.PURPOSE_VIDEOREF) ? ".pvid" : (purpose == VideoJobs.PURPOSE_POSE ? ".ppse" : (purpose == VideoJobs.PURPOSE_AUDIO ? ".wav" : (purpose == VideoJobs.PURPOSE_FILE ? ".prismpack" : (purpose == VideoJobs.PURPOSE_FONT ? ".pfont" : ""))));
             if (purpose == VideoJobs.PURPOSE_IMAGE_MASK || purpose == VideoJobs.PURPOSE_IMAGE_TEX) ext = stem.toLowerCase().endsWith(".jpg") || stem.toLowerCase().endsWith(".jpeg") ? ".jpg" : ".png";
             File out = new File(dir, System.currentTimeMillis() + "_" + stem + ext);
             postVideoLine("prog\t" + purpose + "\t0\tЧитаю файл…");
-            if (purpose == VideoJobs.PURPOSE_SCREEN) VideoJobs.packVideo(this, uri, label, out, this::postVideoLine);
+            if (purpose == VideoJobs.PURPOSE_FONT) FontJob.pack(this, uri, label, out, this::postVideoLine);
+            else if (purpose == VideoJobs.PURPOSE_VIDEOREF) VideoRefJob.pack(this, uri, label, out, this::postVideoLine);
+            else if (purpose == VideoJobs.PURPOSE_SCREEN) VideoJobs.packVideo(this, uri, label, out, this::postVideoLine);
             else if (purpose == VideoJobs.PURPOSE_POSE) VideoJobs.extractPoseFromVideo(this, uri, label, out, this::postVideoLine);
             else if (purpose == VideoJobs.PURPOSE_AUDIO) AudioJobs.decodeToWav(this, uri, label, out, this::postVideoLine);
             else VideoJobs.copyImage(this, uri, label, out, purpose, this::postVideoLine);

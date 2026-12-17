@@ -749,6 +749,8 @@ void LineBatch::flush(const Mat4& vp, int w, int h, float outScale, bool depthTe
 }
 
 // ============================================================ Renderer: инициализация
+const char* Renderer::fullVS() { return kFullVS; }
+
 GLuint Renderer::compile(const char* vs, const char* fs, const char* tag) {
     auto sh = [&](GLenum t, const char* src) {
         GLuint s = glCreateShader(t);
@@ -813,6 +815,7 @@ bool Renderer::makeTarget(Target& t, int w, int h, GLenum fmt, bool depthTex, bo
     t.w = w; t.h = h;
     GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
     if (fmt == GL_RGBA16F) type = GL_HALF_FLOAT;
+    else if (fmt == GL_RG16F) { format = GL_RG; type = GL_HALF_FLOAT; }
     else if (fmt == GL_R8) format = GL_RED;
     glGenTextures(1, &t.color);
     glBindTexture(GL_TEXTURE_2D, t.color);
@@ -946,6 +949,16 @@ bool Renderer::init() {
 void Renderer::release() {
     fxScene_ = nullptr;
     freeSet(rt_); freeSet(st_);
+    freePost(rtP_); freePost(stP_);
+    releaseVideoRef();
+    if (vrP_) glDeleteProgram(vrP_);
+    vrP_ = 0;
+    if (ovFbo_) glDeleteFramebuffers(1, &ovFbo_);
+    ovFbo_ = 0;
+    GLuint pp[] = {velP_, mbP_, dofA_, dofB_, dofC_};
+    for (GLuint p : pp) if (p) glDeleteProgram(p);
+    velP_ = mbP_ = dofA_ = dofB_ = dofC_ = 0;
+    postProgs_ = postBad_ = false;
     floorMesh_.release();
     lines_.release();
     GLuint progs[] = {pbr_, depthP_, beam_, weatherP_, sky_, ssao_, blur_, down_, up_, tone_, fxaa_, acc_, maskP_, outlineP_};
@@ -964,7 +977,7 @@ void Renderer::release() {
     ready_ = false;
 }
 
-void Renderer::freeStillTargets() { freeSet(st_); }
+void Renderer::freeStillTargets() { freeSet(st_); freePost(stP_); }
 
 void Renderer::fullscreen() {
     glBindVertexArray(emptyVao_);
@@ -1421,7 +1434,7 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                         glUniform1f(L.metal, md.metallic); glUniform1f(L.rough, md.roughness);
                         glUniform3f(L.emis, md.emissive[0], md.emissive[1], md.emissive[2]);
                     }
-                    glUniform1f(L.nScale, md.normalScale);
+                    glUniform1f(L.nScale, md.normalScale * o.normalMul);
                     {   // кровь на одежде
                         const BloodSettings& bl = o.blood;
                         int mode = 0;
@@ -1538,7 +1551,9 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glDepthFunc(GL_LEQUAL);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    drawSky(sc, v, fl);
+    if (vrBg_) drawVideoRef(sc, true, s.hdr.w, s.hdr.h);  // видео-референс вместо неба (и без пола)
+    else drawSky(sc, v, fl);
+    glEnable(GL_DEPTH_TEST);
 
     Mat4 vp = v.proj * v.view;
     glUseProgram(pbr_);
@@ -1597,7 +1612,7 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     }
     glUniform1i(L_.isFloor, 0);
 
-    if (r.floor) drawFloor(sc, L_);
+    if (r.floor && !vrBg_) drawFloor(sc, L_);
     drawModels(sc, 1, L_, v.eye);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1792,7 +1807,7 @@ void Renderer::bloomPass(TargetSet& s, GLuint src, float threshold) {
     GLint uTex = glGetUniformLocation(down_, "u_texel"), uTh = glGetUniformLocation(down_, "u_thresh"), uIn = glGetUniformLocation(down_, "u_inScale"), uFirst = glGetUniformLocation(down_, "u_first");
     GLuint from = src;
     int fw = s.hdr.w, fh = s.hdr.h;
-    if (s.hasAccum && src == s.accum.color) { fw = s.accum.w; fh = s.accum.h; }
+    if (s.hasAccum && (src == s.accum.color || (unscaledTex_ && src == unscaledTex_))) { fw = s.accum.w; fh = s.accum.h; }
     for (size_t i = 0; i < s.bloom.size(); i++) {
         Target& t = s.bloom[i];
         glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
@@ -1800,7 +1815,7 @@ void Renderer::bloomPass(TargetSet& s, GLuint src, float threshold) {
         glBindTexture(GL_TEXTURE_2D, from);
         glUniform2f(uTex, 1.f / fw, 1.f / fh);
         glUniform1f(uTh, threshold);
-        glUniform1f(uIn, i == 0 ? (src == s.accum.color ? 1.f : inScale_) : 1.f);
+        glUniform1f(uIn, i == 0 ? ((src == s.accum.color || (unscaledTex_ && src == unscaledTex_)) ? 1.f : inScale_) : 1.f);
         glUniform1i(uFirst, i == 0 ? 1 : 0);
         fullscreen();
         from = t.color;
@@ -1839,13 +1854,13 @@ void Renderer::tonemap(TargetSet& s, GLuint hdrTex, bool useAo, GLuint dstFbo, R
     glUniform1i(glGetUniformLocation(tone_, "u_ao"), 1);
     glUniform1i(glGetUniformLocation(tone_, "u_bloom"), 2);
     glUniform1i(glGetUniformLocation(tone_, "u_useAo"), useAo ? 1 : 0);
-    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), (rs.bloom && !s.bloom.empty()) ? 1 : 0);
+    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), (rs.bloom && !vrBg_ && !s.bloom.empty()) ? 1 : 0);
     glUniform1f(glGetUniformLocation(tone_, "u_exposure"), std::pow(2.f, rs.exposure));
     glUniform1f(glGetUniformLocation(tone_, "u_bloomStr"), rs.bloomStrength);
     glUniform1f(glGetUniformLocation(tone_, "u_contrast"), rs.contrast);
     glUniform1f(glGetUniformLocation(tone_, "u_sat"), rs.saturation);
     glUniform1f(glGetUniformLocation(tone_, "u_vig"), rs.vignette ? 0.35f : 0.f);
-    glUniform1f(glGetUniformLocation(tone_, "u_inScale"), hdrTex == s.accum.color && s.accum.color ? 1.f : inScale_);
+    glUniform1f(glGetUniformLocation(tone_, "u_inScale"), ((hdrTex == s.accum.color && s.accum.color) || (unscaledTex_ && hdrTex == unscaledTex_)) ? 1.f : inScale_);
     fullscreen();
 }
 
@@ -1869,7 +1884,7 @@ void Renderer::accumulate(TargetSet& s, float weight, bool useAo) {
 }
 
 // ============================================================ точки входа
-void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, const Overlay& ov, float scale) {
+void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, const Overlay& ov, float scale, const PostFx* fx, const MotionPrev* mp) {
     if (!ready_ || r.w < 4 || r.h < 4) return;
     if (fxScene_ != &sc) { sc.particles().init(); fxScene_ = &sc; }
     glDisable(GL_SCISSOR_TEST);
@@ -1882,11 +1897,21 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     bool sh = sc.render.shadows && fl.hasSun && shadowFbo_;
     if (sh) shadowPass(sc, fl, 0, lvp, 0.f, &v);
     ensureSet(rt_, rw, rh, false);
-    scenePass(sc, rt_, v, sh ? lvp : Mat4(), fl, 0, true, &ov);
+    prepareVideoRef(sc, false);
+    bool post = fx && fx->any();
+    scenePass(sc, rt_, v, sh ? lvp : Mat4(), fl, 0, true, post ? nullptr : &ov);
     bool useAo = sc.render.ao;
     if (useAo) ssaoPass(rt_, v, 0, sc.render.aoStrength);
-    if (sc.render.bloom) bloomPass(rt_, rt_.hdr.color, 1.2f);
-    tonemap(rt_, rt_.hdr.color, useAo, rt_.ldr.fbo, RectI{0, 0, rw, rh}, sc, false);
+    GLuint colorTex = rt_.hdr.color;
+    unscaledTex_ = 0;
+    if (post) {
+        colorTex = postProcess(sc, rt_, rtP_, colorTex, false, v, *fx, mp);
+        post = true;
+    } else if (rtP_.alive()) freePost(rtP_);  // выключено: ни памяти, ни проходов
+    if (sc.render.bloom && !vrBg_) bloomPass(rt_, colorTex, 1.2f);  // с видео-подложкой свечение выключено: иначе светлые места видео светятся
+    tonemap(rt_, colorTex, useAo, rt_.ldr.fbo, RectI{0, 0, rw, rh}, sc, false);
+    if (post) overlayAfterPost(sc, rt_, v, ov);
+    unscaledTex_ = 0;
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
     glViewport(r.x, r.y, r.w, r.h);
     glUseProgram(fxaa_);
@@ -1896,6 +1921,7 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     glUniform2f(glGetUniformLocation(fxaa_, "u_texel"), 1.f / rw, 1.f / rh);
     glDisable(GL_DEPTH_TEST);
     fullscreen();
+    if (vrFg_) drawVideoRef(sc, false, r.w, r.h);  // видео поверх сцены, после всех эффектов
     glEnable(GL_DEPTH_TEST);
     if (ov.selection) {
         for (int id : sc.selection()) outlinePass(sc, v, rw, rh, targetFbo, r, scale, sc.find(id));
@@ -1999,7 +2025,7 @@ void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targ
     glEnable(GL_DEPTH_TEST);
 }
 
-bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba) {
+bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba, const PostFx* fx, const MotionPrev* mp) {
     if (!ready_) return false;
     if (fxScene_ != &sc) { sc.particles().init(); fxScene_ = &sc; }
     w = std::max(16, std::min(w, maxExportSide()));
@@ -2007,6 +2033,7 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
     samples = std::max(1, samples);
     glDisable(GL_SCISSOR_TEST);
     ensureSet(st_, w, h, true);
+    prepareVideoRef(sc, true);
     if (!st_.hdr.fbo || !st_.accum.fbo || !st_.ldr.fbo) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, st_.accum.fbo);
     glViewport(0, 0, w, h);
@@ -2028,8 +2055,18 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
         if (sc.render.ao) ssaoPass(st_, jv, i, sc.render.aoStrength);
         accumulate(st_, 1.f / samples, sc.render.ao);
     }
-    if (sc.render.bloom) bloomPass(st_, st_.accum.color, 1.2f);
-    tonemap(st_, st_.accum.color, false, st_.ldr.fbo, RectI{0, 0, w, h}, sc, false);
+    GLuint colorTex = st_.accum.color;
+    unscaledTex_ = 0;
+    if (fx && fx->any()) colorTex = postProcess(sc, st_, stP_, colorTex, true, v, *fx, mp);
+    else if (stP_.alive()) freePost(stP_);
+    if (sc.render.bloom && !vrBg_) bloomPass(st_, colorTex, 1.2f);
+    tonemap(st_, colorTex, false, st_.ldr.fbo, RectI{0, 0, w, h}, sc, false);
+    unscaledTex_ = 0;
+    if (vrFg_) {
+        glBindFramebuffer(GL_FRAMEBUFFER, st_.ldr.fbo);
+        glViewport(0, 0, w, h);
+        drawVideoRef(sc, false, w, h);
+    }
     rgba.assign((size_t)w * h * 4, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, st_.ldr.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);

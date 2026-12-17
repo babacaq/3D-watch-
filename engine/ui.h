@@ -91,6 +91,8 @@ private:
     void vtx(float x, float y, float u, float v, const Col& c, float hx, float hy, float rad, float mode, float sw);
     void quad(const Rect& r, float margin, const Col& top, const Col& bot, float hx, float hy, float rad, float mode, float sw);
     int findGlyph(uint32_t code) const;
+    void uploadAtlas();
+    unsigned fontGen_ = 0;
 
     GLuint prog_ = 0, vao_ = 0, vbo_ = 0, atlas_ = 0;
     GLint uRes_ = -1, uAtlas_ = -1;
@@ -101,6 +103,20 @@ private:
     size_t cap_ = 0;
     std::vector<int> ascii_;
 };
+
+// ---------------- шрифты ----------------
+// Шрифт - это «пакет» .pfont: атлас глифов и их размеры. Его делает tools/gen_font.py на компьютере или FontJob.java на телефоне
+// из любого .ttf/.otf. Встроенный Inter всегда доступен. Смена шрифта действует сразу, без перезапуска.
+struct FontInfo {
+    std::string name;
+    bool cyrillic = false, latin = false, digits = false, symbols = false;  // что есть в шрифте: кириллица, A-z, 0-9, ° < >
+    bool ok() const { return latin && digits; }
+};
+bool fontPackInfo(const std::string& path, FontInfo& out, std::string* err = nullptr);  // только прочитать заголовок
+bool loadFontPack(const std::string& path, std::string* err = nullptr);                  // сделать активным
+void useBuiltinFont();
+const std::string& activeFontName();  // "" - встроенный
+unsigned fontGeneration();            // растёт при каждой смене
 
 // ---------------- ввод и виджеты ----------------
 struct PointerState {

@@ -1,4 +1,6 @@
 // Настройки приложения: темы, масштаб интерфейса, управление видом. Хранятся в settings.cfg в папке данных.
+#include <dirent.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -6,6 +8,7 @@
 #include <sstream>
 
 #include "app.h"
+#include "i18n.h"
 
 namespace eng {
 
@@ -30,6 +33,8 @@ void App::loadSettings() {
         else if (k == "wallpaper") s.wallpaper = (int)d;
         else if (k == "boneLines2") s.boneLines = d != 0;
         else if (k == "shadowCascades") s.shadowCascades = (int)d;
+        else if (k == "lang") s.lang = d >= 1 ? 1 : 0;
+        else if (k == "font") s.font = v;
     }
     s.theme = std::max(0, std::min(theme::kCount - 1, s.theme));
     s.wallpaper = std::max(0, std::min(5, s.wallpaper));
@@ -37,6 +42,8 @@ void App::loadSettings() {
     s.uiScale = clampf(s.uiScale, 0.8f, 1.4f);
     s.orbitSens = clampf(s.orbitSens, 0.3f, 3.f);
     settings = s;
+    setLang(settings.lang == 1 ? Lang::EN : Lang::RU);
+    applyFont();
     theme::apply(settings.theme);
     renderer.setShadowCascades(settings.shadowCascades);
 }
@@ -47,7 +54,7 @@ void App::saveSettings() const {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "theme=" << settings.theme << "\nuiScale=" << settings.uiScale << "\norbitSens=" << settings.orbitSens << "\ninertia=" << (settings.inertia ? 1 : 0)
-      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\n";
+      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\nlang=" << settings.lang << "\nfont=" << settings.font << "\n";
 }
 
 // Полноэкранные настройки поверх главного экрана или редактора.
@@ -75,6 +82,62 @@ void App::drawSettings() {
     ui.beginScroll(view, sc, contentSettings_);
 
     // ---- тема ----
+    sectionLabel("Язык / Language");
+    {
+        int cur = settings.lang == 1 ? 1 : 0;
+        int k = ui.segmented(row(40), {"Русский", "English"}, cur);
+        if (k >= 0 && k != cur) { settings.lang = k; setLang(k == 1 ? Lang::EN : Lang::RU); saveSettings(); }
+    }
+
+    sectionLabel("Шрифт");
+    {
+        if (fontsDirty_) refreshFonts();
+        auto fontRow = [&](const std::string& title, const std::string& sub, bool sel, const std::string& file, bool deletable) {
+            Rect r = row(46);
+            uint32_t id = ui.zone(r);
+            if (ui.record) ui.rects.emplace(file.empty() ? "font:builtin" : "font:" + file, r);
+            g.rect(r, sel ? theme::accent.alpha(0.16f) : theme::widget, 12 * S);
+            g.stroke(r, sel ? theme::accent : theme::line, 12 * S, (sel ? 2.f : 1.f) * S);
+            float rx = r.r() - (deletable ? 84 * S : 12 * S);
+            g.text(g.fit(title, 14 * S, rx - r.x - 40 * S), r.x + 14 * S, r.y + 19 * S, 14 * S, theme::text);
+            g.text(g.fit(sub, 10.5f * S, rx - r.x - 40 * S), r.x + 14 * S, r.y + 36 * S, 10.5f * S, theme::textDim);
+            if (sel) g.icon(Icon::Check, Rect(rx - 26 * S, r.cy() - 9 * S, 18 * S, 18 * S), theme::accent);
+            Rect del(r.r() - 76 * S, r.y + 7 * S, 68 * S, r.h - 14 * S);
+            uint32_t did = deletable ? ui.zone(del) : 0;
+            if (deletable) {
+                g.rect(del, theme::danger.alpha(0.18f), 10 * S);
+                g.textIn(del, "Удалить", 11.5f * S, theme::danger, 1);
+                if (ui.tapOn(did, del)) {
+                    confirm("Удалить шрифт?", title, [this, file]() {
+                        std::remove((fontsDir() + "/" + file).c_str());
+                        if (settings.font == file) { settings.font.clear(); applyFont(); saveSettings(); }
+                        fontsDirty_ = true;
+                    }, "Удалить");
+                    return;
+                }
+            }
+            if (ui.tapOn(id, r) && !sel) {
+                std::string prev = settings.font;
+                settings.font = file;
+                std::string err;
+                if (applyFont(&err)) { saveSettings(); }
+                else { settings.font = prev; applyFont(); toast("Не удалось включить шрифт: " + err); }
+            }
+        };
+        fontRow("Inter (встроенный)", "кириллица · латиница · цифры · ° < >", settings.font.empty(), "", false);
+        for (const FontEntry& fe : fonts_) {
+            std::string sub = std::string(fe.cyr ? "кириллица" : "нет кириллицы") + " · латиница · цифры" + (fe.sym ? " · ° < >" : " · нет ° < >");
+            fontRow(fe.name, sub, settings.font == fe.file, fe.file, true);
+        }
+        Rect ab = row(44);
+        if (ui.button(ab, "Добавить шрифт (.ttf / .otf)…", 1, 13)) {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { jobPurpose_ = 7; jobTarget_ = -1; plat.pickMedia(7); }
+        }
+        Rect hint = row(74);
+        ui.label(hint, "Выберите файл шрифта: он превратится в пакет и сразу включится, перезапуск не нужен. Нужны кириллица, латиница, цифры и знаки ° < >. Если в шрифте нет русских букв, вместо них будет «?». Пакеты лежат в папке fonts приложения.", 11, theme::textDim, 0);
+    }
+
     sectionLabel("Тема оформления");
     {
         Rect r = row(86);
@@ -207,8 +270,38 @@ void App::drawSettings() {
 }
 
 
+bool App::applyFont(std::string* err) {
+    if (!settings.font.empty() && settings.font.find('/') == std::string::npos && loadFontPack(fontsDir() + "/" + settings.font, err)) return true;
+    bool bad = !settings.font.empty();
+    settings.font.clear();
+    useBuiltinFont();
+    return !bad;
+}
+
+void App::refreshFonts() {
+    fontsDirty_ = false;
+    fonts_.clear();
+    std::string dir = fontsDir();
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n.size() < 7 || n.compare(n.size() - 6, 6, ".pfont") != 0) continue;
+            FontInfo fi;
+            if (!fontPackInfo(dir + "/" + n, fi) || !fi.ok()) continue;
+            FontEntry fe;
+            fe.file = n; fe.name = fi.name; fe.cyr = fi.cyrillic; fe.sym = fi.symbols;
+            fonts_.push_back(fe);
+        }
+        closedir(d);
+    }
+    std::sort(fonts_.begin(), fonts_.end(), [](const FontEntry& a, const FontEntry& b) { return a.name < b.name; });
+}
+
 void App::resetSettings() {
+    int keepLang = settings.lang;  // язык не сбрасываем: иначе англоязычный пользователь внезапно получит русский
     settings = Settings();
+    settings.lang = keepLang;
+    applyFont();
     theme::apply(settings.theme);
     renderer.setShadowCascades(settings.shadowCascades);
     if (plat.resetExportDir) plat.resetExportDir();

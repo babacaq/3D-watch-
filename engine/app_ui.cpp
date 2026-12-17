@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "app.h"
+#include "i18n.h"
 #include "image.h"
 #include "log.h"
 
@@ -138,6 +139,7 @@ void App::editNumber(const std::string& title, float cur, std::function<void(flo
 void App::editText(const std::string& title, const std::string& cur, std::function<void(const std::string&)> cb) {
     modal_ = Modal();
     modal_.kind = Modal::Text;
+    modal_.ru = lang() == Lang::RU;  // раскладка клавиатуры по языку интерфейса
     modal_.title = title;
     modal_.buf = cur;
     modal_.first = true;
@@ -1341,7 +1343,9 @@ void App::drawBottomBar() {
     if (ui.record) { ui.rects.emplace("bar:back", back); ui.rects.emplace("bar:more", more); }
     g.rect(back, theme::widget, 12 * S);
     if (ui.iconBtn(back, Icon::Back, false, nullptr, false)) {
-        if (moreOpen_) moreOpen_ = false;
+        if (matPop_) matPop_ = 0;
+        else if (matStrip_) matStrip_ = false;
+        else if (moreOpen_) moreOpen_ = false;
         else if (addGridOpen_ || objPanelOpen_) addGridOpen_ = objPanelOpen_ = false;
         else if (tab_ != Tab::None) tab_ = Tab::None;
         else if (camView_) camView_ = false;
@@ -1349,11 +1353,17 @@ void App::drawBottomBar() {
     }
     Rect view(back.r() + 6 * S, card.y, more.x - back.r() - 10 * S, card.h);
     if (quickSel_ != scene.selected) { quickSel_ = scene.selected; scrollQuick_.off = 0; scrollQuick_.vel = 0; }
-    if (scene.find(scene.selected)) drawQuickBar(view);
-    else ui.label(view, "Выберите объект в сцене", 13.f, theme::textDim, 1);
+    {
+        Object* so = scene.find(scene.selected);
+        if (matStrip_ && !(so && so->type == ObjType::Model)) { matStrip_ = false; matPop_ = 0; }
+        if (matStrip_) drawMaterialBar(view);
+        else if (so) drawQuickBar(view);
+        else ui.label(view, "Выберите объект в сцене", 13.f, theme::textDim, 1);
+    }
     if (moreOpen_) g.rect(more.inset(2 * S), theme::accent.alpha(0.22f), 12 * S);
     if (ui.iconLabelBtn(more, Icon::Dots3, "Ещё", moreOpen_, 11.f)) { moreOpen_ = !moreOpen_; if (moreOpen_) addGridOpen_ = objPanelOpen_ = false; }
     contentBar_ = 0;
+    if (matStrip_) drawMaterialStrip();
     if (moreOpen_) drawMoreSheet();
 }
 
@@ -2108,6 +2118,81 @@ void App::panelRender(const Rect& r) {
         int k3 = ui.segmented(q3, {"8 Мбит/с", "16 Мбит/с", "30 Мбит/с"}, curb);
         if (k3 >= 0) { beginEdit(); rs.videoBitrateMbps = bv[k3]; editStarted_ = false; }
     }
+    sectionLabel("Видео-референс (плоскость камеры)");
+    {
+        Rect t1 = row(38);
+        bool a = rs.vrShow;
+        if (ui.toggle(t1, "Показывать видео", a)) { beginEdit(); rs.vrShow = a; editStarted_ = false; }
+        Rect pb = row(44);
+        std::string nm = rs.vrLabel.empty() ? std::string("Выбрать видео…") : (rs.vrLabel.size() > 26 ? rs.vrLabel.substr(0, 26) + "…" : rs.vrLabel);
+        if (ui.button(cell(pb, 0, 2), nm.c_str(), rs.vrPath.empty() ? 1 : 0, 12.5f)) {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { jobPurpose_ = 6; jobTarget_ = -1; plat.pickMedia(6); }
+        }
+        if (ui.button(cell(pb, 1, 2), "Убрать", 0, 12.5f)) { if (!rs.vrPath.empty()) { scene.pushUndo(); rs.vrPath.clear(); rs.vrLabel.clear(); rs.vrShow = false; autoSaveDirty_ = true; } }
+        if (!rs.vrPath.empty()) {
+            Rect q = row(38);
+            int k = ui.segmented(q, {"За сценой", "Поверх сцены"}, rs.vrMode == 0 ? 0 : 1);
+            if (k >= 0 && k != (rs.vrMode == 0 ? 0 : 1)) { beginEdit(); rs.vrMode = k; editStarted_ = false; }
+            sl("Сдвиг видео, кадров", rs.vrOffset, -600.f, 600.f, "%.0f");
+            if (rs.vrMode != 0) sl("Прозрачность", rs.vrOpacity, 0.05f, 1.f, "%.2f");
+            Rect t2 = row(38);
+            bool fit = rs.vrFit;
+            if (ui.toggle(t2, "Вписать кадр целиком (без обрезки)", fit)) { beginEdit(); rs.vrFit = fit; editStarted_ = false; }
+        }
+        Rect h = row(62);
+        ui.label(h, "Кадр видео = (кадр таймлайна - 1 - сдвиг) × (fps видео / fps сцены). Режим «За сценой» заменяет небо и пол и отключает свечение, чтобы видео осталось точным. Видео разбирается аппаратным декодером в несколько потоков, до 720p и 60 секунд.", 11, theme::textDim, 0);
+    }
+    sectionLabel("Размытие в движении");
+    {
+        Rect t1 = row(38), t2 = row(38);
+        bool a = rs.mbView, b = rs.mbExport;
+        if (ui.toggle(t1, "Во вьюпорте (по умолчанию выкл.)", a)) { beginEdit(); rs.mbView = a; editStarted_ = false; }
+        if (ui.toggle(t2, "В экспорте (кадр PNG и видео MP4)", b)) { beginEdit(); rs.mbExport = b; editStarted_ = false; }
+        if (rs.mbView || rs.mbExport) {
+            sl("Выдержка", rs.mbShutter, 0.05f, 1.f, "%.2f");
+            sl("Сила", rs.mbStrength, 0.1f, 3.f, "%.2f");
+            Rect q = row(38);
+            int cur = rs.mbSamples <= 6 ? 0 : (rs.mbSamples <= 7 ? 1 : 2);
+            int k = ui.segmented(q, {"6 выборок", "7 выборок", "8 выборок"}, cur);
+            if (k >= 0) { beginEdit(); rs.mbSamples = 6 + k; editStarted_ = false; }
+        }
+        Rect h = row(48);
+        ui.label(h, "Размытие по скорости каждого предмета и каждой кости скелета. Выключено - никаких лишних проходов и памяти.", 11, theme::textDim, 0);
+    }
+    sectionLabel("Глубина резкости (DoF)");
+    {
+        Rect t1 = row(38), t2 = row(38);
+        bool a = rs.dofView, b = rs.dofExport;
+        if (ui.toggle(t1, "Во вьюпорте (по умолчанию выкл.)", a)) { beginEdit(); rs.dofView = a; editStarted_ = false; }
+        if (ui.toggle(t2, "В экспорте (кадр PNG и видео MP4)", b)) { beginEdit(); rs.dofExport = b; editStarted_ = false; }
+        if (rs.dofView || rs.dofExport) {
+            sl("Диафрагма f/", rs.dofFStop, 0.95f, 22.f, "%.1f");
+            if (!rs.dofAuto) sl("Дистанция фокуса, м", rs.dofFocus, 0.3f, 60.f, "%.1f");
+            Rect ab = row(44);
+            bool hasSel = scene.find(scene.selected) != nullptr;
+            if (ui.button(cell(ab, 0, 2), "Автофокус на выбранном", rs.dofAuto ? 1 : 0, 12.5f)) {
+                if (hasSel) {
+                    scene.pushUndo();
+                    rs.dofTarget = scene.selected;
+                    rs.dofBone = (selBone_ >= 0 && scene.find(scene.selected) && scene.find(scene.selected)->type == ObjType::Model) ? selBone_ : -1;
+                    rs.dofAuto = true;
+                    float d = 0;
+                    if (Renderer::autofocusDistance(scene, view_, d)) rs.dofFocus = d;
+                    autoSaveDirty_ = true;
+                } else toast("Сначала выберите предмет или кость");
+            }
+            if (ui.button(cell(ab, 1, 2), "Фокус вручную", rs.dofAuto ? 0 : 1, 12.5f)) {
+                if (rs.dofAuto) { scene.pushUndo(); rs.dofAuto = false; autoSaveDirty_ = true; }
+            }
+            Rect q = row(38);
+            int cur = rs.dofSamples <= 9 ? 0 : (rs.dofSamples <= 10 ? 1 : 2);
+            int k = ui.segmented(q, {"8 выборок", "10 выборок", "12 выборок"}, cur);
+            if (k >= 0) { beginEdit(); rs.dofSamples = k == 0 ? 8 : (k == 1 ? 10 : 12); editStarted_ = false; }
+        }
+        Rect h = row(48);
+        ui.label(h, "Боке считается в половинном разрешении. Автофокус держит резкость на выбранном предмете или кости, пока он движется.", 11, theme::textDim, 0);
+    }
     sectionLabel("Небо и время суток");
     {
         Rect t = row(38);
@@ -2745,7 +2830,7 @@ void App::pollVideoJobs(double now) {
                 modal_ = Modal();
                 modal_.kind = Modal::Progress;
             }
-            modal_.title = purpose == 1 ? "Ищу позу человека в видео…" : (purpose == 2 ? "Перевожу звук…" : (purpose == 5 ? "Читаю файл проекта…" : "Разбираю видео на кадры…"));
+            modal_.title = purpose == 7 ? "Добавляю шрифт…" : purpose == 6 ? "Разбираю видео-референс…" : purpose == 1 ? "Ищу позу человека в видео…" : (purpose == 2 ? "Перевожу звук…" : (purpose == 5 ? "Читаю файл проекта…" : "Разбираю видео на кадры…"));
             modal_.msg = f.size() > 3 ? f[3] : "";
         } else if (f[0] == "ok" && f.size() >= 4) {
             if (modal_.kind == Modal::Progress && exp_.kind == Export::None) modal_ = Modal();
@@ -2757,6 +2842,19 @@ void App::pollVideoJobs(double now) {
                     if (scene.setVideo(jobTarget_, f[2], f[3], &err)) toast("Видео добавлено: " + f[3]);
                     else toast("Не удалось открыть видео: " + err);
                 }
+            } else if (purpose == 7) {
+                std::string file = f[2];
+                size_t sl = file.find_last_of('/');
+                if (sl != std::string::npos) file = file.substr(sl + 1);
+                std::string prev = settings.font, err;
+                settings.font = file;
+                fontsDirty_ = true;
+                if (applyFont(&err)) { saveSettings(); toast("Шрифт включён: " + f[3]); }
+                else { settings.font = prev; applyFont(); toast("Не удалось включить шрифт: " + err); }
+            } else if (purpose == 6) {
+                beginEdit();
+                scene.render.vrPath = f[2]; scene.render.vrLabel = f[3]; scene.render.vrShow = true;
+                toast("Видео-референс добавлен: " + f[3]);
             } else if (purpose == 1) {
                 applyPoseFile(jobTarget_, f[2], f[3]);
             } else if (purpose == 2) {

@@ -182,6 +182,7 @@ struct Object {
     bool castShadow = true;
     bool glass = false;         // стекло: прозрачное, с отражениями; цвет — оттенок
     float glassAlpha = 0.16f;   // прозрачность стекла (0 — почти невидимое)
+    float normalMul = 1.f;      // сила карты нормалей модели (1 - как в файле)
     VideoSettings video;        // у телевизора / видео-экрана
     float videoAvg[3] = {0, 0, 0};  // средний цвет кадра (для подсветки); не сохраняется
     BloodSettings blood;
@@ -307,6 +308,25 @@ struct RenderSettings {
     int stillSamples = 24;  // проходов накопления для скриншота
     int videoSamples = 3;   // проходов накопления на кадр видео
     int videoBitrateMbps = 16;
+    // ---- постобработка. Размытие движения и глубина резкости: отдельные переключатели для вьюпорта (выкл. - экономия батареи) и экспорта
+    bool mbView = false, dofView = false;
+    bool mbExport = true, dofExport = true;
+    float mbShutter = 0.5f;      // угол затвора / 360: доля кадра, за которую «открыт» затвор
+    float mbStrength = 1.f;
+    int mbSamples = 8;           // 6..8 выборок вдоль вектора скорости
+    float dofFStop = 2.8f;       // диафрагма (чем меньше число, тем сильнее размытие)
+    float dofFocus = 5.f;        // дистанция фокуса, м (когда нет автофокуса)
+    bool dofAuto = false;        // автофокус на объекте или кости (dofTarget/dofBone)
+    int dofTarget = -1, dofBone = -1;
+    int dofSamples = 10;         // 8..12 точек по спирали
+    // ---- видео-референс: картинка камеры из видеофайла позади сцены или поверх неё
+    bool vrShow = false;
+    std::string vrPath;          // пакет кадров .pvid
+    std::string vrLabel;
+    float vrOffset = 0;          // сдвиг по таймлайну, кадры
+    float vrOpacity = 1.f;
+    int vrMode = 0;              // 0 фон (позади сцены), 1 поверх сцены
+    bool vrFit = true;           // true - вписать с сохранением пропорций, false - заполнить
 };
 
 struct ProjectSettings {

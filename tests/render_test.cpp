@@ -5,6 +5,11 @@
 #include <fstream>
 
 #include "importer.h"
+#include <chrono>
+#include <thread>
+
+#include "video.h"
+#include "videoref.h"
 #define private public
 #include "renderer.h"
 #undef private
@@ -364,6 +369,234 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
                 shotScene(s7, "vfx_e", 4, {0, 4.f, 9.f}, {0, 3.f, 0});
             }
         }
+    }
+    {   // ---- размытие движения и глубина резкости
+        auto diffCount = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int th) {
+            size_t n = 0;
+            for (size_t i = 0; i + 3 < a.size() && i + 3 < b.size(); i += 4) {
+                int d = std::abs((int)a[i] - b[i]) + std::abs((int)a[i + 1] - b[i + 1]) + std::abs((int)a[i + 2] - b[i + 2]);
+                if (d > th) n++;
+            }
+            return n;
+        };
+        int bad = 0;
+        // 1) без постобработки: ни одного FBO постпроцесса
+        sc.evaluate(30);
+        std::vector<uint8_t> base;
+        rd.renderStill(sc, v, 540, 960, 2, base);
+        if (rd.stP_.alive() || rd.rtP_.alive()) { printf("FAIL: post targets exist while disabled\n"); bad++; }
+        // 2) MB: поза на предыдущем кадре + сдвиг сферы и скелетной модели
+        MotionPrev mp;
+        Renderer::snapPoses(sc, mp.poses);
+        mp.valid = true;
+        sc.evaluate(30);
+        Object* sph = nullptr;
+        for (auto& op : sc.objects) if (op->type == ObjType::Model && op->t.x > 0.1f && op->t.x < 0.3f) sph = op.get();
+        if (!sph) { printf("FAIL: sphere not found\n"); bad++; }
+        else {
+            Vec3 t0 = sph->t;
+            sph->t.x -= 0.6f;  // прошлый кадр: сфера была левее
+            sc.evaluate(30);
+            Renderer::snapPoses(sc, mp.poses);
+            sph->t = t0;
+            sc.evaluate(30);
+            PostFx fx; fx.mb = true; fx.shutter = 1.f; fx.mbStrength = 1.f; fx.mbSamples = 8;
+            std::vector<uint8_t> mb;
+            if (!rd.renderStill(sc, v, 540, 960, 2, mb, &fx, &mp)) { printf("FAIL: MB still\n"); bad++; }
+            else {
+                savePPM(out + "/mb.ppm", mb, 540, 960, false);
+                size_t d = diffCount(base, mb, 24);
+                printf("MB: differing pixels %zu\n", d);
+                if (d < 500) { printf("FAIL: motion blur has no effect\n"); bad++; }
+                // пиксели далеко от движущейся сферы (верхний левый угол: небо) не меняются
+                size_t dTop = 0;
+                for (int y = 0; y < 60; y++) for (int x = 0; x < 100; x++) {
+                    size_t i = ((size_t)y * 540 + x) * 4;
+                    if (std::abs((int)base[i] - mb[i]) + std::abs((int)base[i + 1] - mb[i + 1]) > 6) dTop++;
+                }
+                if (dTop > 30) { printf("FAIL: MB touched static sky (%zu)\n", dTop); bad++; }
+            }
+            // нулевая скорость = картинка как без размытия
+            MotionPrev still0; Renderer::snapPoses(sc, still0.poses); still0.valid = true;
+            std::vector<uint8_t> z0;
+            rd.renderStill(sc, v, 540, 960, 2, z0, &fx, &still0);
+            size_t dz = diffCount(base, z0, 10);
+            printf("MB zero velocity: differing %zu\n", dz);
+            if (dz > 80) { printf("FAIL: zero velocity should not blur\n"); bad++; }
+        }
+        // 3) скелетная модель: поза с другого кадра
+        {
+            Scene s2;
+            int skid = s2.addModel(loadFile(assets + "/test_skinned.glb"), assets + "/test_skinned.glb", "skinned");
+            Object* so = s2.find(skid);
+            if (so) {
+                so->t = {0, 0, 0};
+                Object* c2 = s2.find(s2.activeCamera);
+                c2->t = {0.f, 1.2f, 3.5f};
+                c2->r = Scene::eulerFromMat(inverse(lookAt(c2->t, {0, 0.9f, 0}, {0, 1, 0})));
+                s2.evaluate(8);
+                MotionPrev m2; Renderer::snapPoses(s2, m2.poses); m2.valid = true;
+                s2.evaluate(16);
+                View v2 = Renderer::cameraView(*s2.find(s2.activeCamera), 540.f / 960.f);
+                std::vector<uint8_t> a, b;
+                rd.renderStill(s2, v2, 540, 960, 2, a);
+                PostFx f2; f2.mb = true; f2.shutter = 1.f; f2.mbStrength = 1.f;
+                rd.renderStill(s2, v2, 540, 960, 2, b, &f2, &m2);
+                savePPM(out + "/mb_skin.ppm", b, 540, 960, false);
+                size_t d = diffCount(a, b, 20);
+                printf("MB skinned: differing %zu\n", d);
+                if (d < 100) { printf("FAIL: skinned motion blur has no effect (does the test model animate?)\n"); }
+            }
+        }
+        // 4) камера: поворот между кадрами размывает небо и пол
+        {
+            MotionPrev mc;
+            Renderer::snapPoses(sc, mc.poses); mc.valid = true; mc.cam = true;
+            Object* c = sc.find(sc.activeCamera);
+            Vec3 t0 = c->t, r0 = c->r;
+            c->r.y += 0.05f; sc.evaluate(30);
+            mc.prevView = Renderer::cameraView(*c, 540.f / 960.f).view; mc.prevProj = v.proj;
+            c->t = t0; c->r = r0; sc.evaluate(30);
+            PostFx f; f.mb = true; f.shutter = 1.f; f.mbStrength = 1.f;
+            std::vector<uint8_t> cb;
+            rd.renderStill(sc, v, 540, 960, 2, cb, &f, &mc);
+            savePPM(out + "/mb_cam.ppm", cb, 540, 960, false);
+            size_t d = diffCount(base, cb, 20);
+            printf("MB camera: differing %zu\n", d);
+            if (d < 500) { printf("FAIL: camera motion blur has no effect\n"); bad++; }
+        }
+        // 5) DoF: фокус на среднюю сферу, диафрагма открыта
+        {
+            PostFx f; f.dof = true; f.fstop = 1.4f; f.focus = 6.9f; f.dofSamples = 10;
+            std::vector<uint8_t> dof, dofFar;
+            if (!rd.renderStill(sc, v, 540, 960, 2, dof, &f)) { printf("FAIL: DoF still\n"); bad++; }
+            else {
+                savePPM(out + "/dof.ppm", dof, 540, 960, false);
+                size_t d = diffCount(base, dof, 24);
+                printf("DoF: differing pixels %zu\n", d);
+                if (d < 2000) { printf("FAIL: DoF has no effect\n"); bad++; }
+            }
+            f.focus = 14.f;
+            rd.renderStill(sc, v, 540, 960, 2, dofFar, &f);
+            savePPM(out + "/dof_far.ppm", dofFar, 540, 960, false);
+            // f/22: почти всё резко
+            f.fstop = 22.f; f.focus = 6.9f;
+            std::vector<uint8_t> small;
+            rd.renderStill(sc, v, 540, 960, 2, small, &f);
+            size_t ds = diffCount(base, small, 24);
+            printf("DoF f/22: differing %zu\n", ds);
+        }
+        // 6) снова выключено: цели освобождены
+        {
+            std::vector<uint8_t> off;
+            rd.renderStill(sc, v, 540, 960, 2, off);
+            if (rd.stP_.alive()) { printf("FAIL: post targets not freed after disable\n"); bad++; }
+        }
+        // 7) вьюпорт с постобработкой: линии сетки поверх, без ошибок GL
+        {
+            PostFx f; f.dof = true; f.mb = true; f.fstop = 2.f; f.focus = 6.9f;
+            MotionPrev mv; Renderer::snapPoses(sc, mv.poses); mv.valid = true;
+            Overlay ov2; ov2.grid = true; ov2.icons = true;
+            rd.renderView(sc, v, fbo, RectI{0, 0, W, H}, ov2, 1.f, &f, &mv);
+            std::vector<uint8_t> pv((size_t)W * H * 4);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pv.data());
+            savePPM(out + "/rt_post.ppm", pv, W, H, true);
+            GLenum e2 = glGetError(); if (e2) { printf("FAIL: GL error 0x%x in viewport post\n", e2); bad++; }
+            rd.renderView(sc, v, fbo, RectI{0, 0, W, H}, ov2, 1.f);
+            if (rd.rtP_.alive()) { printf("FAIL: viewport post targets not freed\n"); bad++; }
+        }
+        GLenum eg = glGetError(); if (eg) { printf("FAIL: GL error 0x%x after post tests\n", eg); bad++; }
+        printf(bad ? "POST TESTS FAILED (%d)\n" : "post tests OK\n", bad);
+        if (bad) return 1;
+    }
+    {   // ---- видео-референс
+        int bad = 0;
+        const int N = 90, VW = 320, VH = 180;   // 90 кадров, 30 к/с видео
+        std::vector<Image> frames;
+        for (int i = 0; i < N; i++) {
+            Image im; im.w = VW; im.h = VH; im.rgba.resize((size_t)VW * VH * 4);
+            for (int y = 0; y < VH; y++) for (int x = 0; x < VW; x++) {
+                uint8_t* p = &im.rgba[((size_t)y * VW + x) * 4];
+                p[0] = (uint8_t)(i * 2); p[1] = (uint8_t)(y < VH / 2 ? 200 : 60); p[2] = (uint8_t)(x * 255 / VW); p[3] = 255;
+            }
+            frames.push_back(std::move(im));
+        }
+        std::string pk = out + "/vref.pvid";
+        if (!writeVideoPackRaw(pk, frames, 30.f)) { printf("FAIL: writeVideoPackRaw\n"); bad++; }
+        {
+            VideoRef vr;
+            if (!vr.open(pk)) { printf("FAIL: VideoRef open\n"); bad++; }
+            else {
+                // формула синхронизации: (кадр - 1 - сдвиг) * (fps видео / fps сцены)
+                int a = vr.targetFrame(31.f, 0.f, 30.f), b = vr.targetFrame(31.f, 10.f, 30.f), c = vr.targetFrame(31.f, 0.f, 15.f), d = vr.targetFrame(1000.f, 0.f, 30.f), e = vr.targetFrame(-5.f, 0.f, 30.f);
+                printf("sync: %d %d %d %d %d\n", a, b, c, d, e);
+                if (a != 30 || b != 20 || c != 60 || d != N - 1 || e != 0) { printf("FAIL: sync formula\n"); bad++; }
+                if (!vr.waitWindow(40, 5000)) { printf("FAIL: window not filled\n"); bad++; }
+                size_t n1 = vr.cachedFrames();
+                if (n1 > 31) { printf("FAIL: window too large %zu\n", n1); bad++; }
+                vr.waitWindow(80, 5000);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                size_t n2 = vr.cachedFrames();
+                int act = -1; auto im = vr.get(80, &act);
+                printf("window: %zu then %zu frames, frame 80 -> %d\n", n1, n2, act);
+                if (n2 > 31 || act != 80 || !im) { printf("FAIL: sliding window eviction\n"); bad++; }
+                int a0 = -1; vr.get(20, &a0);  // далеко от окна: отдаёт ближайший доступный, не блокируясь
+                if (a0 < 0) { printf("FAIL: no nearest frame\n"); bad++; }
+                auto ex = vr.getExact(5);
+                if (!ex || ex->rgba[0] != 10) { printf("FAIL: exact frame content\n"); bad++; }
+            }
+        }
+        sc.evaluate(1);
+        std::vector<uint8_t> base;
+        rd.renderStill(sc, v, 540, 960, 2, base);
+        sc.render.vrShow = true; sc.render.vrPath = pk; sc.render.vrMode = 0; sc.render.vrOffset = 0; sc.render.vrFit = true;
+        sc.evaluate(31);
+        std::vector<uint8_t> bg;
+        if (!rd.renderStill(sc, v, 540, 960, 2, bg)) { printf("FAIL: bg still\n"); bad++; }
+        else {
+            savePPM(out + "/vref_bg.ppm", bg, 540, 960, false);
+            // 540x960 экран, видео 16:9 вписано по ширине: высота 303, по центру. Левый верх видео -> цвет кадра 30: R=60 G=200
+            int cx = 270, cy = 960 / 2 - 303 / 2 + 8;
+            const uint8_t* p = &bg[((size_t)cy * 540 + cx) * 4];
+            int ef = (int)std::floor(30.f * 30.f / sc.proj.fps + 1e-4f);
+            printf("bg pixel %d %d %d (ожидается около %d 200 127, fps сцены %d)\n", p[0], p[1], p[2], ef * 2, sc.proj.fps);
+            if (std::abs((int)p[0] - ef * 2) > 6 || std::abs((int)p[1] - 200) > 14) { printf("FAIL: background colours do not match the video\n"); bad++; }
+            const uint8_t* q = &bg[((size_t)10 * 540 + 270) * 4];  // чёрная полоса над видео
+            if (q[0] + q[1] + q[2] > 30) { printf("FAIL: letterbox not black (%d %d %d)\n", q[0], q[1], q[2]); bad++; }
+        }
+        // тот же кадр, другая точка таймлайна => другой кадр видео
+        sc.evaluate(61);
+        std::vector<uint8_t> bg2;
+        rd.renderStill(sc, v, 540, 960, 2, bg2);
+        { const uint8_t* p = &bg2[((size_t)(960 / 2 - 303 / 2 + 8) * 540 + 270) * 4];
+          int ef2 = (int)std::floor(60.f * 30.f / sc.proj.fps + 1e-4f);
+          printf("bg2 pixel %d (ожидается около %d)\n", p[0], ef2 * 2);
+          if (std::abs((int)p[0] - ef2 * 2) > 6) { printf("FAIL: frame follows timeline\n"); bad++; } }
+        // поверх сцены с прозрачностью 0.5
+        sc.render.vrMode = 1; sc.render.vrOpacity = 0.5f;
+        sc.evaluate(31);
+        std::vector<uint8_t> fg;
+        rd.renderStill(sc, v, 540, 960, 2, fg);
+        savePPM(out + "/vref_fg.ppm", fg, 540, 960, false);
+        { size_t i = ((size_t)(960 / 2 - 303 / 2 + 8) * 540 + 270) * 4;
+          int ef3 = (int)std::floor(30.f * 30.f / sc.proj.fps + 1e-4f); int expR = (base[i] + ef3 * 2) / 2;
+          printf("fg pixel R %d (сцена %d, видео 60, ожидается %d)\n", fg[i], base[i], expR);
+          if (std::abs((int)fg[i] - expR) > 10) { printf("FAIL: foreground blend\n"); bad++; } }
+        // выключено: потоки остановлены, память освобождена
+        sc.render.vrShow = false;
+        std::vector<uint8_t> off;
+        rd.renderStill(sc, v, 540, 960, 2, off);
+        if (rd.vref_.isOpen()) { printf("FAIL: video ref still open after disable\n"); bad++; }
+        // видео вместе с MB и DoF
+        sc.render.vrShow = true; sc.render.vrMode = 0; sc.render.vrOpacity = 1.f; sc.evaluate(30);
+        { PostFx f; f.dof = true; f.fstop = 1.4f; f.focus = 6.9f; std::vector<uint8_t> t; rd.renderStill(sc, v, 540, 960, 2, t, &f);
+          savePPM(out + "/vref_dof.ppm", t, 540, 960, false);
+          size_t i = ((size_t)(960 / 2 - 303 / 2 + 8) * 540 + 270) * 4;
+          if (std::abs((int)t[i] - (int)std::floor(29.f * 30.f / sc.proj.fps + 1e-4f) * 2) > 8) { printf("FAIL: DoF blurred the video plate (%d)\n", t[i]); bad++; } }
+        sc.render.vrShow = false;
+        GLenum eg = glGetError(); if (eg) { printf("FAIL: GL error 0x%x after video ref\n", eg); bad++; }
+        printf(bad ? "VIDEOREF TESTS FAILED (%d)\n" : "videoref tests OK\n", bad);
+        if (bad) return 1;
     }
     printf("done\n");
     return 0;

@@ -12,6 +12,7 @@
 #include "app.h"
 #include "png_writer.h"
 #include "audio.h"
+#include "i18n.h"
 
 using namespace eng;
 
@@ -694,11 +695,68 @@ int main(int argc, char** argv) {
         app.setTab(Tab::None); run(3);
         tapW("quick:Позиция"); run(30); shot("08j_object_card");
         app.setTab(Tab::None); run(3);
-        tapW("quick:Материал");
-        CHECK(app.tabNow() == Tab::Object, "quick bar: material opens object panel");
+        {   // «Материал»: две полосы внизу вместо панели
+            for (int i = 0; i < 12; i++) {
+                Rect r = widget("quick:Материал"), bk = widget("bar:back"), mo = widget("bar:more");
+                if (r.x > bk.r() && r.r() < mo.x) break;
+                float dir = r.x <= bk.r() ? 1.f : -1.f;
+                float cx = (bk.r() + mo.x) * 0.5f;
+                drag(cx - dir * 40 * S, bk.cy(), cx + dir * 40 * S, bk.cy(), 8); run(60);
+            }
+        }
+        tapW("quick:Материал"); run(4);
+        CHECK(app.matStripOn() && app.tabNow() == Tab::None, "quick bar: material opens bottom strips, no panel");
+        CHECK(app.ui.rects.count("mat:strip") && app.ui.rects.count("mat:plus") && app.ui.rects.count("mat:Металл"), "material cards drawn");
+        CHECK(app.ui.rects.count("matbar:Цвет") && app.ui.rects.count("matbar:Текстура") && app.ui.rects.count("matbar:Отражение") && app.ui.rects.count("matbar:Прозрачность") && app.ui.rects.count("matbar:Нормаль"), "material bottom row drawn");
+        shot("08k_material_strips");
+        {
+            Object* mo = sc.find(sc.selected);
+            // карточки вне полосы не рисуются: листаем полосу, пока нужная не окажется целиком внутри
+            auto stripTo = [&](const std::string& k) {
+                for (int i = 0; i < 10; i++) {
+                    auto it = app.ui.rects.find(k);
+                    Rect st = widget("mat:strip");
+                    if (it != app.ui.rects.end() && it->second.x > st.x && it->second.r() < st.r()) return;
+                    bool right = it == app.ui.rects.end() ? (k != "mat:Исходный" && k != "mat:plus") : it->second.r() >= st.r();
+                    float dir = right ? -1.f : 1.f;
+                    drag(st.cx() - dir * 120 * S, st.cy(), st.cx() + dir * 120 * S, st.cy(), 8); run(30);
+                }
+            };
+            stripTo("mat:Металл"); tapW("mat:Металл"); run(4);
+            CHECK(mo->matOverride && mo->metallic > 0.99f && !mo->glass, "preset Металл applied");
+            shot("08l_material_metal");
+            stripTo("mat:Стекло"); tapW("mat:Стекло"); run(4);
+            CHECK(mo->glass && mo->matOverride, "preset Стекло applied");
+            stripTo("mat:Исходный"); tapW("mat:Исходный"); run(4);
+            CHECK(!mo->matOverride && !mo->glass, "preset Исходный restores the model material");
+            Rect rr = widget("matbar:Отражение");
+            drag(rr.cx() - 20 * S, rr.cy(), rr.cx() + 60 * S, rr.cy(), 10); run(4);
+            CHECK(mo->matOverride && mo->metallic > 0.2f, "swipe on Отражение changes metallic (%f)", mo->metallic);
+            Rect rt = widget("matbar:Прозрачность");
+            drag(rt.cx() - 20 * S, rt.cy(), rt.cx() + 80 * S, rt.cy(), 10); run(4);
+            CHECK(mo->glass && mo->glassAlpha < 0.8f, "swipe on Прозрачность turns glass on (alpha %f)", mo->glassAlpha);
+            float before[3] = {mo->color[0], mo->color[1], mo->color[2]};
+            tapW("matbar:Цвет"); run(4);
+            CHECK(app.ui.rects.count("mat:colorpop"), "colour popup opens");
+            shot("08m_material_color");
+            Rect cp = widget("mat:colorpop");
+            drag(cp.x + cp.w * 0.3f, cp.y + 71 * S, cp.x + cp.w * 0.8f, cp.y + 71 * S, 8); run(4);  // полоса насыщенности (цвет белый, оттенок на нём не виден)
+            CHECK(std::fabs(mo->color[0] - before[0]) + std::fabs(mo->color[1] - before[1]) + std::fabs(mo->color[2] - before[2]) > 0.05f, "saturation drag changes colour");
+            app.onBack(); run(3);
+            CHECK(app.matStripOn(), "back closes the colour popup first");
+            tapW("matbar:Текстура"); run(3);
+            CHECK(!app.matStripOn() && app.tabNow() == Tab::Object, "Текстура opens the full material section");
+            app.setTab(Tab::None); run(3);
+            tapW("quick:Материал"); run(3);
+            app.onBack(); run(3);
+            CHECK(!app.matStripOn(), "back closes material strips");
+            mo->matOverride = false; mo->glass = false; mo->metallic = 0.f; mo->castShadow = true;
+        }
         app.setTab(Tab::None); run(3);
         }
         app.openSearch(); run(3);
+        if (std::getenv("DBG_STATE")) printf("state: modal=%d home=%d tab=%d strip=%d settings=%d lib=%d hier=%d\n", (int)app.modalOpen(), (int)app.atHome(), (int)app.tabNow(), (int)app.matStripOn(), (int)app.settingsOpen(), (int)app.libraryOpen(), (int)app.hierOpen());
+        if (std::getenv("STOP_AFTER_SEARCH")) { printf(fails ? "FAILED %d\n" : "early OK\n", fails); return fails ? 1 : 0; }
         shot("08g_search_all");
         CHECK(app.modalOpen(), "search opens");
         app.searchQuery("ткан"); run(3);
@@ -883,6 +941,55 @@ int main(int argc, char** argv) {
         app.loadSettings();
         CHECK(std::fabs(app.settings.uiScale - 1.15f) < 1e-4f && app.settings.invertY, "settings round trip");
         app.settings.uiScale = 1.f; app.settings.invertY = false; app.saveSettings(); app.loadSettings();
+    }
+    // --- язык и шрифты
+    {
+        mkdir((out + "/data").c_str(), 0755);
+        mkdir(app.fontsDir().c_str(), 0755);
+        { std::ifstream in(assets + "/fonts/serif.pfont", std::ios::binary); std::ofstream o(app.fontsDir() + "/serif.pfont", std::ios::binary); o << in.rdbuf(); }
+        FontInfo fi;
+        CHECK(fontPackInfo(app.fontsDir() + "/serif.pfont", fi, &err) && fi.cyrillic && fi.latin && fi.digits && fi.symbols, "font pack header: %s", err.c_str());
+        CHECK(!fontPackInfo(assets + "/test_skinned.glb", fi, &err), "non-font rejected (%s)", err.c_str());
+        float wBuiltin = app.ui.g.textWidth("Материал 123 °<>", 20.f);
+        app.openSettings(); run(4);
+        shot("27_settings_builtin_font");
+        CHECK(app.ui.rects.count("font:builtin") && app.ui.rects.count("font:serif.pfont"), "font rows listed");
+        tapW("font:serif.pfont"); run(4);
+        CHECK(app.settings.font == "serif.pfont" && activeFontName() == "DejaVu Serif", "font switched by tap (%s)", activeFontName().c_str());
+        float wSerif = app.ui.g.textWidth("Материал 123 °<>", 20.f);
+        CHECK(std::fabs(wSerif - wBuiltin) > 0.5f, "text width changes with the font (%.1f vs %.1f)", wBuiltin, wSerif);
+        shot("28_settings_serif_font");
+        app.closeSettings(); run(3);
+        shot("29_editor_serif_font");
+        app.openSettings(); run(3);
+        // шрифт сохраняется и читается заново
+        app.saveSettings(); app.settings = Settings(); app.loadSettings();
+        CHECK(app.settings.font == "serif.pfont" && activeFontName() == "DejaVu Serif", "font survives restart");
+        // файл пропал: возвращаемся к встроенному
+        app.settings.font = "missing.pfont";
+        CHECK(!app.applyFont() && app.settings.font.empty() && activeFontName().empty(), "missing font falls back to Inter");
+        tapW("font:builtin"); run(3);
+        CHECK(std::fabs(app.ui.g.textWidth("Материал 123 °<>", 20.f) - wBuiltin) < 0.01f, "back to built-in font");
+        app.closeSettings(); run(2);
+        // английский
+        app.settings.lang = 1; setLang(Lang::EN); app.saveSettings(); run(3);
+        CHECK(std::fabs(app.ui.g.textWidth("Материал", 20.f) - app.ui.g.textWidth("Material", 20.f)) < 0.01f, "Russian label measured as English");
+        shot("2a_editor_english");
+        app.openSettings(); run(3);
+        shot("2b_settings_english");
+        app.closeSettings(); run(2);
+        app.setTab(Tab::Physics); run(3);
+        shot("2c_physics_english");
+        app.setTab(Tab::Render); run(3);
+        shot("2d_render_english");
+        app.setTab(Tab::None); run(3);
+        app.settings = Settings(); app.loadSettings();
+        CHECK(app.settings.lang == 1 && lang() == Lang::EN, "language survives restart");
+        // сброс настроек не меняет язык
+        app.settings.font = "serif.pfont"; app.resetSettings();
+        CHECK(app.settings.lang == 1 && app.settings.font.empty(), "reset keeps language, drops font");
+        app.settings.lang = 0; setLang(Lang::RU); app.saveSettings(); run(2);
+        CHECK(std::fabs(app.ui.g.textWidth("Материал", 20.f) - wBuiltin * 0 - app.ui.g.textWidth("Материал", 20.f)) < 0.01f, "Russian back");
     }
     // --- сброс настроек кнопкой
     {

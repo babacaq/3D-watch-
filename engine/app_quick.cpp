@@ -1,6 +1,7 @@
 // Поиск функций и панель быстрых действий выбранного объекта.
 // Цель: любая функция - не дальше двух касаний (быстрая панель над сценой) или одного запроса в поиске.
 #include "app.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <memory>
@@ -136,6 +137,7 @@ void App::openSearch() {
     modal_ = Modal();
     modal_.kind = Modal::Text;
     modal_.search = true;
+    modal_.ru = lang() == Lang::RU;
     modal_.title = "Поиск функций: например «ткань», «кровь», «экспорт»";
     modal_.first = false;
     for (auto& e : c) { modal_.items.push_back(e.title); modal_.keys.push_back(e.keys); modal_.icons.push_back(e.icon); }
@@ -158,6 +160,11 @@ void App::drawSearchResults(float bottomY, float x0, float x1) {
     for (size_t i = 0; i < modal_.items.size(); i++) {
         std::string title = lowerUtf8(modal_.items[i]);
         std::string all = title + " " + (i < modal_.keys.size() ? modal_.keys[i] : std::string());
+        if (lang() == Lang::EN) {  // ищем и по английским названиям
+            title += " " + lowerUtf8(tr(modal_.items[i]));
+            if (i < modal_.keys.size()) all += " " + lowerUtf8(tr(modal_.keys[i]));
+            all += " " + title;
+        }
         bool ok = true, inTitle = true;
         for (auto& t : tok) {
             if (all.find(t) == std::string::npos) { ok = false; break; }
@@ -237,7 +244,7 @@ void App::drawQuickBar(const Rect& view) {
         q.push_back({"Позиция", Icon::Move, gz(0), gizmoEff() == 0, 0});
     }
     if (model) {
-        q.push_back({"Материал", Icon::Palette, [this]() { goTo(Tab::Object, "Материал"); }, false, 0});
+        q.push_back({"Материал", Icon::Palette, [this]() { matStrip_ = true; matPop_ = 0; moreOpen_ = addGridOpen_ = objPanelOpen_ = false; tab_ = Tab::None; }, false, 0});
         q.push_back({"Кости", Icon::Rig, [this]() { showBones_ = true; goTo(Tab::Bones); }, false, 0});
         q.push_back({"Физика", Icon::Ball, [this]() { goTo(Tab::Physics); }, false, 0});
     }

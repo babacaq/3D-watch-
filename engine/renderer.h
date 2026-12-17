@@ -7,6 +7,7 @@
 
 #include "gl_api.h"
 #include "scene.h"
+#include "videoref.h"
 
 namespace eng {
 
@@ -21,6 +22,34 @@ struct RectI {
 
 struct Overlay {
     bool grid = true, icons = true, selection = true, bones = false;
+};
+
+// Поза объектов на кадре: нужна для карты скоростей (размытие в движении).
+struct PoseSnap {
+    int id = 0;
+    Mat4 world;
+    std::vector<Mat4> nodeWorld;
+    std::vector<std::vector<Mat4>> joints;
+};
+// Состояние предыдущего кадра для размытия движения.
+struct MotionPrev {
+    bool valid = false, cam = false;  // valid: есть предыдущий кадр; cam: двигалась ли камера
+    Mat4 prevView, prevProj;
+    std::vector<PoseSnap> poses;
+    // служебное: хранилище трекера вьюпорта
+    float lastFrame = -1e9f;
+    double lastChange = 0;
+    Mat4 lastView, lastProj;
+    std::vector<PoseSnap> lastPoses;
+};
+// Что включено в постобработке на этот кадр. Всё выключено = ни одного лишнего прохода, ни одного FBO.
+struct PostFx {
+    bool mb = false, dof = false;
+    float shutter = 0.5f, mbStrength = 1.f;
+    int mbSamples = 8;
+    float fstop = 2.8f, focus = 5.f;
+    int dofSamples = 10;
+    bool any() const { return mb || dof; }
 };
 
 // Линии постоянной толщины в пикселях (сетка, значки, рамки, гизмо).
@@ -48,9 +77,15 @@ public:
     bool hdrFloat() const { return hdrFloat_; }
 
     // Реалтайм: рисует сцену в targetFbo внутри прямоугольника r (GL-координаты, начало слева снизу).
-    void renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, const Overlay& ov, float scale = 1.f);
+    void renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, const Overlay& ov, float scale = 1.f, const PostFx* fx = nullptr, const MotionPrev* mp = nullptr);
     // Финальный кадр в память (RGBA8, строки сверху вниз). samples - число проходов накопления.
-    bool renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba);
+    bool renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba, const PostFx* fx = nullptr, const MotionPrev* mp = nullptr);
+    // Размытие движения и глубина резкости
+    static void snapPoses(const Scene& sc, std::vector<PoseSnap>& out);
+    static void trackMotion(Scene& sc, const View& v, bool camMode, MotionPrev& m);  // вьюпорт: вызывать перед renderView
+    static PostFx postFromSettings(Scene& sc, const View& v, bool exportMode);
+    static bool autofocusDistance(Scene& sc, const View& v, float& dist);  // расстояние до выбранного объекта/кости
+    bool postFailed() const { return postBad_; }
     void freeStillTargets();
 
     LineBatch& lines() { return lines_; }
@@ -71,6 +106,10 @@ private:
         Target ao[2];
         std::vector<Target> bloom;
         bool hasAccum = false;
+    };
+    struct PostSet {
+        Target a, b, vel, half[2];
+        bool alive() const { return a.fbo != 0; }
     };
     struct Locs {
         GLint vp = -1, model = -1, nrm = -1, joints = -1, skinned = -1;
@@ -107,6 +146,18 @@ private:
     void ensureSet(TargetSet& s, int w, int h, bool accum);
     void freeSet(TargetSet& s);
     bool testFloatTargets();
+    static const char* fullVS();
+    // видео-референс: подготовка кадра (exact - для экспорта: ждёт точный кадр) и рисование
+    bool prepareVideoRef(Scene& sc, bool exact);
+    void drawVideoRef(Scene& sc, bool background, int dstW, int dstH);
+    void releaseVideoRef();
+    bool ensurePostPrograms();
+    void ensurePost(PostSet& p, int w, int h, bool needVel, bool needHalf);
+    void freePost(PostSet& p);
+    void drawVelocity(Scene& sc, PostSet& ps, const Mat4& vp, const Mat4& pvp, const MotionPrev& mp);
+    // Возвращает текстуру с результатом (или src, если ничего не включено)
+    GLuint postProcess(Scene& sc, TargetSet& s, PostSet& ps, GLuint src, bool srcUnscaled, const View& v, const PostFx& fx, const MotionPrev* mp);
+    void overlayAfterPost(Scene& sc, TargetSet& s, const View& v, const Overlay& ov);
 
     static void applyTimeOfDay(const RenderSettings& r, FrameLights& fl, bool sunObjExists);
     static void applyWeather(const RenderSettings& r, FrameLights& fl, float seconds);
@@ -146,6 +197,15 @@ private:
     MeshData floorMesh_;
     TargetSet rt_, st_;
     LineBatch lines_;
+    PostSet rtP_, stP_;
+    GLuint velP_ = 0, mbP_ = 0, dofA_ = 0, dofB_ = 0, dofC_ = 0, ovFbo_ = 0;
+    bool postBad_ = false, postProgs_ = false, prevJoints_ = true;
+    GLenum velFmt_ = GL_RG16F;
+    VideoRef vref_;
+    GLuint vrP_ = 0, vrTex_ = 0;
+    int vrTexW_ = 0, vrTexH_ = 0, vrIdx_ = -1;
+    bool vrBg_ = false, vrFg_ = false;   // в этом кадре видео рисуется за сценой / поверх
+    GLuint unscaledTex_ = 0;  // результат постобработки из накопителя (без масштаба вывода)
     Mat4 lastLightVP_;
     Vec3 sceneCenter_{0, 1, 0};
     float sceneRadius_ = 4.f;

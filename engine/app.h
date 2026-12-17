@@ -65,6 +65,8 @@ struct Settings {
     int wallpaper = 0;          // обои главного экрана и настроек: 0 тема, 1 призмы, 2 звёзды, 3 закат, 4 сетка, 5 однотонный
     bool boneLines = true;      // линии между костями (белые, X-Ray: видно сквозь меш)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
+    int lang = 0;               // язык интерфейса: 0 русский, 1 English
+    std::string font;           // файл шрифта в папке fonts (.pfont); пусто - встроенный Inter
 };
 
 bool readWhole(const std::string& path, std::vector<uint8_t>& out);
@@ -80,7 +82,9 @@ public:
     bool libraryOpen() const { return libOpen_; }
     bool libraryAdd(const std::string& file, const std::string& name = std::string());
     int libraryCount() const { return (int)lib_.size(); }
-    void openSettings() { settingsOpen_ = true; scrollSettings_.off = 0; }
+    void openSettings() { settingsOpen_ = true; scrollSettings_.off = 0; fontsDirty_ = true; }
+    std::string fontsDir() const { return plat.dataDir + "/fonts"; }
+    bool applyFont(std::string* err = nullptr);  // включить шрифт из settings.font (без перезапуска)
     void closeSettings() { settingsOpen_ = false; }
     void resetSettings();
     void drawWallpaper(const Rect& r, int style = -1);
@@ -151,6 +155,8 @@ public:
     bool tlFullNow() const { return tlFull_; }
     bool addGridOpen() const { return addGridOpen_; }
     bool moreOpen() const { return moreOpen_; }
+    bool matStripOn() const { return matStrip_; }
+    void setMatStrip(bool v) { matStrip_ = v; matPop_ = 0; }
     bool camViewOn() const { return camView_; }
     bool bonesOn() const { return showBones_; }
     void goHome();
@@ -236,7 +242,13 @@ private:
     void drawTlCollapse();               // ручка «свернуть» у полного таймлайна
     void drawMiniTimeline();             // полоса анимации + линейка + дорожка с синим блоком
     void drawQuickBar(const Rect& view);
+    void drawMaterialBar(const Rect& view);  // нижний ряд материала: Цвет, Текстура, Отражение, Прозрачность, Нормаль
+    void drawMaterialStrip();                // верхняя полоса: «+» и карточки-шары
     bool objPanelOpen_ = false, addGridOpen_ = false, moreOpen_ = false, tlFull_ = false;
+    bool matStrip_ = false;              // режим «Материал»: полосы внизу вместо ползунков на пол-экрана
+    int matPop_ = 0;                     // 1 - выбор цвета
+    ScrollState scrollMat_;
+    float matHue_ = 0.f, matSat_ = 0.f, matVal_ = 0.8f;  // HSV для окна цвета
     ScrollState scrollHier_;
     int quickSel_ = -2;                  // для чипов нижней полосы: при смене выбора ряд возвращается к началу
     struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; int fs0 = 0, fe0 = 0; float acc = 0; };
@@ -339,6 +351,10 @@ private:
     void drawLibrary();
     bool settingsOpen_ = false;
     ScrollState scrollSettings_;
+    struct FontEntry { std::string file, name; bool cyr = false, sym = false; };
+    std::vector<FontEntry> fonts_;
+    bool fontsDirty_ = true;
+    void refreshFonts();
     float contentSettings_ = 0;
     void drawSettings();
     float oVelX_ = 0, oVelY_ = 0;                   // скорость вращения вида (пикс/с) для инерции
@@ -476,7 +492,9 @@ private:
         int savedFrame = 1;
         std::string name;
         bool begun = false;
+        MotionPrev motion;  // поза предыдущего кадра для размытия движения
     } exp_;
+    MotionPrev motion_;     // то же для вьюпорта
 };
 
 // Поза кости на кадре (создаёт нулевой ключ на первом кадре, чтобы поза не «протекала» назад).

@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
+#include "i18n.h"
 #include "log.h"
 #include "math3d.h"
 
@@ -49,6 +51,123 @@ const bool kThemeInit = (apply(0), true);
 }  // namespace theme
 
 #include "font_data.inc"
+
+// ============================================================ шрифтовые пакеты
+namespace {
+struct FontPack {
+    int W = 0, H = 0, size = 44;
+    float ascent = 43.f, descent = 11.f;
+    std::vector<GlyphInfo> glyphs;
+    std::vector<uint8_t> atlas;
+    std::string name;  // пусто - встроенный
+    FontInfo info;
+};
+std::shared_ptr<FontPack> g_font;
+unsigned g_fontGen = 1;
+
+void fillInfo(FontPack& p) {
+    auto has = [&](uint32_t c) {
+        for (const auto& g : p.glyphs) if ((uint32_t)g.code == c) return true;
+        return false;
+    };
+    p.info.name = p.name.empty() ? "Inter" : p.name;
+    p.info.cyrillic = has(0x410) && has(0x42F) && has(0x430) && has(0x44F) && has(0x401) && has(0x451);
+    p.info.latin = has('A') && has('Z') && has('a') && has('z');
+    p.info.digits = true;
+    for (int c = '0'; c <= '9'; c++) p.info.digits = p.info.digits && has((uint32_t)c);
+    p.info.symbols = has(0xB0) && has('<') && has('>');
+}
+
+std::shared_ptr<FontPack> builtinPack() {
+    static std::shared_ptr<FontPack> b;
+    if (b) return b;
+    b = std::make_shared<FontPack>();
+    b->W = kFontAtlasW; b->H = kFontAtlasH; b->size = kFontSize; b->ascent = kFontAscent; b->descent = kFontDescent;
+    b->glyphs.assign(kGlyphs, kGlyphs + kGlyphCount);
+    b->atlas.resize((size_t)kFontAtlasW * kFontAtlasH);
+    uLongf dl = (uLongf)b->atlas.size();
+    if (uncompress(b->atlas.data(), &dl, kFontZ, kFontZSize) != Z_OK) b->atlas.assign(b->atlas.size(), 0);
+    fillInfo(*b);
+    return b;
+}
+
+const FontPack& F() {
+    if (!g_font) g_font = builtinPack();
+    return *g_font;
+}
+
+uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+float rdf(const uint8_t* p) { uint32_t u = rd32(p); float f; std::memcpy(&f, &u, 4); return f; }
+int rd16s(const uint8_t* p) { return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+
+// Формат .pfont (все числа little-endian):
+//   "PFNT", u32 версия=1, u32 W, u32 H, u32 размер_px, f32 ascent, f32 descent, u32 число_глифов, u32 длина_имени, имя (UTF-8),
+//   глифы по 24 байта: i32 код, i16 x, i16 y, i16 w, i16 h, f32 xoff, f32 yoff, f32 adv; затем атлас W*H байт (A8), сжатый zlib, до конца файла.
+bool parsePack(const std::vector<uint8_t>& d, FontPack& p, std::string* err) {
+    auto fail = [&](const char* m) { if (err) *err = m; return false; };
+    if (d.size() < 36 || std::memcmp(d.data(), "PFNT", 4) != 0) return fail("Это не файл шрифта PrismLab (.pfont)");
+    if (rd32(&d[4]) != 1) return fail("Неизвестная версия файла шрифта");
+    p.W = (int)rd32(&d[8]); p.H = (int)rd32(&d[12]); p.size = (int)rd32(&d[16]);
+    p.ascent = rdf(&d[20]); p.descent = rdf(&d[24]);
+    uint32_t n = rd32(&d[28]), nl = rd32(&d[32]);
+    if (p.W < 16 || p.W > 4096 || p.H < 16 || p.H > 4096 || p.size < 8 || p.size > 200 || n < 1 || n > 20000 || nl > 200) return fail("Повреждён заголовок шрифта");
+    size_t off = 36;
+    if (d.size() < off + nl + (size_t)n * 24 + 8) return fail("Файл шрифта обрезан");
+    p.name.assign((const char*)&d[off], nl);
+    off += nl;
+    p.glyphs.resize(n);
+    for (uint32_t i = 0; i < n; i++, off += 24) {
+        GlyphInfo& g = p.glyphs[i];
+        g.code = (int)rd32(&d[off]);
+        g.x = (short)rd16s(&d[off + 4]); g.y = (short)rd16s(&d[off + 6]); g.w = (short)rd16s(&d[off + 8]); g.h = (short)rd16s(&d[off + 10]);
+        g.xoff = rdf(&d[off + 12]); g.yoff = rdf(&d[off + 16]); g.adv = rdf(&d[off + 20]);
+        if (g.w < 0 || g.h < 0 || g.x < 0 || g.y < 0 || g.x + g.w > p.W || g.y + g.h > p.H) return fail("Глиф выходит за атлас");
+    }
+    p.atlas.resize((size_t)p.W * p.H);
+    uLongf dl = (uLongf)p.atlas.size();
+    if (uncompress(p.atlas.data(), &dl, &d[off], (uLong)(d.size() - off)) != Z_OK || dl != p.atlas.size()) return fail("Не удалось распаковать атлас шрифта");
+    fillInfo(p);
+    return true;
+}
+
+bool readPack(const std::string& path, FontPack& p, std::string* err) {
+    std::vector<uint8_t> d;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { if (err) *err = "Файл шрифта не найден"; return false; }
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
+        d.insert(d.end(), buf, buf + n);
+        if (d.size() > (64u << 20)) break;
+    }
+    std::fclose(f);
+    return parsePack(d, p, err);
+}
+}  // namespace
+
+bool fontPackInfo(const std::string& path, FontInfo& out, std::string* err) {
+    FontPack p;
+    if (!readPack(path, p, err)) return false;
+    out = p.info;
+    return true;
+}
+
+bool loadFontPack(const std::string& path, std::string* err) {
+    auto p = std::make_shared<FontPack>();
+    if (!readPack(path, *p, err)) return false;
+    if (!p->info.ok()) { if (err) *err = "В шрифте нет латиницы или цифр"; return false; }
+    g_font = p;
+    g_fontGen++;
+    return true;
+}
+
+void useBuiltinFont() {
+    g_font = builtinPack();
+    g_fontGen++;
+}
+
+const std::string& activeFontName() { return F().name; }
+unsigned fontGeneration() { return g_fontGen; }
 
 // ============================================================ шейдер
 static const char* kVS = R"(#version 300 es
@@ -114,21 +233,25 @@ bool Gfx::init() {
     glEnableVertexAttribArray(4); glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, stride, (const void*)48);
     glBindVertexArray(0);
 
-    std::vector<uint8_t> raw((size_t)kFontAtlasW * kFontAtlasH);
-    uLongf dl = (uLongf)raw.size();
-    if (uncompress(raw.data(), &dl, kFontZ, kFontZSize) != Z_OK) { ENG_LOG("font atlas decode failed"); return false; }
+    uploadAtlas();
+    return true;
+}
+
+void Gfx::uploadAtlas() {
+    const FontPack& f = F();
+    if (atlas_) glDeleteTextures(1, &atlas_);
     glGenTextures(1, &atlas_);
     glBindTexture(GL_TEXTURE_2D, atlas_);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kFontAtlasW, kFontAtlasH, 0, GL_RED, GL_UNSIGNED_BYTE, raw.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, f.W, f.H, 0, GL_RED, GL_UNSIGNED_BYTE, f.atlas.data());
     glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     ascii_.assign(128, -1);
-    for (int i = 0; i < kGlyphCount; i++) if (kGlyphs[i].code < 128) ascii_[kGlyphs[i].code] = i;
-    return true;
+    for (size_t i = 0; i < f.glyphs.size(); i++) if (f.glyphs[i].code >= 0 && f.glyphs[i].code < 128) ascii_[(size_t)f.glyphs[i].code] = (int)i;
+    fontGen_ = g_fontGen;
 }
 
 void Gfx::release() {
@@ -148,6 +271,7 @@ void Gfx::begin(int w, int h) {
 
 void Gfx::end() {
     if (v_.empty() || !prog_) return;
+    if (fontGen_ != g_fontGen) uploadAtlas();  // шрифт сменили: заливаем новый атлас
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
@@ -274,7 +398,8 @@ void Gfx::tri(float x0, float y0, float x1, float y1, float x2, float y2, const 
 // ---------------- текст ----------------
 int Gfx::findGlyph(uint32_t code) const {
     if (code < 128) return ascii_[code];
-    for (int i = 0; i < kGlyphCount; i++) if ((uint32_t)kGlyphs[i].code == code) return i;
+    const FontPack& f = F();
+    for (size_t i = 0; i < f.glyphs.size(); i++) if ((uint32_t)f.glyphs[i].code == code) return (int)i;
     return -1;
 }
 
@@ -358,27 +483,29 @@ bool renderTextImage(const std::string& text, int scale, uint32_t rgb, std::vect
     return true;
 }
 
-float Gfx::textWidth(const std::string& s, float size) const {
-    float k = size / kFontSize, w = 0;
+float Gfx::textWidth(const std::string& s0, float size) const {
+    const std::string& s = tr(s0);
+    float k = size / F().size, w = 0;
     for (size_t i = 0; i < s.size();) {
         int gi = findGlyph(nextCp(s, i));
         if (gi < 0) gi = findGlyph('?');
-        if (gi >= 0) w += kGlyphs[gi].adv * k;
+        if (gi >= 0) w += F().glyphs[(size_t)gi].adv * k;
     }
     return w;
 }
 
-void Gfx::text(const std::string& s, float x, float by, float size, const Col& c) {
-    float k = size / kFontSize;
+void Gfx::text(const std::string& s0, float x, float by, float size, const Col& c) {
+    const std::string& s = tr(s0);
+    float k = size / F().size;
     float cx = x;
     for (size_t i = 0; i < s.size();) {
         int gi = findGlyph(nextCp(s, i));
         if (gi < 0) gi = findGlyph('?');
         if (gi < 0) continue;
-        const GlyphInfo& gl = kGlyphs[gi];
+        const GlyphInfo& gl = F().glyphs[(size_t)gi];
         if (gl.w > 0) {
             float x0 = cx + gl.xoff * k, y0 = by + gl.yoff * k, x1 = x0 + gl.w * k, y1 = y0 + gl.h * k;
-            float u0 = (float)gl.x / kFontAtlasW, v0 = (float)gl.y / kFontAtlasH, u1 = (float)(gl.x + gl.w) / kFontAtlasW, v1 = (float)(gl.y + gl.h) / kFontAtlasH;
+            float u0 = (float)gl.x / F().W, v0 = (float)gl.y / F().H, u1 = (float)(gl.x + gl.w) / F().W, v1 = (float)(gl.y + gl.h) / F().H;
             vtx(x0, y0, u0, v0, c, 0, 0, 0, 1, 0); vtx(x1, y0, u1, v0, c, 0, 0, 0, 1, 0); vtx(x1, y1, u1, v1, c, 0, 0, 0, 1, 0);
             vtx(x0, y0, u0, v0, c, 0, 0, 0, 1, 0); vtx(x1, y1, u1, v1, c, 0, 0, 0, 1, 0); vtx(x0, y1, u0, v1, c, 0, 0, 0, 1, 0);
         }
@@ -386,7 +513,8 @@ void Gfx::text(const std::string& s, float x, float by, float size, const Col& c
     }
 }
 
-std::string Gfx::fit(const std::string& s, float size, float maxW) const {
+std::string Gfx::fit(const std::string& s0, float size, float maxW) const {
+    const std::string s = tr(s0);  // копия: tr() может переиспользовать свой буфер
     if (textWidth(s, size) <= maxW) return s;
     std::string out;
     float dots = textWidth("…", size);
@@ -618,7 +746,8 @@ bool UI::iconLabelBtn(const Rect& r, Icon ic, const std::string& label, bool act
 }
 
 // Однострочная подпись обрезается «…»; если строка не помещается, а рамка высотой хотя бы в две строки — переносится по словам.
-void UI::label(const Rect& r, const std::string& s, float fontDp, const Col& c, int align) {
+void UI::label(const Rect& r, const std::string& s0, float fontDp, const Col& c, int align) {
+    const std::string s = tr(s0);
     float fs = dp(fontDp);
     float lh = fs * 1.32f;
     if (g.textWidth(s, fs) <= r.w || r.h < lh * 1.7f) {

@@ -73,6 +73,8 @@ typedef ptrdiff_t GLintptr;
 #define GL_RGBA8 0x8058
 #define GL_RGB8 0x8051
 #define GL_RED 0x1903
+#define GL_RG 0x8227
+#define GL_RG16F 0x822F
 #define GL_R8 0x8229
 #define GL_SRGB8_ALPHA8 0x8C43
 #define GL_DEPTH_COMPONENT 0x1902

@@ -3,6 +3,7 @@
 #include <android/keycodes.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
 #include <sys/stat.h>
@@ -231,6 +232,20 @@ bool initEgl(Host& a) {
     return a.ctx != EGL_NO_CONTEXT;
 }
 
+// Просим у системы максимальную частоту экрана (120/144 Гц). ANativeWindow_setFrameRate есть с Android 11,
+// поэтому берём её через dlsym: на Android 10 просто ничего не происходит. Работа не проверялась на устройстве.
+static void requestMaxRefresh(ANativeWindow* win) {
+    if (!win) return;
+    using Fn = int32_t (*)(ANativeWindow*, float, int8_t);
+    void* h = dlopen("libandroid.so", RTLD_NOW);
+    if (!h) return;
+    Fn fn = reinterpret_cast<Fn>(dlsym(h, "ANativeWindow_setFrameRate"));
+    if (fn) {
+        int32_t r = fn(win, 144.f, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+        ENG_LOG("setFrameRate(144) -> %d", (int)r);
+    }
+}
+
 bool createSurface(Host& a) {
     a.surf = eglCreateWindowSurface(a.dpy, a.cfg, a.app->window, nullptr);
     if (a.surf == EGL_NO_SURFACE) return false;
@@ -238,6 +253,7 @@ bool createSurface(Host& a) {
     eglQuerySurface(a.dpy, a.surf, EGL_WIDTH, &a.w);
     eglQuerySurface(a.dpy, a.surf, EGL_HEIGHT, &a.h);
     eglSwapInterval(a.dpy, 1);
+    requestMaxRefresh(a.app->window);
     return true;
 }
 
