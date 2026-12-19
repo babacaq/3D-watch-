@@ -177,6 +177,8 @@ struct Object {
     int model = -1;
     Mat4 fit;  // нормализация модели (2 м по наибольшему размеру, ноги на земле)
     bool matOverride = false;
+    std::vector<int> hideMesh;  // индексы мешей модели, скрытых глазком в списке (на объект не влияет)
+    bool meshHidden(int mi) const { return std::find(hideMesh.begin(), hideMesh.end(), mi) != hideMesh.end(); }
     float color[3] = {0.8f, 0.8f, 0.8f};
     float metallic = 0.f, roughness = 0.5f, emission = 0.f;
     bool castShadow = true;
@@ -313,6 +315,7 @@ struct RenderSettings {
     bool mbExport = true, dofExport = true;
     float mbShutter = 0.5f;      // угол затвора / 360: доля кадра, за которую «открыт» затвор
     float mbStrength = 1.f;
+    std::vector<ScalarKey> mbKeys;   // ключи силы размытия по кадрам; 0 - эффект полностью выключен на этом кадре
     int mbSamples = 8;           // 6..8 выборок вдоль вектора скорости
     float dofFStop = 2.8f;       // диафрагма (чем меньше число, тем сильнее размытие)
     float dofFocus = 5.f;        // дистанция фокуса, м (когда нет автофокуса)
@@ -468,7 +471,7 @@ public:
     void resetEffects();
 
     // ---- точное место на модели (кровь, искры, вспышка) ----
-    struct SurfaceHit { int obj = -1; Vec3 p, n; int node = -1; float dist = 0.f; };
+    struct SurfaceHit { int obj = -1; Vec3 p, n; int node = -1; float dist = 0.f; float u = 0.f, v = 0.f; bool hasUV = false; };
     // Луч по настоящей позе мешей (с костями). Если objId < 0 - по всем видимым моделям. node - ближайшая кость (-1, если скелета нет).
     bool raycastModels(const Vec3& origin, const Vec3& dir, int objId, SurfaceHit& out) const;
     // Поставить эффект в точку поверхности: ось Z - по нормали (наружу), эффект цепляется к ближайшей кости и следует за телом.
@@ -491,6 +494,9 @@ public:
 
     static Vec3 eulerFromMat(const Mat4& m);
     static Mat4 eulerMat(Vec3 r) { return fromQuat(quatEuler(r.x, r.y, r.z)); }
+    int hlObj = -1, hlTex = -1;   // подсветка полигонов материала (рисует рендерер, не сохраняется)
+    float hlAmt = 0.f;
+    bool wouldCycle(int child, int parent) const;  // прицепление child к parent создало бы цикл
 
 private:
     bool applyScene(const Json& j, std::string* err);
@@ -502,7 +508,6 @@ private:
     void stepEffects(int frame);
     void insertKeyRaw(Object& o, int frame, Vec3 t, Vec3 r, Vec3 s);
     std::string uniqueName(const std::string& base) const;
-    bool wouldCycle(int child, int parent) const;
 
     struct PhysBake {
         std::map<int, std::vector<Mat4>> mats;  // по id объекта: положение на каждом кадре first..last

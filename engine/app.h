@@ -38,12 +38,13 @@ enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render };
 void drawPrismLogo(Gfx& g, const Rect& r, float alpha);  // логотип PrismLab (app_home.cpp)
 
 struct Modal {
-    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress, NewProject } kind = None;
+    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress, NewProject, Material } kind = None;
     std::string title, buf, msg;
     std::vector<std::string> items;
     std::vector<Icon> icons;
     std::vector<unsigned> pics;  // фото к строкам списка (GL-текстуры; 0 - без фото), строка становится карточкой
     std::vector<float> picAspect;  // ширина/высота фото
+    std::vector<unsigned> swatch;  // окно материалов: цвет квадрата 0xRRGGBB, если у материала нет картинки
     std::function<void(const std::string&)> onText;
     std::function<void(int)> onPick;
     std::function<void()> onYes;
@@ -141,6 +142,11 @@ public:
     void mainMenu();
     void setPlaying(bool p) { playing_ = p; }
     bool playing() const { return playing_; }
+    void setSelBone(int n) { selBone_ = n; }
+    int selBoneNow() const { return selBone_; }
+    void setTlZoom(float z, float pan) { tlZoom_ = z; tlPan_ = pan; }
+    float tlPanNow() const { return tlPan_; }
+    int bloodPickNow() const { return bloodPick_; }
     int clipDragState() const { return clipDrag_.state; }   // 4 - ключ захвачен удержанием
     size_t keyClipboardSize() const { return tlClip_.size(); }
     void clearKeyClipboard() { tlClip_.clear(); }
@@ -259,8 +265,14 @@ private:
     ScrollState scrollMat_;
     float matHue_ = 0.f, matSat_ = 0.f, matVal_ = 0.8f;  // HSV для окна цвета
     ScrollState scrollHier_;
+    int matFlashObj_ = -1, matFlashTex_ = -1;   // подсветка полигонов выбранного материала на 0.5 с
+    double matFlashT0_ = 0;
+    // перетаскивание строки списка на другой объект (прицепление)
+    bool dndActive_ = false;
+    int dndId_ = -1, dndHoldId_ = -1, dndHover_ = -1, dndBone_ = -1, dndExpand_ = -1;
+    double dndT0_ = 0, dndHoverT0_ = 0;
     int quickSel_ = -2;                  // для чипов нижней полосы: при смене выбора ряд возвращается к началу
-    struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; int fs0 = 0, fe0 = 0; float acc = 0; };
+    struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; std::vector<ParentKey> parents; int fs0 = 0, fe0 = 0; float acc = 0; };
     ClipDrag clipDrag_;
     // перенос ключа удержанием: ключ захватывается, если палец стоит на ромбе >= 0.28 с
     int keyHoldF_ = -1;                  // кадр ромба, на котором стоит палец
@@ -302,6 +314,7 @@ private:
     void audioExportFrame(int index);
     void audioExportEnd(bool ok);                    // свойства видео у телевизора / экрана
     void poseSection(Object& o);
+    void openMaterialPicker(Object& o, const std::string& title, bool withAll, bool openGallery, std::function<void(int)> cb);  // окно выбора материала
     void materialSection(Object& o);                 // кровь на одежде и смена текстуры по ключам                     // перенос движений с видео на R6
     void pollVideoJobs(double now);                  // результаты фоновой работы Java с видео
     void applyPoseFile(int objId, const std::string& path, const std::string& label);
@@ -417,7 +430,7 @@ private:
     bool tlSelectMode_ = false, tlCtxBar_ = false;
     struct TlClipItem { int kind, node, df; TKey tk; BoneKey bk; };
     std::vector<TlClipItem> tlClip_;           // буфер обмена ключей
-    float tlZoom_ = 1.f, tlPan_ = 0.f;         // масштаб и сдвиг (в кадрах от начала)
+    float tlZoom_ = 1.f, tlPan_ = 0.f, tlPan0_ = 0.f;         // масштаб и сдвиг (в кадрах от начала)
     bool tlPinching_ = false, tlIgnore_ = false;
     float tlPinchD0_ = 1.f, tlPinchZ0_ = 1.f, tlPinchAnchor_ = 0.f;
     float tlBoxX1_ = 0, tlBoxY1_ = 0;
@@ -433,6 +446,7 @@ private:
 
     // кости
     int selBone_ = -1;
+    int bloodPick_ = -1;        // объект, на котором касанием по модели выбирают центр пятна (-1 - выключено)
     int placeFx_ = -1;          // эффект, который сейчас ставят касанием по модели (-1 - режим выключен)
     bool placeFollow_ = true;   // после установки эффект едет вместе с ближайшей костью
     int jobStart_ = 1;                               // с какого кадра ставить движения

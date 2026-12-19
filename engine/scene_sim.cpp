@@ -780,6 +780,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
     float bestT = 1e30f;
     const Object* bestO = nullptr;
     Vec3 bestN;
+    float bestU = 0.f, bestV = 0.f;
     for (auto& op : objects) {
         const Object& o = *op;
         if (o.type != ObjType::Model || !o.visibleNow || o.model < 0 || o.model >= (int)models.size() || !models[o.model].model) continue;
@@ -841,6 +842,9 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
                     Vec3 n = normalize(cross(e1, e2));
                     if (dot(n, rd) > 0.f) n = n * -1.f;  // нормаль смотрит на камеру (наружу)
                     bestN = n;
+                    const Vertex &va = md.verts[ia], &vb = md.verts[ib], &vc = md.verts[ic];   // UV точки попадания по барицентрике
+                    bestU = va.uv[0] * (1.f - u - v) + vb.uv[0] * u + vc.uv[0] * v;
+                    bestV = va.uv[1] * (1.f - u - v) + vb.uv[1] * u + vc.uv[1] * v;
                 }
             }
         }
@@ -849,6 +853,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
     out.obj = bestO->id;
     out.p = ro + rd * bestT;
     out.n = bestN;
+    out.u = bestU; out.v = bestV; out.hasUV = true;
     out.dist = bestT;
     out.node = -1;
     float bd = 1e30f;

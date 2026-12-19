@@ -1378,6 +1378,7 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
         int lastSkin = -2;
         for (int ni : m.order) {
             for (int mi : m.nodes[ni].meshes) {
+                if (o.meshHidden(mi)) continue;
                 const MeshData* mp = &m.meshes[mi];
                 if (o.clothRt && (size_t)mi < o.clothRt->meshes.size() && !o.clothRt->meshes[(size_t)mi].verts.empty()) {
                     MeshData& cm = o.clothRt->meshes[(size_t)mi];  // ткань: деформированная копия меша
@@ -1434,6 +1435,8 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                         glUniform1f(L.metal, md.metallic); glUniform1f(L.rough, md.roughness);
                         glUniform3f(L.emis, md.emissive[0], md.emissive[1], md.emissive[2]);
                     }
+                    if (sc.hlAmt > 0.f && o.id == sc.hlObj && md.texture == sc.hlTex)   // подсветка выбранного материала
+                        glUniform3f(L.emis, 1.8f * sc.hlAmt, 0.8f * sc.hlAmt, 0.05f * sc.hlAmt);
                     glUniform1f(L.nScale, md.normalScale * o.normalMul);
                     {   // кровь на одежде
                         const BloodSettings& bl = o.blood;
@@ -1978,6 +1981,7 @@ void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targ
     int lastSkin = -2;
     for (int ni : m.order)
         for (int mi : m.nodes[ni].meshes) {
+            if (o->meshHidden(mi)) continue;
             const MeshData* mp = &m.meshes[mi];
             if (o->clothRt && (size_t)mi < o->clothRt->meshes.size() && !o->clothRt->meshes[(size_t)mi].verts.empty()) {
                 MeshData& cm = o->clothRt->meshes[(size_t)mi];

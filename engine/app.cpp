@@ -466,6 +466,11 @@ void App::frame(double now) {
     dt_ = lastTime_ < 0 ? 1.f / 60 : (float)std::min(0.1, std::max(0.0, now - lastTime_));
     lastTime_ = now;
     if (toastT_ > 0) toastT_ -= dt_;
+    {   // подсветка материала держится 0.5 с и плавно гаснет
+        float k = matFlashObj_ >= 0 ? 1.f - (float)((now_ - matFlashT0_) / 0.5) : 0.f;
+        if (k <= 0.f) { matFlashObj_ = -1; k = 0.f; }
+        scene.hlObj = matFlashObj_; scene.hlTex = matFlashTex_; scene.hlAmt = k;
+    }
     pollVideoJobs(now);
 
     // события касаний: не больше одного фронта (нажатие/отпускание) за кадр
@@ -709,6 +714,24 @@ void App::alignCameraToView() {
 }
 
 void App::pickAt(float x, float y) {
+    if (bloodPick_ >= 0) {  // «Указать точку на модели»: касание по модели записывает UV точки в «Центр X / Центр Y»
+        int id = bloodPick_;
+        Vec3 ro, rd;
+        rayFromScreen(x, y, ro, rd);
+        Scene::SurfaceHit h;
+        Object* o = scene.find(id);
+        if (!o) { bloodPick_ = -1; return; }
+        if (!scene.raycastModels(ro, rd, id, h) || !h.hasUV) { toast("Тут нет модели. Коснитесь тела персонажа"); return; }
+        beginEdit();
+        o->blood.ox = clampf(h.u - std::floor(h.u), 0.f, 1.f);
+        o->blood.oy = clampf(h.v - std::floor(h.v), 0.f, 1.f);
+        editStarted_ = false;
+        bloodPick_ = -1;
+        char cb[64];
+        std::snprintf(cb, sizeof cb, "Центр пятна: %.2f / %.2f", o->blood.ox, o->blood.oy);
+        toast(cb);
+        return;
+    }
     if (placeFx_ >= 0) {  // режим «поставить эффект на модель»: касание - точка попадания
         Object* fx = scene.find(placeFx_);
         Vec3 ro, rd;
@@ -795,6 +818,7 @@ void App::gizmoGeometry(Vec3& origin, float& L, Vec3 axes[3]) const {
 }
 
 int App::gizmoHit(float x, float y) {
+    if (bloodPick_ >= 0 || placeFx_ >= 0) return -1;   // режим «коснитесь модели»: гизмо не перехватывает касание
     const Object* o = scene.find(scene.selected);
     if (!o || !o->visibleNow) return -1;
     const bool bone = boneGizmo();

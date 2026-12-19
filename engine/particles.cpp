@@ -110,16 +110,31 @@ void shade(){
     float a = ss(1.0, 0.3, d) * ss(1.0, 0.7, r) * (1.0 - t) * (1.0 - t) * 0.75 * am;
     vec3 col = type < 1.5 ? mix(vec3(0.22,0.22,0.24), vec3(0.72,0.72,0.76), n * (1.0 - t*0.3)) : mix(vec3(0.35,0.28,0.2), vec3(0.62,0.55,0.45), n);
     o = vec4(col * u_light * a, a);
-  } else if (type < 2.5) {                            // ВСПЫШКА (звезда)
+  } else if (type < 2.5) {                            // ВСПЫШКА ВЫСТРЕЛА (звезда)
     float ang = atan(p.y, p.x + 1e-4);
-    float spikes = pow(abs(cos(ang * 2.5 + seed * 6.28)), 10.0) + 0.6 * pow(abs(cos(ang * 4.0 + seed * 3.0)), 24.0);
-    float core = exp(-r * r * 7.0);
-    float ray = (1.0 - r) * (1.0 - r) * spikes * 1.6;
-    vec3 col = mix(vec3(1.0,0.55,0.15), vec3(1.0,0.95,0.8), core);
-    o = vec4(col * (core * 1.2 + ray) * (1.0 - t) * am, 0.0);
-  } else {                                            // ИСКРА (штрих)
-    float a = ss(1.0, 0.0, abs(p.x)) * ss(1.0, 0.2, abs(p.y));
-    o = vec4(mix(vec3(1.0,0.9,0.6), vec3(1.0,0.35,0.05), t) * a * (1.0 - t*0.6) * 2.0 * am, 0.0);
+    float att = pow(1.0 - t, 2.2);                    // быстрый всплеск и резкий спад
+    float pop = 1.0 + 0.8 * exp(-t * 14.0);           // первые кадры немного пережжены
+    float turb = fbm(vec2(ang * 1.7 + seed * 9.0, r * 3.0 - t * 4.0));
+    float spikes = pow(abs(cos(ang * 2.5 + seed * 6.28)), 10.0) + 0.6 * pow(abs(cos(ang * 4.0 + seed * 3.0)), 24.0)
+                 + 0.35 * pow(abs(cos(ang * 7.0 + seed * 5.0)), 40.0);
+    spikes *= 0.65 + 0.7 * turb;                      // лучи рваные, не идеально ровные
+    float core = exp(-r * r * 9.0);
+    float hot = exp(-r * r * 38.0);
+    float ray = (1.0 - r) * (1.0 - r) * spikes * 1.7;
+    float halo = exp(-r * r * 2.4) * 0.22;
+    float ring = exp(-pow((r - (0.35 + 0.6 * t)) * 7.0, 2.0)) * (1.0 - t) * 0.35;   // тонкая ударная плёнка
+    vec3 col = mix(mix(vec3(1.0,0.45,0.1), vec3(1.0,0.72,0.28), core), vec3(1.0,0.97,0.88), hot);
+    col = mix(col, vec3(1.0,0.38,0.08), ss(0.2, 1.0, t) * 0.6);                       // остывает к оранжевому
+    float fl = 0.88 + 0.12 * sin(seed * 50.0 + t * 70.0);
+    o = vec4(col * ((core * 1.1 + hot * 1.8 + ray + halo + ring) * att * pop * am * fl), 0.0);
+  } else {                                            // ИСКРА (штрих с горячей головкой)
+    float w = exp(-p.x * p.x * 9.0);                  // тонкая ось штриха
+    float tail = ss(-1.0, 0.6, p.y);                  // хвост тает, голова впереди по скорости
+    float tip = exp(-pow((p.y - 0.55) * 3.2, 2.0)) * exp(-p.x * p.x * 5.0);
+    vec3 hc = mix(vec3(1.0,0.35,0.05), vec3(1.0,0.92,0.65), ss(-0.6, 0.8, p.y));    // белая головка, оранжевый хвост
+    hc = mix(hc, vec3(0.9,0.2,0.03), t);
+    float a = w * tail * ss(1.0, 0.85, abs(p.y));
+    o = vec4((hc * a * 1.6 + vec3(1.0,0.95,0.8) * tip * 1.4 * (1.0 - t)) * (1.0 - t * 0.6) * 1.6 * am, 0.0);
   }
 }
 void main(){ shade(); o.rgb = min(o.rgb * u_outScale, vec3(24.0)); if (isnan(o.r) || isnan(o.g) || isnan(o.b) || isnan(o.a)) o = vec4(0.0); }

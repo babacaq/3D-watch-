@@ -324,9 +324,10 @@ bool Renderer::autofocusDistance(Scene& sc, const View& v, float& dist) {
 PostFx Renderer::postFromSettings(Scene& sc, const View& v, bool exportMode) {
     const RenderSettings& r = sc.render;
     PostFx fx;
-    fx.mb = (exportMode ? r.mbExport : r.mbView) && r.mbShutter > 0.001f && r.mbStrength > 0.001f;
+    const float mbSt = Scene::sampleScalarKeys(r.mbKeys, sc.frame(), r.mbStrength);   // ключи силы: на воспроизведении и в экспорте
+    fx.mb = (exportMode ? r.mbExport : r.mbView) && r.mbShutter > 0.001f && mbSt > 0.001f;
     fx.dof = exportMode ? r.dofExport : r.dofView;
-    fx.shutter = r.mbShutter; fx.mbStrength = r.mbStrength;
+    fx.shutter = r.mbShutter; fx.mbStrength = mbSt;
     fx.mbSamples = clampf((float)r.mbSamples, 6.f, 8.f);
     fx.fstop = std::max(0.7f, r.dofFStop);
     fx.focus = std::max(0.2f, r.dofFocus);
@@ -378,6 +379,7 @@ void Renderer::drawVelocity(Scene& sc, PostSet& ps, const Mat4& vp, const Mat4& 
         int lastSkin = -2;
         for (int ni : m.order) {
             for (int mi : m.nodes[ni].meshes) {
+                if (o.meshHidden(mi)) continue;
                 const MeshData* mptr = &m.meshes[mi];
                 if (o.clothRt && (size_t)mi < o.clothRt->meshes.size() && !o.clothRt->meshes[(size_t)mi].verts.empty()) {
                     MeshData& cm = o.clothRt->meshes[(size_t)mi];

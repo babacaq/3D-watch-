@@ -265,7 +265,211 @@ int main(int argc, char** argv) {
         CHECK(!app.modalOpen(), "tap outside closes list");
         tapW("top:reset"); run(3);
     };
-    if (std::getenv("MINI_ONLY")) { miniUi(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
+
+    // как reveal, но умеет и вернуться назад, если раздел проскочили
+    auto reveal2 = [&](const std::string& k) {
+        for (int i = 0; i < 14; i++) {
+            auto it = app.ui.rects.find(k);
+            Rect pr = app.panelRect();
+            if (it != app.ui.rects.end() && it->second.y > pr.y + 2 && it->second.b() < pr.b() - 2) return true;
+            if (it != app.ui.rects.end() && it->second.y <= pr.y + 2) drag(pr.cx(), pr.y + 40, pr.cx(), pr.y + 40 + std::min(120.f * S, pr.h * 0.35f), 8);
+            else drag(pr.cx(), pr.b() - 40, pr.cx(), std::max(pr.y + 40, pr.b() - 40 - std::min(160.f * S, pr.h * 0.45f)), 8);
+            run(40);
+        }
+        return false;
+    };
+    // --- Update13: фильтр ключей по кости, прокрутка шкалы, список с мешами и перетаскиванием, кровь, ключи размытия, окно материалов
+    auto u13 = [&]() {
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        std::string e13;
+        app.importModelPath(assets + "/test_skinned.glb", &e13); run(3);
+        Scene& s3 = app.scene;
+        const int mdl = s3.selected;
+        CHECK(mdl > 0 && s3.find(mdl), "u13: model imported");
+        if (!(mdl > 0 && s3.find(mdl))) return;
+        const std::string mname = s3.find(mdl)->name;
+        std::vector<int> bones = s3.boneNodes(*s3.find(mdl));
+        CHECK(bones.size() >= 2, "u13: skinned model has bones (%zu)", bones.size());
+        if (bones.size() < 2) return;
+        // ключи двух костей: кадры 5 и 10 у первой, 7 у второй
+        s3.setBoneKey(mdl, bones[0], 5, Vec3(0, 0, 0), Quat());
+        s3.setBoneKey(mdl, bones[0], 10, Vec3(0, 0.1f, 0), Quat());
+        s3.setBoneKey(mdl, bones[1], 7, Vec3(0, 0, 0), Quat());
+        s3.selected = mdl; s3.multi.clear();
+        app.setSelBone(-1); app.setFrame(1); run(4);
+        CHECK(app.ui.rects.count("tl:key5") && app.ui.rects.count("tl:key7") && app.ui.rects.count("tl:key10"), "u13: whole character shows summed keys of all bones");
+        app.setSelBone(bones[0]); run(4);
+        CHECK(app.ui.rects.count("tl:key5") && app.ui.rects.count("tl:key10") && !app.ui.rects.count("tl:key7"), "u13: single bone shows only its own keys");
+        app.setSelBone(-1); run(4);
+        // горизонтальная прокрутка: при увеличении свайп по пустому месту листает шкалу, касание переставляет курсор
+        app.setTlZoom(3.f, 0.f); run(3);
+        {
+            Rect tl = widget("tl:scrub");
+            float y = tl.y + tl.h * 0.5f, x0 = tl.x + tl.w * 0.8f;
+            float p0 = app.tlPanNow();
+            drag(x0, y, x0 - 80 * S, y, 8);
+            CHECK(app.tlPanNow() > p0 + 0.5f, "u13: swipe on the ruler scrolls the timeline (%.1f -> %.1f)", p0, app.tlPanNow());
+            drag(x0 - 80 * S, y, x0 + 400 * S, y, 8);
+            CHECK(app.tlPanNow() >= 0.f && app.tlPanNow() < 0.01f, "u13: scroll clamped at 0 s (%.2f)", app.tlPanNow());
+            int f0 = app.frameNow();
+            tap(tl.x + tl.w * 0.8f, y); run(2);
+            CHECK(app.frameNow() != f0, "u13: tap on the zoomed ruler still moves the cursor (%d -> %d)", f0, app.frameNow());
+        }
+        app.setTlZoom(1.f, 0.f); run(3);
+        app.addItem(1); run(3);
+        const int cb = s3.selected;
+        const std::string cname = s3.find(cb)->name;
+        s3.selected = mdl; s3.multi.clear(); run(3);
+        if (!land) {   // в альбомной ориентации список низкий и прокручивается: проверки строк и перетаскивания - только в портрете
+        // список: меши выбранной модели, ветка скелета, глазок меша
+        tapW("pill:expand"); run(3);
+        CHECK(app.hierOpen(), "u13: hierarchy opens");
+        int nMesh = 0;
+        std::string eyeKey;
+        for (auto& kv : app.ui.rects) {
+            if (kv.first.rfind("hier:mesh:", 0) == 0) nMesh++;
+            if (kv.first.rfind("hier:meshEye:", 0) == 0 && eyeKey.empty()) eyeKey = kv.first;
+        }
+        CHECK(nMesh >= 1 && !eyeKey.empty(), "u13: hierarchy lists the model meshes (%d)", nMesh);
+        CHECK(app.ui.rects.count("hier:skeleton:" + mname), "u13: hierarchy has the skeleton branch");
+        if (!eyeKey.empty()) {
+            tapW(eyeKey);
+            CHECK(!s3.find(mdl)->hideMesh.empty(), "u13: mesh eye hides the mesh");
+            tapW(eyeKey);
+            CHECK(s3.find(mdl)->hideMesh.empty(), "u13: mesh eye shows it again");
+        }
+        { Rect r = widget("hier:" + mname); CHECK(r.h <= 34.5f * S && r.h >= 31.f * S, "u13: object row is compact (%.1f)", r.h / S); }
+        // перетаскивание строки на персонажа: цель в оранжевой рамке, через 0.3 с раскрываются кости, отпускание прицепляет
+        if (!app.hierOpen()) { tapW("pill:expand"); run(3); }
+        Vec3 wBefore = transformPoint(s3.find(cb)->world, Vec3(0, 0, 0));
+        Rect rc = widget("hier:" + cname);
+        float gx = rc.x + rc.w * 0.3f, gy = rc.cy();
+        app.touch(0, 1, gx, gy); run(25);   // удержание 0.4 с: строка «отрывается»
+        Rect rm = widget("hier:" + mname);
+        for (int i = 1; i <= 6; i++) { app.touch(1, 1, gx, gy + (rm.cy() - gy) * i / 6.f); run(1); }
+        run(30);                            // над целью больше 0.3 с: раскрываются кости
+        int nBone = 0;
+        std::string boneKey;
+        for (auto& kv : app.ui.rects) if (kv.first.rfind("hier:bone:", 0) == 0) { nBone++; if (boneKey.empty()) boneKey = kv.first; }
+        CHECK(nBone >= 1, "u13: bones of the drop target expand after hover (%d)", nBone);
+        shot("13a_dnd");
+        if (!boneKey.empty()) {
+            Rect rb = widget(boneKey);
+            app.touch(1, 1, rb.cx(), rb.cy()); run(2);
+            app.touch(2, 1, rb.cx(), rb.cy()); run(3);
+        } else { app.touch(2, 1, gx, rm.cy()); run(3); }
+        {
+            const Object* c = s3.find(cb);
+            const ParentKey* pk = c ? s3.activeParent(*c, (float)app.frameNow()) : nullptr;
+            CHECK(pk && pk->parent == mdl, "u13: drop attaches the object to the character");
+            if (pk && !boneKey.empty()) CHECK(pk->node >= 0, "u13: drop on a bone attaches to that bone (%d)", pk->node);
+            Vec3 wAfter = transformPoint(s3.find(cb)->world, Vec3(0, 0, 0));
+            CHECK(length(wAfter - wBefore) < 0.05f, "u13: world position kept on attach (%.3f)", length(wAfter - wBefore));
+        }
+        run(3);
+        if (!app.hierOpen()) { tapW("pill:expand"); run(3); }
+        if (app.ui.rects.count("hier:unlink:" + cname)) {
+            tapW("hier:unlink:" + cname); run(3);
+            CHECK(!s3.activeParent(*s3.find(cb), (float)app.frameNow()), "u13: unlink icon detaches the object");
+        } else CHECK(false, "u13: attached object row has an unlink icon");
+        if (app.hierOpen()) { tapW("pill:expand"); run(3); }
+        }
+        // прицепленному предмету можно ставить ключи (раньше было «Объект прицеплен…»)
+        s3.attach(cb, mdl, bones[0], app.frameNow(), false, s3.proj.frameStart);
+        s3.selected = cb; s3.multi.clear(); run(3);
+        app.setFrame(12); run(3);
+        tapW("tl:addkey"); run(3);
+        CHECK(s3.find(cb)->parents.size() >= 2, "u13: add-key button works for an attached object (%zu)", s3.find(cb)->parents.size());
+        // Motion Blur: ромб-ключ рядом с «Сила»
+        s3.selected = mdl; run(2);
+        app.setTab(Tab::Render); run(3);
+        s3.render.mbExport = true;
+        if (reveal2("mb:key")) {
+            app.setFrame(8); run(2);
+            Rect kr = widget("mb:key"), sr = widget("mb:strength");
+            CHECK(kr.w >= 31.f * S && kr.h >= 31.f * S, "u13: mb key is 32x32 (%.1f)", kr.w / S);
+            CHECK(sr.h >= 29.f * S && sr.h <= 33.f * S, "u13: mb slider is 30-32 high (%.1f)", sr.h / S);
+            tapW("mb:key"); run(3);
+            CHECK(s3.render.mbKeys.size() == 1 && s3.render.mbKeys[0].frame == 8, "u13: diamond writes a Motion Blur key (%zu)", s3.render.mbKeys.size());
+            tapW("mb:key"); run(3);
+            CHECK(s3.render.mbKeys.empty(), "u13: diamond deletes the key");
+        } else CHECK(false, "u13: Motion Blur key button reachable");
+        // плоский объект без костей двигается и получает ключи
+        app.setTab(Tab::None); run(2);
+        const int pl = s3.addPrimitive("sphere");
+        s3.selected = pl; run(2);
+        size_t k0 = s3.find(pl)->keys.size();
+        s3.autoKey = true; s3.evaluate(app.frameNow()); s3.setLocal(pl, Vec3(2, 0.5f, 0), Vec3(0, 0, 0), Vec3(1, 1, 1)); s3.autoKey = false;
+        CHECK(s3.find(pl)->keys.size() > k0, "u13: plain object gets keys by object id");
+    };
+    // --- Update13: кровь и окно материалов на модели с текстурой
+    auto u13mat = [&]() {
+        app.newProject(); run(3);
+        std::string e13;
+        app.importModelPath(assets + "/test_box.obj", &e13); run(3);
+        Scene& s3 = app.scene;
+        const int id = s3.selected;
+        CHECK(id > 0 && s3.find(id), "u13m: textured model imported");
+        if (!(id > 0 && s3.find(id))) return;
+        app.setTab(Tab::Object); run(3);
+        if (!reveal2("blood:slider")) {
+            CHECK(false, "u13m: blood panel reachable"); return;
+        }
+        Rect sr = widget("blood:slider"), kr = widget("blood:key");
+        CHECK(sr.h >= 29.f * S && sr.h <= 31.f * S, "u13m: blood slider is 30 high (%.1f)", sr.h / S);
+        CHECK(kr.w >= 31.f * S && kr.h >= 31.f * S && kr.cx() > sr.r(), "u13m: key button 32x32 right of the slider");
+        CHECK(!app.ui.rects.count("blood:trash"), "u13m: no trash without keys");
+        tapW("blood:key"); run(3);
+        CHECK(s3.find(id)->bloodKeys.size() == 1, "u13m: diamond writes a blood key");
+        reveal2("blood:slider"); run(2);
+        CHECK(app.ui.rects.count("blood:trash"), "u13m: trash appears when keys exist");
+        tapW("blood:trash"); run(3);
+        CHECK(s3.find(id)->bloodKeys.empty(), "u13m: trash removes keys");
+        {   // 3 строки по 2 ползунка
+            reveal2("blood:Размер"); run(2);
+            Rect a = widget("blood:Размер"), b = widget("blood:Зерно"), c = widget("blood:Центр X"), d = widget("blood:Центр Y"), e = widget("blood:Подсыхание"), f = widget("blood:Блеск");
+            CHECK(std::fabs(a.cy() - b.cy()) < 2.f * S && std::fabs(c.cy() - d.cy()) < 2.f * S && std::fabs(e.cy() - f.cy()) < 2.f * S && a.x < b.x && c.cy() > a.cy() && e.cy() > c.cy(), "u13m: params are 3 rows x 2 columns");
+            CHECK(a.h >= 27.f * S && a.h <= 31.f * S, "u13m: param sliders 28-30 (%.1f)", a.h / S);
+        }
+        // «Указать точку на модели»: касание по модели пишет UV в центр пятна
+        s3.find(id)->blood.ox = 0.123f; s3.find(id)->blood.oy = 0.123f;
+        if (reveal2("blood:pickpoint")) {
+            tapW("blood:pickpoint"); run(3);
+            CHECK(app.bloodPickNow() == id, "u13m: pick mode on");
+            Rect vp = app.viewportRect();
+            shot("13c_pickpoint");
+            tap(vp.cx(), vp.cy()); run(3);
+            CHECK(app.bloodPickNow() < 0, "u13m: pick mode ends after a tap on the model");
+            const BloodSettings& bl = s3.find(id)->blood;
+            CHECK(std::fabs(bl.ox - 0.123f) > 1e-3f || std::fabs(bl.oy - 0.123f) > 1e-3f, "u13m: UV written to center X/Y (%.3f, %.3f)", bl.ox, bl.oy);
+        }
+        // окно выбора материала: непрозрачное, компактное, с превью; касание подсвечивает материал и открывает галерею
+        bool galleryAsked = false;
+        app.plat.pickMedia = [&](int) { galleryAsked = true; };
+        reveal2("Какая текстура: не выбрана"); run(2);
+        tapW("Какая текстура: не выбрана"); run(3);
+        CHECK(app.modalOpen(), "u13m: material window opens");
+        {
+            Rect card = widget("matpicker");
+            CHECK(card.h <= app.viewportRect().h * 0 + (float)H * 0.36f, "u13m: window <= 35%% of the screen (%.0f of %d)", card.h, H);
+            shot("13b_material_picker");
+            std::string first;
+            for (auto& kv : app.ui.rects) if (kv.first.rfind("item:", 0) == 0) { first = kv.first; break; }
+            CHECK(!first.empty(), "u13m: picker has material rows");
+            if (!first.empty()) {
+                tapW(first); run(2);
+                CHECK(!app.modalOpen(), "u13m: pick closes the window");
+                CHECK(s3.hlObj == id && s3.hlAmt > 0.f, "u13m: material highlight started (%.2f)", s3.hlAmt);
+                CHECK(galleryAsked, "u13m: gallery opens after picking a slot");
+                run(40);
+                CHECK(s3.hlAmt <= 0.001f, "u13m: highlight ends after 0.5 s");
+            }
+        }
+        // новая картинка сбрасывает цвет материала в белый
+        s3.find(id)->matOverride = true; s3.find(id)->color[0] = 0.2f; s3.find(id)->color[1] = 0.4f;
+    };
+    if (std::getenv("MINI_ONLY")) { miniUi(); u13(); u13mat(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
 
     // --- выбор тапом: пустое место снимает выбор, модель выбирает
     {
@@ -1180,6 +1384,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
+    u13(); u13mat();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

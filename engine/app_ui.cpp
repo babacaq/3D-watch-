@@ -703,7 +703,7 @@ void App::drawTimeline() {
         beginEdit();
         if (boneMode) { boneKeyNow(); toast("Ключ позы: " + boneName(selBone_)); }
         else if (scene.insertKey(sel->id, cf)) toast(isModel ? "Ключ положения всего тела (чтобы ключить кость, выберите её точкой)" : "Ключ положения");
-        else toast("Объект прицеплен: его положение задаётся относительно родителя");
+        else toast("Ключ не создан");
         editStarted_ = false;
     }
     if (ui.iconBtn(delR, Icon::Trash, false, nullptr, true) && sel) {
@@ -1708,7 +1708,7 @@ void App::panelObject(const Rect& r) {
             {   // угол обзора: ползунок меняет значение; если есть ключи - ключ на этом кадре
                 const bool keyed = !o->fovKeys.empty();
                 char lab[80];
-                std::snprintf(lab, sizeof lab, keyed ? "Угол обзора на кадре %d: %.0f°" : "Угол обзора: %.0f°", cf, o->fovNow);
+                if (keyed) std::snprintf(lab, sizeof lab, "Угол обзора на кадре %d: %.0f°", cf, o->fovNow); else std::snprintf(lab, sizeof lab, "Угол обзора: %.0f°", o->fovNow);
                 Rect sr = row(38);
                 float v = o->fovNow;
                 auto ap = [this, id, cf](float nv) {
@@ -2153,14 +2153,43 @@ void App::panelRender(const Rect& r) {
         if (ui.toggle(t2, "В экспорте (кадр PNG и видео MP4)", b)) { beginEdit(); rs.mbExport = b; editStarted_ = false; }
         if (rs.mbView || rs.mbExport) {
             sl("Выдержка", rs.mbShutter, 0.05f, 1.f, "%.2f");
-            sl("Сила", rs.mbStrength, 0.1f, 3.f, "%.2f");
+            {   // «Сила» с ромбом-ключом 32x32: ключ пишет силу на текущем кадре; 0 - эффект выключен
+                Rect line = row(34);
+                const float kb = 32 * S;
+                Rect key(line.r() - kb, line.cy() - kb * 0.5f, kb, kb);
+                Rect sr(line.x, line.cy() - 15 * S, key.x - 4 * S - line.x, 30 * S);
+                const int cfm = curFrame();
+                bool has = false;
+                for (auto& k : rs.mbKeys) if (k.frame == cfm) has = true;
+                float shown = rs.mbKeys.empty() ? rs.mbStrength : Scene::sampleScalarKeys(rs.mbKeys, (float)cfm, rs.mbStrength);
+                auto apS = [this, cfm](float nv) {
+                    beginEdit();
+                    nv = clampf(nv, 0.f, 3.f);
+                    scene.render.mbStrength = nv;
+                    if (!scene.render.mbKeys.empty()) {   // есть ключи: ползунок меняет ключ на этом кадре
+                        bool found = false;
+                        for (auto& k : scene.render.mbKeys) if (k.frame == cfm) { k.v = nv; found = true; }
+                        if (!found) { ScalarKey k; k.frame = cfm; k.v = nv; scene.render.mbKeys.push_back(k); std::sort(scene.render.mbKeys.begin(), scene.render.mbKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+                    }
+                };
+                if (ui.record) { ui.rects.emplace("mb:strength", sr); ui.rects.emplace("mb:key", key); }
+                if (slide(sr, "Сила", shown, 0.f, 3.f, "%.2f", 3.f / std::max(1.f, sr.w / S), apS)) apS(shown);
+                const Col yellow = Col::hex(0xE5B822);
+                if (ui.iconBtn(key, Icon::Key, has, has ? &yellow : nullptr, false)) {
+                    beginEdit();
+                    auto& mk = scene.render.mbKeys;
+                    if (has) mk.erase(std::remove_if(mk.begin(), mk.end(), [cfm](const ScalarKey& k) { return k.frame == cfm; }), mk.end());
+                    else { ScalarKey k; k.frame = cfm; k.v = shown; mk.push_back(k); std::sort(mk.begin(), mk.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); toast("Ключ размытия на кадре " + std::to_string(cfm)); }
+                    editStarted_ = false;
+                }
+            }
             Rect q = row(38);
             int cur = rs.mbSamples <= 6 ? 0 : (rs.mbSamples <= 7 ? 1 : 2);
             int k = ui.segmented(q, {"6 выборок", "7 выборок", "8 выборок"}, cur);
             if (k >= 0) { beginEdit(); rs.mbSamples = 6 + k; editStarted_ = false; }
         }
         Rect h = row(48);
-        ui.label(h, "Размытие по скорости каждого предмета и каждой кости скелета. Выключено - никаких лишних проходов и памяти.", 11, theme::textDim, 0);
+        ui.label(h, "Размытие по скорости каждого предмета и каждой кости скелета. Ромб рядом с «Сила» ставит ключ на текущем кадре, между ключами сила плавно меняется (0 - выключено). Выключено - никаких лишних проходов и памяти.", 11, theme::textDim, 0);
     }
     sectionLabel("Глубина резкости (DoF)");
     {
@@ -2686,6 +2715,50 @@ void App::drawModal() {
         if (dimTap) modal_ = Modal();
         return;
     }
+    if (modal_.kind == Modal::Material) {
+        // компактное непрозрачное окно: #1E1E20, рамка #3A3A3E, радиус 8, не выше 35% экрана, ряды 38 с квадратом-превью
+        int n = (int)modal_.items.size();
+        float rowH = 38 * S, gap = 2 * S, headH = 34 * S;
+        float ch = std::min(std::max(H_ * 0.35f, headH + 3 * (rowH + gap) + 8 * S), headH + n * (rowH + gap) + 8 * S);
+        float mw = std::min(W_ - 32 * S, 340 * S);
+        Rect card((W_ - mw) * 0.5f, (H_ - ch) * 0.5f, mw, ch);
+        g.rect(card, Col::hex(0x1E1E20), 8 * S);
+        g.stroke(card, Col::hex(0x3A3A3E), 8 * S, 1.f * S);
+        ui.zone(card);
+        if (ui.record) ui.rects.emplace("matpicker", card);
+        ui.label(Rect(card.x + 12 * S, card.y + 2 * S, card.w - 24 * S, headH - 2 * S), modal_.title, 14, theme::text, 0);
+        Rect view(card.x + 4 * S, card.y + headH, card.w - 8 * S, ch - headH - 4 * S);
+        float contentH = n * (rowH + gap);
+        ui.beginScroll(view, modal_.scroll, contentH);
+        int pick = -1;
+        for (int i = 0; i < n; i++) {
+            Rect rr(view.x, view.y + i * (rowH + gap) - modal_.scroll.off, view.w - 6 * S, rowH);
+            if (rr.b() < view.y || rr.y > view.b()) continue;
+            bool tap = false;
+            ui.listRow(rr, false, &tap);
+            if (ui.record) ui.rects.emplace("item:" + modal_.items[i], rr);
+            Rect pv(rr.x + 8 * S, rr.cy() - 14 * S, 28 * S, 28 * S);
+            if (i < (int)modal_.pics.size() && modal_.pics[(size_t)i]) {
+                g.rect(pv, Col::hex(0x2A2A2E), 4 * S);
+                g.image((GLuint)modal_.pics[(size_t)i], pv, 1.f);
+            } else {
+                unsigned c = i < (int)modal_.swatch.size() ? modal_.swatch[(size_t)i] : 0x8A8A90;
+                g.rect(pv, Col::hex(c), 4 * S);
+            }
+            g.stroke(pv, Col::hex(0x3A3A3E), 4 * S, 1.f * S);
+            g.text(g.fit(modal_.items[i], 14 * S, rr.r() - pv.r() - 20 * S), pv.r() + 10 * S, rr.cy() + 14 * S * 0.36f, 14 * S, theme::text);
+            if (tap) pick = i;
+        }
+        ui.endScroll();
+        if (pick >= 0) {
+            auto cb = modal_.onPick;
+            modal_ = Modal();
+            if (cb) cb(pick);
+            return;
+        }
+        if (dimTap) modal_ = Modal();
+        return;
+    }
     if (modal_.kind == Modal::Confirm || modal_.kind == Modal::Info) {
         float fs = 14 * S;
         auto lines = wrapText(g, modal_.msg, fs, cw - 32 * S);
@@ -2878,6 +2951,7 @@ void App::pollVideoJobs(double now) {
                 if (Object* o = scene.find(jobTarget_)) {
                     beginEdit();
                     o->texSlots.push_back(f[2]);
+                    if (o->matOverride) o->color[0] = o->color[1] = o->color[2] = 1.f;   // baseColorFactor = белый, иначе новая картинка окрасится старым цветом
                     toast("Текстура добавлена: " + f[3] + ". Выберите её и поставьте ключ на нужном кадре");
                 }
             }
@@ -2972,6 +3046,90 @@ void App::freePersonTex() {
 // ---------- кровь на одежде и смена текстуры ----------
 namespace eng {
 
+// Названия материалов модели. Настоящее имя из glTF берётся как есть; пустое или шаблонное («Material.001», «Player1Mtl2»)
+// заменяется частью тела по положению меша на скелетной модели: Голова, Торс, Ноги, Оружие. Дубли нумеруются.
+static std::vector<std::string> materialLabels(const Object& o, const Model& m, const std::vector<int>& texIds) {
+    auto isTemplate = [](std::string n) {
+        for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+        if (n.empty()) return true;
+        static const char* kw[] = {"material", "mtl", "default", "texture", "lambert", "standard", "untitled", "unnamed", "mat_", "mat.", "mat "};
+        for (const char* k : kw) if (n.find(k) != std::string::npos) return true;
+        bool plain = true;
+        for (char c : n) if (!std::isdigit((unsigned char)c) && c != '.' && c != '_' && c != '-' && c != ' ') plain = false;
+        return plain;
+    };
+    const bool humanoid = !m.skins.empty() && m.bmax.y - m.bmin.y > 1e-4f;
+    std::vector<std::string> out;
+    for (int tid : texIds) {
+        std::string nm;
+        const MeshData* first = nullptr;
+        int firstNode = -1;
+        for (size_t ni = 0; ni < m.nodes.size() && !first; ni++)
+            for (int mi : m.nodes[ni].meshes)
+                if (mi >= 0 && mi < (int)m.meshes.size() && m.meshes[(size_t)mi].texture == tid) { first = &m.meshes[(size_t)mi]; firstNode = (int)ni; break; }
+        if (first && !isTemplate(first->name)) nm = first->name;
+        else if (first && humanoid && !first->verts.empty()) {
+            Mat4 M;
+            if (first->skin < 0 && !first->modelSpace && o.anim && (size_t)firstNode < o.anim->world.size()) M = o.anim->world[(size_t)firstNode];
+            Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+            size_t step = std::max<size_t>(1, first->verts.size() / 1500);
+            for (size_t i = 0; i < first->verts.size(); i += step) {
+                const Vertex& v = first->verts[i];
+                Vec3 p = transformPoint(M, Vec3(v.p[0], v.p[1], v.p[2]));
+                lo = Vec3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
+                hi = Vec3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
+            }
+            Vec3 c = (lo + hi) * 0.5f, mb = m.bmin, mx = m.bmax;
+            float fy = (c.y - mb.y) / (mx.y - mb.y);
+            float vol = std::max(1e-6f, (hi.x - lo.x)) * std::max(1e-6f, (hi.y - lo.y)) * std::max(1e-6f, (hi.z - lo.z));
+            float mvol = std::max(1e-6f, (mx.x - mb.x)) * std::max(1e-6f, (mx.y - mb.y)) * std::max(1e-6f, (mx.z - mb.z));
+            bool side = std::fabs(c.x - (mb.x + mx.x) * 0.5f) > 0.22f * (mx.x - mb.x);
+            if (vol < 0.04f * mvol && side) nm = "Оружие";
+            else if (fy > 0.82f) nm = "Голова";
+            else if (fy > 0.45f) nm = "Торс";
+            else nm = "Ноги";
+        }
+        if (nm.empty()) nm = "Материал " + std::to_string(out.size() + 1);
+        out.push_back(nm);
+    }
+    for (size_t i = 0; i < out.size(); i++) {   // одинаковые имена: «Торс», «Торс 2»
+        int dup = 0;
+        for (size_t j = 0; j < i; j++) if (out[j].compare(0, out[i].size(), out[i]) == 0 && (out[j].size() == out[i].size() || out[j][out[i].size()] == ' ')) dup++;
+        if (dup) out[i] += " " + std::to_string(dup + 1);
+    }
+    return out;
+}
+
+void App::openMaterialPicker(Object& o, const std::string& title, bool withAll, bool openGallery, std::function<void(int)> cb) {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[(size_t)o.model].model) return;
+    const Model& m = *scene.models[(size_t)o.model].model;
+    std::vector<int> texIds;
+    for (const MeshData& md : m.meshes) {
+        if (md.texture < 0 || md.texture >= (int)m.textures.size()) continue;
+        if (std::find(texIds.begin(), texIds.end(), md.texture) == texIds.end()) texIds.push_back(md.texture);
+    }
+    std::vector<std::string> names = materialLabels(o, m, texIds);
+    modal_ = Modal();
+    modal_.kind = Modal::Material;
+    modal_.title = title;
+    if (withAll) { modal_.items.push_back("Вся одежда"); modal_.pics.push_back(0); modal_.swatch.push_back(0x8A8A90); }
+    for (size_t i = 0; i < texIds.size(); i++) {
+        modal_.items.push_back(names[i]);
+        modal_.pics.push_back(m.textures[(size_t)texIds[i]].id);
+        modal_.swatch.push_back(0x8A8A90);
+    }
+    const int id = o.id, off = withAll ? 1 : 0;
+    modal_.onPick = [this, id, texIds, off, openGallery, cb](int i) {
+        int tex = i - off >= 0 ? texIds[(size_t)(i - off)] : -1;
+        if (tex >= 0) { matFlashObj_ = id; matFlashTex_ = tex; matFlashT0_ = now_; }   // полигоны материала мигают 0.5 с
+        if (cb) cb(tex);
+        if (openGallery && tex >= 0) {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { jobPurpose_ = 4; jobTarget_ = id; plat.pickMedia(4); }   // галерея Android
+        }
+    };
+}
+
 void App::materialSection(Object& o) {
     const float S = ui.S;
     if (o.type != ObjType::Model || o.glass || o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[(size_t)o.model].model) return;
@@ -2982,8 +3140,8 @@ void App::materialSection(Object& o) {
         if (md.texture < 0 || md.texture >= (int)m.textures.size()) continue;
         if (std::find(texIds.begin(), texIds.end(), md.texture) != texIds.end()) continue;
         texIds.push_back(md.texture);
-        texNames.push_back((md.name.empty() ? std::string("материал") : md.name) + " (текстура " + std::to_string(md.texture) + ")");
     }
+    texNames = materialLabels(o, m, texIds);
     if (texIds.empty() || m.textures[(size_t)texIds[0]].video) return;
     const int id = o.id;
     const int cf = curFrame();
@@ -2996,15 +3154,13 @@ void App::materialSection(Object& o) {
     sectionLabel("Кровь на одежде");
     {
         const bool keyed = !o.bloodKeys.empty();
-        char lab[80];
-        std::snprintf(lab, sizeof lab, keyed ? "bloodProgress на кадре %d: %.2f" : "bloodProgress: %.2f", cf, o.bloodNow);
-        Rect sr = row(38);
-        float v = o.bloodNow;
+        bool has = false;
+        for (auto& k : o.bloodKeys) if (k.frame == cf) has = true;
         auto ap = [this, id, cf](float nv) {
             Object* ob = scene.find(id);
             if (!ob) return;
             beginEdit();
-            nv = clampf(nv, 0.f, 1.f);
+            nv = clampf(nv / 100.f, 0.f, 1.f);
             ob->blood.progress = nv;
             if (!ob->bloodKeys.empty()) {  // есть ключи: ползунок меняет ключ на этом кадре
                 bool found = false;
@@ -3013,30 +3169,31 @@ void App::materialSection(Object& o) {
             }
             scene.evalMaterialKeys((float)cf);
         };
-        if (slide(sr, lab, v, 0.f, 1.f, "", 1.f / std::max(1.f, sr.w / S), ap)) ap(v);
-        Rect kr = row(42);
-        bool has = false;
-        for (auto& k : o.bloodKeys) if (k.frame == cf) has = true;
-        if (ui.button(cell(kr, 0, 2, 4), has ? "Обновить ключ (кадр " + std::to_string(cf) + ")" : "Ключ крови (кадр " + std::to_string(cf) + ")", 1, 12.5f)) {
-            beginEdit();
-            bool found = false;
-            for (auto& k : o.bloodKeys) if (k.frame == cf) { k.v = o.bloodNow; found = true; }
-            if (!found) { ScalarKey k; k.frame = cf; k.v = o.bloodNow; o.bloodKeys.push_back(k); std::sort(o.bloodKeys.begin(), o.bloodKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
-            scene.evalMaterialKeys((float)cf);
-            toast("Ключ крови на кадре " + std::to_string(cf));
-        }
-        if (ui.button(cell(kr, 1, 2, 4), has ? "Убрать ключ здесь" : (keyed ? "Убрать все ключи" : "Нет ключей"), 0, 12.5f)) {
+        // строка: ползунок «Проявление» 0-100% (30), корзина (только если есть ключи) и ромб-ключ 32x32 справа
+        Rect line = row(34);
+        const float kb = 32 * S, gp = 4 * S;
+        Rect key(line.r() - kb, line.cy() - kb * 0.5f, kb, kb);
+        Rect trash(key.x - gp - kb, key.y, kb, kb);
+        Rect sr(line.x, line.cy() - 15 * S, (keyed ? trash.x : key.x) - gp - line.x, 30 * S);
+        float v = o.bloodNow * 100.f;
+        if (ui.record) { ui.rects.emplace("blood:slider", sr); ui.rects.emplace("blood:key", key); if (keyed) ui.rects.emplace("blood:trash", trash); }
+        if (slide(sr, "Проявление", v, 0.f, 100.f, "%.0f%%", 100.f / std::max(1.f, sr.w / S), ap)) ap(v);
+        const Col yellow = Col::hex(0xE5B822);
+        if (ui.iconBtn(key, Icon::Key, has, has ? &yellow : nullptr, false)) {
             beginEdit();
             if (has) o.bloodKeys.erase(std::remove_if(o.bloodKeys.begin(), o.bloodKeys.end(), [cf](const ScalarKey& k) { return k.frame == cf; }), o.bloodKeys.end());
-            else o.bloodKeys.clear();
+            else { ScalarKey k; k.frame = cf; k.v = o.bloodNow; o.bloodKeys.push_back(k); std::sort(o.bloodKeys.begin(), o.bloodKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); toast("Ключ крови на кадре " + std::to_string(cf)); }
+            scene.evalMaterialKeys((float)cf);
+        }
+        if (keyed && ui.iconBtn(trash, Icon::Trash, false, nullptr, false)) {   // убрать все ключи проявления
+            beginEdit();
+            o.bloodKeys.clear();
             scene.evalMaterialKeys((float)cf);
         }
         Rect tr = row(40);
         if (ui.button(tr, "Куда: " + (bl.target < 0 ? std::string("вся одежда с текстурой") : tname(bl.target)), 0, 12.5f)) {
-            std::vector<std::string> items = {"Вся одежда с текстурой"};
-            for (auto& n : texNames) items.push_back(n);
-            pickList("Куда ложится кровь", items, [this, id, texIds](int i) {
-                if (Object* ob = scene.find(id)) { beginEdit(); ob->blood.target = i <= 0 ? -1 : texIds[(size_t)i - 1]; }
+            openMaterialPicker(o, "Куда ложится кровь", true, false, [this, id](int tex) {
+                if (Object* ob = scene.find(id)) { beginEdit(); ob->blood.target = tex; }
             });
         }
         Rect mr = row(40);
@@ -3051,20 +3208,53 @@ void App::materialSection(Object& o) {
             Rect pk = row(40);
             if (ui.button(pk, "PNG-маска выбрана (сменить…)", 0, 12.5f)) pickMask();
         }
-        propF(o, "Размер пятен", [](Object& x) -> float& { return x.blood.scale; }, 0.5f, 10.f, "%.1f", 0);
-        propF(o, "Рисунок (зерно)", [](Object& x) -> float& { return x.blood.seed; }, 0.f, 20.f, "%.1f", 0);
-        propF(o, "Центр X", [](Object& x) -> float& { return x.blood.ox; }, 0.f, 1.f, "%.2f", 0);
-        propF(o, "Центр Y", [](Object& x) -> float& { return x.blood.oy; }, 0.f, 1.f, "%.2f", 0);
-        propF(o, "Засохшая", [](Object& x) -> float& { return x.blood.dry; }, 0.f, 1.f, "%.2f", 0);
-        propF(o, "Блеск", [](Object& x) -> float& { return x.blood.gloss; }, 0.f, 1.f, "%.2f", 0);
+        Rect cr = row(36);
+        if (ui.record) ui.rects.emplace("blood:pickpoint", cr);
+        if (ui.button(cr, "Указать точку на модели", bloodPick_ == id ? 1 : 0, 12.5f)) {
+            bloodPick_ = bloodPick_ == id ? -1 : id;
+            if (bloodPick_ >= 0) toast("Коснитесь тела персонажа: там будет центр пятна");
+        }
+        {   // значок-прицел слева в кнопке
+            Gfx& gg = ui.g;
+            float cx = cr.x + 18 * S, cy = cr.cy(), rr = 7 * S;
+            Col cc = theme::text;
+            for (int q = 0; q < 12; q++) {
+                float a0 = q * 0.5236f, a1 = (q + 1) * 0.5236f;
+                gg.line(cx + std::cos(a0) * rr, cy + std::sin(a0) * rr, cx + std::cos(a1) * rr, cy + std::sin(a1) * rr, 1.4f * S, cc);
+            }
+            gg.line(cx - rr - 3 * S, cy, cx + rr + 3 * S, cy, 1.4f * S, cc);
+            gg.line(cx, cy - rr - 3 * S, cx, cy + rr + 3 * S, 1.4f * S, cc);
+        }
+        // шесть параметров: 3 строки по 2 ползунка (28-30)
+        auto pair = [&](const char* l1, float BloodSettings::*f1, float lo1, float hi1, const char* fm1,
+                        const char* l2, float BloodSettings::*f2, float lo2, float hi2, const char* fm2) {
+            Rect rw = row(32);
+            auto one = [&](const Rect& cellR, const char* lab, float BloodSettings::*fp, float lo, float hi, const char* fm) {
+                Rect r(cellR.x, rw.cy() - 14 * S, cellR.w, 28 * S);
+                float val = o.blood.*fp;
+                auto apply = [this, id, fp, lo, hi](float nv) {
+                    Object* ob = scene.find(id);
+                    if (!ob) return;
+                    beginEdit();
+                    ob->blood.*fp = clampf(nv, lo, hi);
+                };
+                if (ui.record) ui.rects.emplace(std::string("blood:") + lab, r);
+                if (slide(r, lab, val, lo, hi, fm, (hi - lo) / std::max(1.f, r.w / S), apply)) apply(val);
+            };
+            one(cell(rw, 0, 2, 6), l1, f1, lo1, hi1, fm1);
+            one(cell(rw, 1, 2, 6), l2, f2, lo2, hi2, fm2);
+        };
+        pair("Размер", &BloodSettings::scale, 0.5f, 10.f, "%.1f", "Зерно", &BloodSettings::seed, 0.f, 20.f, "%.1f");
+        pair("Центр X", &BloodSettings::ox, 0.f, 1.f, "%.2f", "Центр Y", &BloodSettings::oy, 0.f, 1.f, "%.2f");
+        pair("Подсыхание", &BloodSettings::dry, 0.f, 1.f, "%.2f", "Блеск", &BloodSettings::gloss, 0.f, 1.f, "%.2f");
     }
 
     sectionLabel("Смена текстуры по ключам");
     {
         Rect tr = row(40);
         if (ui.button(tr, "Какая текстура: " + (o.swapTex < 0 ? std::string("не выбрана") : tname(o.swapTex)), 0, 12.5f)) {
-            pickList("Какая текстура меняется", texNames, [this, id, texIds](int i) {
-                if (Object* ob = scene.find(id)) { beginEdit(); ob->swapTex = texIds[(size_t)i]; }
+            openMaterialPicker(o, "Какая текстура меняется", false, true, [this, id](int tex) {
+                if (Object* ob = scene.find(id)) { beginEdit(); ob->swapTex = tex; }
             });
         }
         Rect ad = row(40);

@@ -48,6 +48,27 @@ static void decomposeTRS(const Mat4& w, Vec3& t, Vec3& r, Vec3& s) {
     r = Scene::eulerFromMat(R);
 }
 
+// Смещение предмета относительно точки прицепления в кадре f: между двумя ключами прицепления
+// к одному и тому же родителю смещение плавно переходит от первого ко второму (анимация предмета в руке).
+static Mat4 offsetAt(const Object& o, const ParentKey* pk, float f) {
+    const ParentKey* nx = nullptr;
+    for (auto& k : o.parents) if (k.frame > pk->frame && (!nx || k.frame < nx->frame)) nx = &k;
+    if (!nx || nx->parent != pk->parent || nx->node != pk->node || f <= (float)pk->frame) return pk->offset;
+    float t = clampf((f - (float)pk->frame) / (float)(nx->frame - pk->frame), 0.f, 1.f);
+    Vec3 t0, s0, t1, s1;
+    Quat q0, q1;
+    decompose(pk->offset, t0, q0, s0);
+    decompose(nx->offset, t1, q1, s1);
+    return trs(t0 + (t1 - t0) * t, slerp(q0, q1, t), s0 + (s1 - s0) * t);
+}
+
+// анимирован ли предмет на родителе: рядом есть ещё один ключ с тем же родителем
+static bool offsetAnimated(const Object& o, const ParentKey* pk) {
+    for (auto& k : o.parents)
+        if (&k != pk && k.parent == pk->parent && k.node == pk->node) return true;
+    return false;
+}
+
 static void aimObject(Object& o, Vec3 pos, Vec3 zAxis) {
     Vec3 z = normalize(zAxis), up = std::fabs(z.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
     Vec3 x = normalize(cross(up, z)), y = cross(z, x);
@@ -549,7 +570,7 @@ int Scene::duplicate(int id) {
     Object* o = new Object();
     o->id = nextId_++;
     o->type = s->type; o->visible = s->visible; o->t = s->t + Vec3(0.5f, 0, 0.5f); o->r = s->r; o->s = s->s;
-    o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
+    o->hideMesh = s->hideMesh; o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
     o->model = s->model; o->fit = s->fit; o->matOverride = s->matOverride;
     o->video = s->video;
     o->blood = s->blood; o->bloodKeys = s->bloodKeys; o->texSlots = s->texSlots; o->texKeys = s->texKeys; o->swapTex = s->swapTex;
@@ -645,13 +666,23 @@ const ParentKey* Scene::activeParent(const Object& o, float f) const {
 bool Scene::isAttached(const Object& o, float f) const { return activeParent(o, f) != nullptr; }
 
 void Scene::localTRS(const Object& o, Vec3& t, Vec3& r, Vec3& s) const {
-    if (const ParentKey* pk = activeParent(o, frame_)) { decomposeTRS(pk->offset, t, r, s); return; }
+    if (const ParentKey* pk = activeParent(o, frame_)) { decomposeTRS(offsetAt(o, pk, frame_), t, r, s); return; }
     evalLocal(o, frame_, t, r, s);
 }
 
 bool Scene::insertKey(int id, int frame) {
     Object* o = find(id);
-    if (!o || isAttached(*o, (float)frame)) return false;
+    if (!o) return false;
+    if (const ParentKey* pk = activeParent(*o, (float)frame)) {
+        // предмет в руке: ключ хранит смещение относительно кости в этом кадре
+        if (pk->frame == frame) return true;
+        ParentKey nk = *pk;
+        nk.frame = frame;
+        nk.offset = offsetAt(*o, pk, (float)frame);
+        o->parents.push_back(nk);
+        std::sort(o->parents.begin(), o->parents.end(), [](const ParentKey& a, const ParentKey& b) { return a.frame < b.frame; });
+        return true;
+    }
     Vec3 t, r, s;
     evalLocal(*o, (float)frame, t, r, s);
     if (frame == (int)std::lround(frame_)) localTRS(*o, t, r, s);
@@ -665,7 +696,17 @@ bool Scene::deleteKey(int id, int frame) {
     size_t n = o->keys.size();
     o->keys.erase(std::remove_if(o->keys.begin(), o->keys.end(), [&](const TKey& k) { return k.frame == frame; }), o->keys.end());
     size_t pn = o->parents.size();
-    o->parents.erase(std::remove_if(o->parents.begin(), o->parents.end(), [&](const ParentKey& k) { return k.frame == frame; }), o->parents.end());
+    // ключ самого прицепления не стирается обычным удалением ключа (иначе предмет молча отвалится);
+    // удаляются только ключи анимации смещения и отцепления в этом кадре
+    {
+        std::vector<ParentKey> keep;
+        for (auto& k : o->parents) {
+            bool first = k.parent >= 0;
+            if (first) for (auto& q : o->parents) if (&q != &k && q.frame < k.frame && q.parent == k.parent && q.node == k.node) first = false;
+            if (k.frame != frame || first) keep.push_back(k);
+        }
+        o->parents.swap(keep);
+    }
     bool changed = n != o->keys.size() || pn != o->parents.size();
     if (changed) evaluate(frame_);
     return changed;
@@ -676,7 +717,16 @@ void Scene::setLocal(int id, Vec3 t, Vec3 r, Vec3 s) {
     if (!o) return;
     int f = (int)std::lround(frame_);
     if (const ParentKey* pk = activeParent(*o, frame_)) {
-        for (auto& k : o->parents) if (&k == pk) k.offset = trs(t, quatEuler(r.x, r.y, r.z), s);
+        Mat4 off = trs(t, quatEuler(r.x, r.y, r.z), s);
+        if (pk->frame != f && (autoKey || offsetAnimated(*o, pk))) {
+            ParentKey nk = *pk;
+            nk.frame = f;
+            nk.offset = off;
+            o->parents.push_back(nk);
+            std::sort(o->parents.begin(), o->parents.end(), [](const ParentKey& a, const ParentKey& b) { return a.frame < b.frame; });
+        } else {
+            for (auto& k : o->parents) if (&k == pk) k.offset = off;
+        }
     } else if (!o->keys.empty() || autoKey) {
         insertKeyRaw(*o, f, t, r, s);
     } else {
@@ -836,7 +886,7 @@ Mat4 Scene::worldOf(Object& o, float f, std::vector<char>& state) {
         if (pi >= 0 && state[pi] != 1) {
             Object& p = *objects[pi];
             worldOf(p, f, state);
-            W = attachFrom(p, pk->node) * pk->offset;
+            W = attachFrom(p, pk->node) * offsetAt(o, pk, f);
             attachedNow = true;
         }
     }
@@ -1473,7 +1523,8 @@ std::string Scene::toJson() const {
     o.key("exportW"); o.num(r.exportW); o.raw(","); o.key("exportH"); o.num(r.exportH); o.raw(",");
     o.key("mbView"); o.raw(r.mbView ? "true," : "false,"); o.key("dofView"); o.raw(r.dofView ? "true," : "false,");
     o.key("mbExport"); o.raw(r.mbExport ? "true," : "false,"); o.key("dofExport"); o.raw(r.dofExport ? "true," : "false,");
-    o.key("mbShutter"); o.num(r.mbShutter); o.raw(","); o.key("mbStrength"); o.num(r.mbStrength); o.raw(","); o.key("mbSamples"); o.num(r.mbSamples); o.raw(",");
+    o.key("mbShutter"); o.num(r.mbShutter); o.raw(","); o.key("mbStrength"); o.num(r.mbStrength); o.raw(",");
+    if (!r.mbKeys.empty()) { o.key("mbKeys"); o.raw("["); for (size_t q = 0; q < r.mbKeys.size(); q++) { if (q) o.raw(","); o.raw("["); o.num(r.mbKeys[q].frame); o.raw(","); o.num(r.mbKeys[q].v); o.raw(","); o.num(r.mbKeys[q].ease); o.raw("]"); } o.raw("],"); } o.key("mbSamples"); o.num(r.mbSamples); o.raw(",");
     o.key("dofF"); o.num(r.dofFStop); o.raw(","); o.key("dofFocus"); o.num(r.dofFocus); o.raw(","); o.key("dofAuto"); o.raw(r.dofAuto ? "true," : "false,");
     o.key("dofTarget"); o.num(r.dofTarget); o.raw(","); o.key("dofBone"); o.num(r.dofBone); o.raw(","); o.key("dofSamples"); o.num(r.dofSamples); o.raw(",");
     o.key("vrShow"); o.raw(r.vrShow ? "true," : "false,"); o.key("vrPath"); o.str(r.vrPath); o.raw(","); o.key("vrLabel"); o.str(r.vrLabel); o.raw(",");
@@ -1536,6 +1587,7 @@ std::string Scene::toJson() const {
         o.raw("],");
         o.key("matOverride"); o.raw(b.matOverride ? "true," : "false,"); o.key("color"); o.arr3(b.color); o.raw(",");
         o.key("metallic"); o.num(b.metallic); o.raw(","); o.key("roughness"); o.num(b.roughness); o.raw(","); o.key("emission"); o.num(b.emission); o.raw(",");
+        if (!b.hideMesh.empty()) { o.key("hideMesh"); o.raw("["); for (size_t q = 0; q < b.hideMesh.size(); q++) { if (q) o.raw(","); o.raw(std::to_string(b.hideMesh[q])); } o.raw("],"); }
         o.key("castShadow"); o.raw(b.castShadow ? "true," : "false,"); o.key("glass"); o.raw(b.glass ? "true," : "false,"); o.key("glassAlpha"); o.num(b.glassAlpha); o.raw(","); o.key("normalMul"); o.num(b.normalMul); o.raw(","); o.key("fxTarget"); o.num(b.fxTarget); o.raw(",");
         if (!b.video.path.empty() || b.video.fx != 1 || b.video.start != 1) {
             const VideoSettings& v = b.video;
@@ -1646,6 +1698,7 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         jarr3(b["color"], o->color);
         o->metallic = (float)b["metallic"].number(0); o->roughness = (float)b["roughness"].number(0.5); o->emission = (float)b["emission"].number(0);
         o->castShadow = jbool(b["castShadow"], true);
+        for (size_t q = 0; q < b["hideMesh"].size(); q++) o->hideMesh.push_back((int)b["hideMesh"][q].number());
         o->normalMul = (float)b["normalMul"].number(1.0);
         {
             const Json& vj = b["video"];
@@ -1756,6 +1809,8 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     render.mbView = jbool(r["mbView"], d.mbView); render.dofView = jbool(r["dofView"], d.dofView);
     render.mbExport = jbool(r["mbExport"], d.mbExport); render.dofExport = jbool(r["dofExport"], d.dofExport);
     render.mbShutter = (float)r["mbShutter"].number(d.mbShutter); render.mbStrength = (float)r["mbStrength"].number(d.mbStrength);
+    render.mbKeys.clear();
+    for (size_t q = 0; q < r["mbKeys"].size(); q++) { const auto& kj = r["mbKeys"][q]; ScalarKey k; k.frame = (int)kj[(size_t)0].number(1); k.v = (float)kj[(size_t)1].number(0); k.ease = (int)kj[(size_t)2].number(1); render.mbKeys.push_back(k); }
     render.mbSamples = std::max(4, std::min(16, r["mbSamples"].integer(d.mbSamples)));
     render.dofFStop = (float)r["dofF"].number(d.dofFStop); render.dofFocus = (float)r["dofFocus"].number(d.dofFocus);
     render.dofAuto = jbool(r["dofAuto"], d.dofAuto); render.dofTarget = r["dofTarget"].integer(-1); render.dofBone = r["dofBone"].integer(-1);

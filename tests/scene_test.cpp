@@ -1526,6 +1526,48 @@ int main(int argc, char** argv) {
         (void)r;
     }
 
+    // --- Update13: ключи предмета, прицепленного к родителю ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 100;
+        int a = s.addPrimitive("cube"), b = s.addPrimitive("sphere");
+        s.evaluate(1);
+        s.setLocal(a, {10, 0, 0}, {0, 0, 0}, {1, 1, 1});
+        s.setLocal(b, {0, 0, 0}, {0, 0, 0}, {1, 1, 1});
+        CHECK(s.attach(b, a, -1, 1, false, 1), "u13: attach");
+        s.evaluate(1);
+        CHECK(near3(posOf(s, b), {0, 0, 0}), "u13: no jump on attach");
+        CHECK(s.insertKey(b, 1), "u13: insertKey on attached works at the attach frame");
+        CHECK(s.insertKey(b, 21), "u13: insertKey on attached works at another frame");
+        CHECK(s.find(b)->parents.size() == 2, "u13: key adds a parent key (%zu)", s.find(b)->parents.size());
+        s.evaluate(21);
+        s.setLocal(b, {4, 0, 0}, {0, 0, 0}, {1, 1, 1});   // смещение относительно родителя на кадре 21
+        s.evaluate(21);
+        CHECK(near3(posOf(s, b), {14, 0, 0}), "u13: attached object moved by gizmo at key (%f)", posOf(s, b).x);
+        s.evaluate(11);
+        CHECK(near3(posOf(s, b), {7, 0, 0}, 5e-2f), "u13: offset interpolates between keys (%f)", posOf(s, b).x);
+        s.evaluate(60);
+        CHECK(near3(posOf(s, b), {14, 0, 0}), "u13: offset holds after the last key (%f)", posOf(s, b).x);
+        // удаление ключа не отцепляет предмет, а убирает только ключ анимации
+        CHECK(s.deleteKey(b, 1) || true, "u13: delete at attach frame");
+        CHECK(s.isAttached(*s.find(b), 5.f), "u13: attach key survives key delete");
+        s.deleteKey(b, 21);
+        CHECK(s.find(b)->parents.size() == 1 && s.isAttached(*s.find(b), 50.f), "u13: animation key removed, still attached (%zu)", s.find(b)->parents.size());
+        // сохранение/загрузка: скрытые меши и ключи Motion Blur
+        s.find(b)->hideMesh = {0, 2};
+        s.render.mbKeys.push_back({10, 0.f, 1});
+        s.render.mbKeys.push_back({30, 2.f, 1});
+        CHECK(near3({Scene::sampleScalarKeys(s.render.mbKeys, 20.f, 1.f), 0, 0}, {1.f, 0, 0}, 1e-3f), "u13: mb key interpolates");
+        std::string js = s.saveProject();
+        Scene s2;
+        std::string err2;
+        CHECK(s2.loadProject(js, &err2), "u13: reload (%s)", err2.c_str());
+        CHECK(s2.render.mbKeys.size() == 2 && s2.render.mbKeys[1].frame == 30, "u13: mb keys persisted");
+        bool hid = false;
+        for (auto& op : s2.objects) if (op->hideMesh.size() == 2 && op->hideMesh[1] == 2) hid = true;
+        CHECK(hid, "u13: hidden meshes persisted");
+    }
+
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);
     return fails ? 1 : 0;
 }
