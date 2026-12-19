@@ -319,12 +319,35 @@ void main(){
 )";
 
 
+static const char* kMaskVS = R"(#version 300 es
+layout(location=0) in vec3 a_pos;
+layout(location=2) in vec4 a_col;
+layout(location=3) in uvec4 a_j;
+layout(location=4) in vec4 a_w;
+layout(location=5) in vec2 a_uv;
+uniform mat4 u_vp; uniform mat4 u_model; uniform mat4 u_joints[64]; uniform int u_skinned;
+uniform vec4 u_jsel[16]; uniform int u_useSel;   // u_jsel[j] = 1: кость j входит в выбранную часть тела
+out vec2 v_uv; out vec4 v_c; out float v_sel;
+void main(){
+  vec4 p = vec4(a_pos, 1.0);
+  v_sel = 1.0;
+  if (u_skinned != 0) {
+    mat4 s = a_w.x*u_joints[a_j.x] + a_w.y*u_joints[a_j.y] + a_w.z*u_joints[a_j.z] + a_w.w*u_joints[a_j.w];
+    p = s * p;
+    if (u_useSel != 0) v_sel = a_w.x*u_jsel[a_j.x>>2u][a_j.x&3u] + a_w.y*u_jsel[a_j.y>>2u][a_j.y&3u] + a_w.z*u_jsel[a_j.z>>2u][a_j.z&3u] + a_w.w*u_jsel[a_j.w>>2u][a_j.w&3u];
+  }
+  v_uv = a_uv; v_c = a_col;
+  gl_Position = u_vp * (u_model * p);
+}
+)";
 static const char* kMaskFS = R"(#version 300 es
 precision mediump float;
-in vec2 v_uv; in vec4 v_c;
+in vec2 v_uv; in vec4 v_c; in float v_sel;
+uniform highp int u_useSel;
 uniform sampler2D u_tex; uniform int u_hasTex; uniform int u_alphaMode; uniform float u_cutoff;
 out vec4 o;
 void main(){
+  if (u_useSel != 0 && v_sel < 0.5) discard;   // только полигоны выбранной кости и её потомков
   if (u_alphaMode == 1) { float a = v_c.a * (u_hasTex != 0 ? texture(u_tex, v_uv).a : 1.0); if (a < u_cutoff) discard; }
   o = vec4(1.0);
 }
@@ -786,7 +809,7 @@ bool Renderer::buildPrograms() {
     tone_ = compile(kFullVS, kToneFS, "tone");
     fxaa_ = compile(kFullVS, kFxaaFS, "fxaa");
     acc_ = compile(kFullVS, kAccFS, "acc");
-    maskP_ = compile(kDepthVS, kMaskFS, "mask");
+    maskP_ = compile(kMaskVS, kMaskFS, "mask");
     outlineP_ = compile(kFullVS, kOutlineFS, "outline");
     if (!maskP_ || !outlineP_) return false;
     if (!pbr_ || !depthP_ || !sky_ || !ssao_ || !blur_ || !down_ || !up_ || !tone_ || !fxaa_ || !acc_) return false;
@@ -808,6 +831,8 @@ bool Renderer::buildPrograms() {
     L_ = locs(pbr_);
     dL_ = locs(depthP_);
     mL_ = locs(maskP_);
+    maskJsel_ = glGetUniformLocation(maskP_, "u_jsel");
+    maskUseSel_ = glGetUniformLocation(maskP_, "u_useSel");
     return true;
 }
 
@@ -1398,6 +1423,7 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                         lastSkin = md.skin;
                     }
                 } else M = md.modelSpace ? base : base * o.anim->world[ni];
+                if ((size_t)mi < o.meshM.size()) M = o.meshM[(size_t)mi] * M;   // смещение отдельного меша (ключи / физика меша)
                 glUniformMatrix4fv(L.model, 1, GL_FALSE, M.m);
                 glUniform1i(L.skinned, skinned ? 1 : 0);
                 bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
@@ -1979,9 +2005,17 @@ void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targ
     const Model& m = *sc.models[o->model].model;
     Mat4 base = o->world * o->fit;
     int lastSkin = -2;
+    // выбрана кость: обводим только полигоны с весами этой кости и её потомков (джоинты скина -> 1.0 в u_jsel)
+    const int ob = sc.outBone >= 0 && sc.outBone < (int)m.nodes.size() ? sc.outBone : -1;
+    auto underBone = [&](int n) {
+        for (int guard = 0; n >= 0 && n < (int)m.nodes.size() && guard < 4096; guard++) { if (n == ob) return true; n = m.nodes[n].parent; }
+        return false;
+    };
+    glUniform1i(maskUseSel_, 0);
     for (int ni : m.order)
         for (int mi : m.nodes[ni].meshes) {
             if (o->meshHidden(mi)) continue;
+            if (sc.outMesh >= 0 && mi != sc.outMesh) continue;   // выбран один меш: остальные не входят в обводку
             const MeshData* mp = &m.meshes[mi];
             if (o->clothRt && (size_t)mi < o->clothRt->meshes.size() && !o->clothRt->meshes[(size_t)mi].verts.empty()) {
                 MeshData& cm = o->clothRt->meshes[(size_t)mi];
@@ -1997,8 +2031,20 @@ void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targ
                     const auto& jm = o->anim->jointMat[md.skin];
                     glUniformMatrix4fv(mL_.joints, (GLsizei)std::min<size_t>(jm.size(), kMaxJoints), GL_FALSE, jm[0].m);
                     lastSkin = md.skin;
+                    if (ob >= 0 && md.skin < (int)m.skins.size()) {
+                        float js[kMaxJoints] = {0};
+                        const auto& jn = m.skins[md.skin].joints;
+                        for (size_t j = 0; j < jn.size() && j < (size_t)kMaxJoints; j++) js[j] = underBone(jn[j]) ? 1.f : 0.f;
+                        glUniform4fv(maskJsel_, 16, js);
+                    }
                 }
-            } else M = md.modelSpace ? base : base * o->anim->world[ni];
+                glUniform1i(maskUseSel_, ob >= 0 ? 1 : 0);
+            } else {
+                M = md.modelSpace ? base : base * o->anim->world[ni];
+                glUniform1i(maskUseSel_, 0);
+                if (ob >= 0 && !underBone(ni)) continue;   // несвязанный с костью меш в обводку не входит
+            }
+            if ((size_t)mi < o->meshM.size()) M = o->meshM[(size_t)mi] * M;
             glUniformMatrix4fv(mL_.model, 1, GL_FALSE, M.m);
             glUniform1i(mL_.skinned, skinned ? 1 : 0);
             bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
@@ -2085,6 +2131,18 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
         std::memcpy(b, row.data(), row.size());
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    {   // кинополосы камеры: сплошной чёрный #000000 по пропорциям выходного кадра (PNG и MP4)
+        float bv, bh, pass;
+        if (sc.letterboxFor((float)w / (float)h, bv, bh, pass)) {
+            int top = (int)std::lround(bv * h), side = (int)std::lround(bh * w);
+            for (int y = 0; y < h; y++) {
+                uint8_t* rowp = &rgba[(size_t)y * w * 4];
+                const bool full = y < top || y >= h - top;
+                for (int x = 0; x < w; x++)
+                    if (full || x < side || x >= w - side) { rowp[x * 4] = 0; rowp[x * 4 + 1] = 0; rowp[x * 4 + 2] = 0; rowp[x * 4 + 3] = 255; }
+            }
+        }
+    }
     return true;
 }
 

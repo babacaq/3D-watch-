@@ -471,6 +471,14 @@ void App::frame(double now) {
         if (k <= 0.f) { matFlashObj_ = -1; k = 0.f; }
         scene.hlObj = matFlashObj_; scene.hlTex = matFlashTex_; scene.hlAmt = k;
     }
+    {   // выбор части тела: меш сбрасывается при смене объекта и при выборе кости; обводка берёт выбор отсюда
+        const Object* so = scene.find(scene.selected);
+        if (scene.selected != selMeshObj_) { selMeshObj_ = scene.selected; selMesh_ = -1; }
+        if (selBone_ >= 0) selMesh_ = -1;
+        if (!so || so->type != ObjType::Model || selMesh_ >= scene.modelMeshCount(*so)) selMesh_ = -1;
+        scene.outBone = (so && so->type == ObjType::Model && selBone_ >= 0) ? selBone_ : -1;
+        scene.outMesh = (selBone_ < 0) ? selMesh_ : -1;
+    }
     pollVideoJobs(now);
 
     // события касаний: не больше одного фронта (нажатие/отпускание) за кадр
@@ -774,11 +782,30 @@ void App::pickAt(float x, float y) {
         if (d < bestD) { bestD = d; best = o.id; }
     }
     int sel = best >= 0 ? best : mid;
+    if (!multiMode_ && !camView_ && best < 0) {
+        // точный выбор меша: ближайший пересечённый треугольник среди видимых мешей всех моделей
+        Scene::SurfaceHit h;
+        if (scene.raycastModels(ro, rd, -1, h) && h.mesh >= 0) {
+            const Object* ho = scene.find(h.obj);
+            int visible = 0;
+            if (ho) for (int mi = 0; mi < scene.modelMeshCount(*ho); mi++) if (!ho->meshHidden(mi)) visible++;
+            if (ho && visible > 1) {
+                if (h.obj == scene.selected && selMesh_ == h.mesh && selBone_ < 0) selMesh_ = -1;   // повторное касание снимает выбор меша
+                else selMesh_ = h.mesh;
+                selMeshObj_ = h.obj;
+                selBone_ = -1;
+                scene.selected = h.obj;
+                scene.multi.clear();
+                return;
+            }
+        }
+    }
     if (multiMode_) {   // режим «несколько»: касание по объекту добавляет или убирает его; по пустому месту выделение не трогаем
         if (sel >= 0) toggleSelect(sel);
         return;
     }
     if (sel != scene.selected) selBone_ = -1;
+    selMesh_ = -1;
     scene.selected = sel;
     scene.multi.clear();
     if (sel >= 0 && tab_ == Tab::None) {}
@@ -786,6 +813,14 @@ void App::pickAt(float x, float y) {
 
 // ---------------- гизмо ----------------
 // Гизмо работает на кости, если выбрана кость (иначе двигалось бы всё тело).
+// Гизмо меша: выбран меш (не кость) модели с несколькими мешами.
+bool App::meshGizmo() const {
+    if (camView_ || selBone_ >= 0 || selMesh_ < 0) return false;
+    const Object* o = scene.find(scene.selected);
+    if (!o || o->type != ObjType::Model || !o->anim || !o->visibleNow || selMesh_ >= scene.modelMeshCount(*o)) return false;
+    Vec3 p;
+    return scene.meshPivot(*o, selMesh_, p);
+}
 bool App::boneGizmo() const {
     if (camView_ || selBone_ < 0) return false;
     if (!(showBones_ || tab_ == Tab::Bones)) return false;
@@ -800,9 +835,15 @@ int App::gizmoEff() const { return boneGizmo() ? (gizmoMode_ == 0 ? 0 : 1) : giz
 void App::gizmoGeometry(Vec3& origin, float& L, Vec3 axes[3]) const {
     const Object* o = scene.find(scene.selected);
     const bool bone = boneGizmo();
+    const bool meshG = meshGizmo();
     if (bone) scene.boneWorldPos(*o, selBone_, origin);
+    else if (meshG) {
+        Vec3 pw;
+        scene.meshPivot(*o, selMesh_, pw);
+        origin = (size_t)selMesh_ < o->meshM.size() ? transformPoint(o->meshM[(size_t)selMesh_], pw) : pw;   // центр меша вместе со смещением
+    }
     else origin = transformPoint(o->world, {0, 0, 0});
-    if (!bone && gizmoMode_ == 2) {
+    if (!bone && !meshG && gizmoMode_ == 2) {
         axes[0] = normalize(Vec3(o->world.m[0], o->world.m[1], o->world.m[2]));
         axes[1] = normalize(Vec3(o->world.m[4], o->world.m[5], o->world.m[6]));
         axes[2] = normalize(Vec3(o->world.m[8], o->world.m[9], o->world.m[10]));
@@ -884,6 +925,17 @@ int App::gizmoHit(float x, float y) {
     if (hitId < 0) return -1;
     // начало перетаскивания
     gW0_ = o->world;
+    if (meshGizmo()) {
+        gW0_ = Mat4();   // у меша дельта считается от единичной матрицы и складывается с позой меша
+        gMeshPose0_ = Scene::meshPoseAt(scene.meshXfOf(*o, selMesh_), (float)curFrame());
+        if (const MeshXf* mx = scene.meshXfOf(*o, selMesh_))
+            if (mx->bakedFrom > 0 && curFrame() >= mx->bakedFrom) {   // кадр запечённой физики: стартуем от текущего положения меша
+                Vec3 pw;
+                scene.meshPivot(*o, selMesh_, pw);
+                gMeshPose0_ = TKey();
+                if ((size_t)selMesh_ < o->meshM.size()) { gMeshPose0_.t = transformPoint(o->meshM[(size_t)selMesh_], pw) - pw; gMeshPose0_.r = Scene::eulerFromMat(o->meshM[(size_t)selMesh_]); }
+            }
+    }
     gO0_ = O;
     if (bone) {
         gBoneT0_ = Vec3(); gBoneD0_ = Quat();
@@ -947,8 +999,9 @@ void App::gizmoDrag(float x, float y) {
     Vec3 O = gO0_;
     Mat4 W;
     const bool bone = boneGizmo();
+    const bool meshG = meshGizmo();
     const int gm = gizmoEff();
-    Vec3 boneMove;
+    Vec3 boneMove, meshSc(1, 1, 1);
     Quat boneRot;
     if (gm == 0) {
         Vec3 delta;
@@ -1009,6 +1062,7 @@ void App::gizmoDrag(float x, float y) {
         float sx = 1, sy = 1, sz = 1;
         if (gizmoActive_ == 0) sx = f; else if (gizmoActive_ == 1) sy = f; else if (gizmoActive_ == 2) sz = f; else sx = sy = sz = f;
         S.m[0] = sx; S.m[5] = sy; S.m[10] = sz;
+        meshSc = Vec3(sx, sy, sz);
         W = gW0_ * S;
     }
     if (bone) {
@@ -1017,9 +1071,26 @@ void App::gizmoDrag(float x, float y) {
         if (scene.boneFromWorld(*o, selBone_, boneRot, boneMove, gBoneT0_, gBoneD0_, t, d)) writeBonePose(scene, *o, selBone_, curFrame(), t, d);
         return;
     }
+    if (meshG) {   // меш: дельта жеста складывается с позой меша и пишется ключом на текущем кадре
+        TKey k = gMeshPose0_;
+        if (gm == 0) k.t = k.t + boneMove;
+        else if (gm == 1) k.r = Scene::eulerFromMat(fromQuat(boneRot * quatEuler(k.r.x, k.r.y, k.r.z)));
+        else k.s = Vec3(k.s.x * meshSc.x, k.s.y * meshSc.y, k.s.z * meshSc.z);
+        scene.setMeshPose(o->id, selMesh_, curFrame(), k);
+        return;
+    }
     scene.setWorld(o->id, W);
     if (!scene.multi.empty() && (gm != 2 || gizmoActive_ >= 3)) applyGroupDelta(o->id, W, gW0_);
     scene.resetEffects();
+}
+
+void App::meshKeyNow() {
+    Object* o = scene.find(scene.selected);
+    if (!o || selMesh_ < 0) return;
+    const MeshXf* mx = scene.meshXfOf(*o, selMesh_);
+    if (mx && mx->bakedFrom > 0 && curFrame() >= mx->bakedFrom) { toast("Здесь играет запечённая физика меша. Уберите запекание в «Физика»"); return; }
+    scene.setMeshPose(o->id, selMesh_, curFrame(), Scene::meshPoseAt(mx, (float)curFrame()));
+    toast("Ключ меша: " + meshLabelOf(*o, selMesh_));
 }
 
 void App::drawGizmo() {
@@ -1143,10 +1214,83 @@ void App::drawGizmo() {
     }
 }
 
+// ---------------- видео-референс поверх сцены ----------------
+bool App::videoQuad(float& cx, float& cy, float& hw, float& hh) const {
+    const RenderSettings& rs = scene.render;
+    if (!rs.vrShow || rs.vrPath.empty() || rs.vrMode == 0) return false;
+    float av = renderer.videoRefAspect();
+    if (av <= 0.f || viewRect_.w < 8 || viewRect_.h < 8) return false;
+    if (rs.vrRot90 & 1) av = 1.f / av;
+    float W = viewRect_.w, H = viewRect_.h, ad = W / H, sx = 1.f, sy = 1.f;
+    if ((av > ad) == rs.vrFit) sy = ad / av; else sx = av / ad;
+    cx = viewRect_.x + (0.5f + rs.vrOffX) * W;
+    cy = viewRect_.y + (0.5f + rs.vrOffY) * H;
+    hw = sx * W * rs.vrScale * 0.5f; hh = sy * H * rs.vrScale * 0.5f;
+    return true;
+}
+bool App::videoHit(float x, float y) const {
+    float cx, cy, hw, hh;
+    if (!videoQuad(cx, cy, hw, hh)) return false;
+    float a = scene.render.vrRot, c = std::cos(a), s = std::sin(a);
+    float dx = x - cx, dy = y - cy;
+    float lx = c * dx + s * dy, ly = -s * dx + c * dy;   // обратный поворот
+    return std::fabs(lx) <= hw && std::fabs(ly) <= hh && viewRect_.has(x, y);
+}
+Rect App::videoLockRect() const {
+    float cx, cy, hw, hh;
+    if (!videoQuad(cx, cy, hw, hh)) return Rect();
+    float a = scene.render.vrRot, c = std::cos(a), s = std::sin(a);
+    float px = cx + c * hw - s * (-hh), py = cy + s * hw + c * (-hh);   // правый верхний угол рамки (с учётом поворота)
+    float b = 28 * ui.S;
+    float x = clampf(px - b - 2 * ui.S, viewRect_.x + 4 * ui.S, viewRect_.r() - b - 4 * ui.S);
+    float y = clampf(py + 2 * ui.S, viewRect_.y + 4 * ui.S, viewRect_.b() - b - 4 * ui.S);
+    return Rect(x, y, b, b);
+}
+void App::drawVideoLock() {
+    float cx, cy, hw, hh;
+    if (!videoQuad(cx, cy, hw, hh)) return;
+    Rect r = videoLockRect();
+    bool lk = scene.render.vrLocked;
+    ui.g.rect(r, lk ? theme::accent.alpha(0.85f) : theme::overlay, 8 * ui.S);
+    ui.g.stroke(r, lk ? theme::accent : theme::line, 8 * ui.S, 1.f * ui.S);
+    ui.g.icon(Icon::Lock, r.inset(4 * ui.S, 4 * ui.S), lk ? Col(1, 1, 1, 1) : theme::textDim);
+    if (ui.record) ui.rects["vr:lock"] = r;
+}
+
+void App::drawLetterbox() {
+    if (!camView_ || viewRect_.w < 8 || viewRect_.h < 8) return;
+    float bv, bh, pass;
+    if (!scene.letterboxFor(viewRect_.w / viewRect_.h, bv, bh, pass)) return;
+    Col c(0, 0, 0, pass);   // паспарту: 50..100% затемнения краёв во вьюпорте; в экспорте полосы всегда сплошные
+    float tv = bv * viewRect_.h, th = bh * viewRect_.w;
+    if (tv > 0.5f) {
+        ui.g.rect(Rect(viewRect_.x, viewRect_.y, viewRect_.w, tv), c, 0);
+        ui.g.rect(Rect(viewRect_.x, viewRect_.b() - tv, viewRect_.w, tv), c, 0);
+    }
+    if (th > 0.5f) {
+        ui.g.rect(Rect(viewRect_.x, viewRect_.y, th, viewRect_.h), c, 0);
+        ui.g.rect(Rect(viewRect_.r() - th, viewRect_.y, th, viewRect_.h), c, 0);
+    }
+    if (ui.record) ui.rects["lb:bars"] = Rect(viewRect_.x, viewRect_.y, std::max(th, 1.f), std::max(tv, 1.f));
+}
+
 void App::viewportGestures() {
+    drawLetterbox();
     const Ptr* second = nullptr;
     for (auto& p : ptrs_) if (p.id != primaryId_) { second = &p; break; }
-    if (ui.pressedNow() && ui.candidate() == vpId_ && rVP_.has(ui.downX(), ui.downY())) {
+    {   // замок на рамке видео: свой тап, не отдаёт касание ни сцене, ни орбите
+        float cx, cy, hw, hh;
+        if (videoQuad(cx, cy, hw, hh)) {
+            Rect lr = videoLockRect();
+            if (ui.pressedNow() && ui.candidate() == vpId_ && lr.has(ui.downX(), ui.downY())) { vidLockPress_ = true; ui.claimPointer(); }
+            if (vidLockPress_ && ui.releasedNow()) {
+                if (lr.has(ui.px(), ui.py())) { beginEdit(); scene.render.vrLocked = !scene.render.vrLocked; editStarted_ = false; toast(scene.render.vrLocked ? "Видео зафиксировано" : "Видео можно двигать"); }
+                vidLockPress_ = false;
+            }
+            if (!ui.pointerDown() && !ui.releasedNow()) vidLockPress_ = false;
+        } else vidLockPress_ = false;
+    }
+    if (ui.pressedNow() && ui.candidate() == vpId_ && rVP_.has(ui.downX(), ui.downY()) && !vidLockPress_) {
         // Гизмо кости/объекта имеет приоритет. Если гизмо не задето, а палец у выбранной кости в режиме поворота —
         // вращаем кость «трекболом».
         oVelX_ = oVelY_ = 0.f;  // новое касание гасит инерцию вида
@@ -1157,12 +1301,43 @@ void App::viewportGestures() {
             float bx, by;
             if (boneScreenPos(*so, selBone_, bx, by) && std::hypot(bx - ui.downX(), by - ui.downY()) < ui.dp(34)) boneGrab = true;
         }
-        if (boneGrab) { gest_ = Gest::Bone; ui.claimPointer(); }
+        const bool vidGrab = h < 0 && !boneGrab && !scene.render.vrLocked && videoHit(ui.downX(), ui.downY());
+        if (vidGrab) { gest_ = Gest::Video; vidTwo_ = false; vidLastX_ = ui.downX(); vidLastY_ = ui.downY(); ui.claimPointer(); }
+        else if (boneGrab) { gest_ = Gest::Bone; ui.claimPointer(); }
         else if (h == 4) { gest_ = Gest::Armed; gizmoActive_ = 4; gTrackPending_ = true; }  // тап выберет, сдвиг повернёт
         else if (h >= 0) { gest_ = Gest::Gizmo; gizmoActive_ = h; ui.claimPointer(); gTrackPending_ = false; }
         else { gest_ = Gest::Armed; gTrackPending_ = false; }
     }
-    if (gest_ == Gest::Bone) {
+    if (gest_ == Gest::Video) {
+        // один палец двигает видео, два - масштаб и поворот; камера сцены в это время не вращается
+        RenderSettings& rs = scene.render;
+        const float W = std::max(1.f, viewRect_.w), H = std::max(1.f, viewRect_.h);
+        if (ui.pointerDown()) {
+            if (second) {
+                float dx = second->x - ui.px(), dy = second->y - ui.py();
+                float d = std::max(12.f, std::hypot(dx, dy)), ang = std::atan2(dy, dx);
+                float mx = (ui.px() + second->x) * 0.5f, my = (ui.py() + second->y) * 0.5f;
+                if (!vidTwo_) { vidTwo_ = true; vidPrevD_ = d; vidPrevAng_ = ang; vidLastMx_ = mx; vidLastMy_ = my; }
+                else {
+                    beginEdit();
+                    rs.vrScale = clampf(rs.vrScale * d / std::max(12.f, vidPrevD_), 0.05f, 20.f);
+                    float da = ang - vidPrevAng_;
+                    while (da > kPi) da -= 2 * kPi;
+                    while (da < -kPi) da += 2 * kPi;
+                    rs.vrRot += da;
+                    rs.vrOffX += (mx - vidLastMx_) / W; rs.vrOffY += (my - vidLastMy_) / H;
+                    vidPrevD_ = d; vidPrevAng_ = ang; vidLastMx_ = mx; vidLastMy_ = my;
+                }
+                vidLastX_ = ui.px(); vidLastY_ = ui.py();
+            } else {
+                vidTwo_ = false;
+                float dx = ui.px() - vidLastX_, dy = ui.py() - vidLastY_;
+                if (ui.moved() && (dx != 0.f || dy != 0.f)) { beginEdit(); rs.vrOffX += dx / W; rs.vrOffY += dy / H; }
+                vidLastX_ = ui.px(); vidLastY_ = ui.py();
+            }
+            ui.claimPointer();
+        }
+    } else if (gest_ == Gest::Bone) {
         if (ui.pointerDown() && ui.moved()) { ui.claimPointer(); boneDrag(ui.dragDx(), ui.dragDy()); }
     } else if (gest_ == Gest::Gizmo) {
         if (ui.pointerDown()) gizmoDrag(ui.px(), ui.py());
@@ -1221,6 +1396,7 @@ void App::viewportGestures() {
     }
     if (!ui.pointerDown() && !ui.releasedNow()) { gest_ = Gest::None; gizmoActive_ = -1; gOthersInit_ = false; }
     if (!ui.blocked) drawGizmo();
+    if (!ui.blocked) drawVideoLock();
 }
 
 // ============================================================ экспорт

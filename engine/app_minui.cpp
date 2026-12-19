@@ -11,6 +11,16 @@ namespace eng {
 
 Icon typeIcon(const Object& o);
 
+// имя меша: своё, иначе имя узла, иначе «Меш N»
+std::string App::meshLabelOf(const Object& o, int mi) const {
+    if (o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[o.model].model) return "Меш " + std::to_string(mi + 1);
+    const Model& mm = *scene.models[o.model].model;
+    if (mi < 0 || mi >= (int)mm.meshes.size()) return "Меш " + std::to_string(mi + 1);
+    if (!mm.meshes[(size_t)mi].name.empty()) return mm.meshes[(size_t)mi].name;
+    for (auto& nd : mm.nodes) for (int q : nd.meshes) if (q == mi && !nd.name.empty()) return nd.name;
+    return "Меш " + std::to_string(mi + 1);
+}
+
 // ============================================================ пилюля объекта, список сцены, сетка «+»
 void App::drawObjectPill() {
     Gfx& g = ui.g;
@@ -36,6 +46,11 @@ void App::drawObjectPill() {
         Rect eye(pill.r() - 38 * S, pill.y + 2 * S, 36 * S, ph - 4 * S);
         Rect body(pill.x, pill.y, pill.w - (sel ? 38 * S : 0.f), ph);
         std::string nm = sel ? sel->name : (scene.objects.empty() ? "Сцена пуста" : "Объект не выбран");
+        if (sel && sel->type == ObjType::Model && sel->model >= 0 && sel->model < (int)scene.models.size() && scene.models[sel->model].model) {   // выбрана часть тела: её имя в пилюле
+            const Model& pm = *scene.models[sel->model].model;
+            if (selBone_ >= 0 && selBone_ < (int)pm.nodes.size()) nm = sel->name + " › " + (pm.nodes[(size_t)selBone_].name.empty() ? "кость " + std::to_string(selBone_) : pm.nodes[(size_t)selBone_].name);
+            else if (selMesh_ >= 0 && selMesh_ < (int)pm.meshes.size()) nm = sel->name + " › " + meshLabelOf(*sel, selMesh_);
+        }
         float tx = body.x + 12 * S;
         if (sel) { g.icon(typeIcon(*sel), Rect(body.x + 8 * S, body.cy() - 11 * S, 22 * S, 22 * S), theme::text); tx = body.x + 38 * S; }
         float fs = 14 * S;
@@ -108,7 +123,7 @@ void App::drawObjectPill() {
         if (ui.record) ui.rects.emplace("hier", hp);
         Rect view(hp.x + 4 * S, hp.y + 6 * S, hp.w - 8 * S, listH);
         ui.beginScroll(view, scrollHier_, contentH);
-        int pickId = -1;
+        int pickId = -1, pickMeshIdx = -1;
         std::vector<Rect> rowR(rows.size());
         auto meshLabel = [&](const Object& o, int mi) {
             const Model& mm = *scene.models[o.model].model;
@@ -180,7 +195,7 @@ void App::drawObjectPill() {
                     auto& hm = o.hideMesh;
                     if (hidden) hm.erase(std::remove(hm.begin(), hm.end(), rows[i].idx), hm.end()); else hm.push_back(rows[i].idx);
                 }
-                if (tap) pickId = o.id;
+                if (tap) { pickId = o.id; pickMeshIdx = rows[i].idx; }
             } else if (kind == 2) {
                 Rect body(rr.x, rr.y, rr.w, rr.h);
                 bool tap = false;
@@ -240,7 +255,13 @@ void App::drawObjectPill() {
                 dndActive_ = false; dndId_ = -1; dndHover_ = -1; dndBone_ = -1; dndExpand_ = -1; dndHoldId_ = -1;
             }
         }
-        if (pickId >= 0) { if (multiMode_) toggleSelect(pickId); else { scene.selected = pickId; scene.multi.clear(); } }
+        if (pickId >= 0) {
+            if (multiMode_) toggleSelect(pickId);
+            else {
+                scene.selected = pickId; scene.multi.clear();
+                selMeshObj_ = pickId; selMesh_ = pickMeshIdx; if (pickMeshIdx >= 0) selBone_ = -1;   // строка меша выбирает именно меш
+            }
+        }
         Rect ab(hp.x + 8 * S, hp.b() - addH - 4 * S, hp.w - 16 * S, addH);
         if (ui.button(ab, "+ Добавить объект", 0, 13.5f)) { objPanelOpen_ = false; addGridOpen_ = true; }
         if (ui.pressedNow() && !hp.has(ui.px(), ui.py()) && !pill.has(ui.px(), ui.py()) && !arrow.has(ui.px(), ui.py()) && !plus.has(ui.px(), ui.py())) objPanelOpen_ = false;
@@ -288,11 +309,19 @@ void App::drawTlCollapse() {
 namespace {
 // кадры ключей объекта: положение тела и позы костей
 // bone >= 0: только ключи этой кости; -1: сумма ключей тела и всех костей (один ромб на кадр)
-std::vector<int> keyFrames(const Object& o, int bone = -1) {
+// mesh >= 0: только ключи этого меша (движение меша)
+std::vector<int> keyFrames(const Object& o, int bone = -1, int mesh = -1) {
     std::vector<int> f;
+    if (mesh >= 0) {
+        for (auto& x : o.meshXf) if (x.mesh == mesh) for (auto& k : x.keys) f.push_back(k.frame);
+        std::sort(f.begin(), f.end());
+        f.erase(std::unique(f.begin(), f.end()), f.end());
+        return f;
+    }
     if (bone < 0) for (auto& k : o.keys) f.push_back(k.frame);
     for (auto& tr : o.boneTracks) if (bone < 0 || tr.node == bone) for (auto& k : tr.keys) f.push_back(k.frame);
     if (bone < 0) for (auto& k : o.parents) if (k.parent >= 0) f.push_back(k.frame);   // ключи предмета на кости
+    if (bone < 0) for (auto& x : o.meshXf) for (auto& k : x.keys) f.push_back(k.frame);   // движение мешей
     std::sort(f.begin(), f.end());
     f.erase(std::unique(f.begin(), f.end()), f.end());
     return f;
@@ -320,7 +349,14 @@ void remapKeys(std::vector<K>& dst, const std::vector<K>& src, const std::functi
 
 // bone >= 0: сдвигается только дорожка этой кости, остальное остаётся как было
 void remapObject(Object& o, const std::vector<TKey>& keys0, const std::vector<BoneTrack>& tr0, const std::function<int(int)>& m, int bone = -1,
-                 const std::vector<ParentKey>* par0 = nullptr) {
+                 const std::vector<ParentKey>* par0 = nullptr, const std::vector<MeshXf>* mx0 = nullptr) {
+    if (mx0 && bone < 0) {
+        o.meshXf = *mx0;
+        for (size_t i = 0; i < o.meshXf.size(); i++) {
+            remapKeys(o.meshXf[i].keys, (*mx0)[i].keys, m);
+            if ((*mx0)[i].bakedFrom > 0) o.meshXf[i].bakedFrom = m((*mx0)[i].bakedFrom);
+        }
+    }
     if (bone < 0) remapKeys(o.keys, keys0, m); else o.keys = keys0;
     if (par0 && bone < 0) remapKeys(o.parents, *par0, m);
     o.boneTracks = tr0;
@@ -328,7 +364,7 @@ void remapObject(Object& o, const std::vector<TKey>& keys0, const std::vector<Bo
         if (bone < 0 || o.boneTracks[i].node == bone) remapKeys(o.boneTracks[i].keys, tr0[i].keys, m);
 }
 
-void moveKeyFrame(Object& o, int from, int to, int bone = -1) {
+void moveKeyFrame(Object& o, int from, int to, int bone = -1, int mesh = -1) {
     if (from == to) return;
     auto mv = [&](auto& v) {
         bool has = false;
@@ -338,7 +374,8 @@ void moveKeyFrame(Object& o, int from, int to, int bone = -1) {
         for (auto& k : v) if (k.frame == from) k.frame = to;
         std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.frame < b.frame; });
     };
-    if (bone < 0) { mv(o.keys); mv(o.parents); }
+    if (mesh >= 0) { for (auto& x : o.meshXf) if (x.mesh == mesh) mv(x.keys); return; }
+    if (bone < 0) { mv(o.keys); mv(o.parents); for (auto& x : o.meshXf) mv(x.keys); }
     for (auto& tr : o.boneTracks) if (bone < 0 || tr.node == bone) mv(tr.keys);
 }
 
@@ -366,6 +403,7 @@ void App::drawMiniTimeline() {
     Object* sel = scene.find(scene.selected);
     const bool isModel = sel && sel->type == ObjType::Model && sel->anim;
     const bool boneMode = isModel && selBone_ >= 0;
+    const bool meshMode = isModel && !boneMode && selMesh_ >= 0 && selMesh_ < scene.modelMeshCount(*sel);   // выбран один меш
     if ((sel ? sel->id : -1) != clipSel_) { if (!sel || clipSel_ != sel->id) clipSel_ = -1; }
 
     // ---- полоса действий: отмена/повтор слева, пуск по центру, ключ справа ----
@@ -388,6 +426,7 @@ void App::drawMiniTimeline() {
     if (ui.iconBtn(ak, Icon::KeyAdd, false, nullptr, false) && sel) {
         beginEdit();
         if (boneMode) { boneKeyNow(); toast("Ключ позы"); }
+        else if (meshMode) meshKeyNow();
         else if (scene.insertKey(sel->id, cf)) toast("Ключ положения");
         else toast("Ключ не создан");
         editStarted_ = false;
@@ -449,7 +488,13 @@ void App::drawMiniTimeline() {
     if (sel) {
         g.icon(Icon::Pencil, Rect(nameR.x + 6 * S, nameR.cy() - 9 * S, 18 * S, 18 * S), Col::hex(0x9E9E9E));
         float fs = 12.f * S;
-        g.text(g.fit(sel->name, fs, nameR.w - 34 * S), nameR.x + 28 * S, nameR.cy() + fs * 0.36f, fs, Col::hex(0xE0E0E0));
+        // слева - имя выбранной части (кость или меш); сам блок клипа от выбора не зависит
+        std::string partNm = sel->name;
+        if (boneMode && sel->model >= 0 && sel->model < (int)scene.models.size() && scene.models[sel->model].model) {
+            const Model& pm = *scene.models[sel->model].model;
+            if (selBone_ < (int)pm.nodes.size() && !pm.nodes[(size_t)selBone_].name.empty()) partNm = pm.nodes[(size_t)selBone_].name; else partNm = "кость " + std::to_string(selBone_);
+        } else if (meshMode) partNm = meshLabelOf(*sel, selMesh_);
+        g.text(g.fit(partNm, fs, nameR.w - 34 * S), nameR.x + 28 * S, nameR.cy() + fs * 0.36f, fs, Col::hex(0xE0E0E0));
         if (ui.record) ui.rects.emplace("tl:name", nameR);
         if (ui.button(nameR, "", 3, 12)) goTo(Tab::Anim);
     }
@@ -506,7 +551,10 @@ void App::drawMiniTimeline() {
     // ---- блок анимации ----
     int ks = 0, ke = 0;
     const int kb = boneMode ? selBone_ : -1;   // выбрана одна кость: только её ключи
-    bool has = sel && clipSpan(*sel, ks, ke, kb);
+    const int km = meshMode ? selMesh_ : -1;   // выбран один меш: только его ключи
+    // блок клипа ОДИН на весь персонаж/сцену: границы считаются по всем ключам корня и не зависят от выбранной кости.
+    // Выбранная кость/меш влияет только на фильтр ромбов ключей и на перенос одиночного ключа.
+    bool has = sel && clipSpan(*sel, ks, ke, -1);
     float by0 = trackY + 6 * S, bh = trackH - 12 * S;
     bool selected = sel && clipSel_ == sel->id;
     if (sel && has) {
@@ -515,7 +563,8 @@ void App::drawMiniTimeline() {
         float minW = 12 * S;
         if (x1 - x0 < minW) x1 = x0 + minW;
         Rect blk(x0, by0, x1 - x0, bh);
-        std::vector<int> kf = fxObj ? std::vector<int>() : keyFrames(*sel, kb);
+        if (ui.record) ui.rects["tl:block"] = blk;
+        std::vector<int> kf = fxObj ? std::vector<int>() : keyFrames(*sel, kb, km);
         // блок: тёмно-синий #1D4E7A, белая рамка 1.5, скругление 6, без надписей
         g.pushClip(Rect(areaX, trackY, areaR - areaX, trackH));
         if (selected) g.stroke(blk.inset(-3 * S, -3 * S), Col(1, 1, 1, 0.30f), 9 * S, 1.4f * S);
@@ -541,7 +590,7 @@ void App::drawMiniTimeline() {
             float xx = fx((float)f);
             if (xx < areaX || xx > areaR) continue;
             bool grabbed = clipDrag_.state == 4 && clipDrag_.objId == sel->id && f == clipDrag_.fe0;
-            bool picked = kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f);
+            bool picked = km >= 0 ? false : kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f);
             if (grabbed) {
                 diamond(xx, blk.cy(), 11.f * S, Col(1, 1, 1, 1));
                 diamond(xx, blk.cy(), 9.f * S, Col::hex(0xE87D0D));
@@ -612,7 +661,7 @@ void App::drawMiniTimeline() {
                 clipDrag_.state = st; clipDrag_.objId = sel->id;
                 clipDrag_.a0 = ks; clipDrag_.b0 = ke;
                 clipDrag_.fs0 = dotF; clipDrag_.fe0 = dotF;
-                clipDrag_.keys = sel->keys; clipDrag_.tracks = sel->boneTracks; clipDrag_.parents = sel->parents;
+                clipDrag_.keys = sel->keys; clipDrag_.tracks = sel->boneTracks; clipDrag_.parents = sel->parents; clipDrag_.meshes = sel->meshXf;
                 clipSel_ = sel->id;
                 beginEdit();
                 uint32_t zz = st == 2 ? zL : st == 3 ? zR : st == 1 ? zM : 0;
@@ -634,7 +683,7 @@ void App::drawMiniTimeline() {
                 clipDrag_.state = 4; clipDrag_.objId = sel->id;
                 clipDrag_.a0 = ks; clipDrag_.b0 = ke;
                 clipDrag_.fs0 = heldF; clipDrag_.fe0 = heldF;
-                clipDrag_.keys = sel->keys; clipDrag_.tracks = sel->boneTracks; clipDrag_.parents = sel->parents;
+                clipDrag_.keys = sel->keys; clipDrag_.tracks = sel->boneTracks; clipDrag_.parents = sel->parents; clipDrag_.meshes = sel->meshXf;
                 clipSel_ = sel->id;
                 playing_ = false;
                 beginEdit();
@@ -666,7 +715,7 @@ void App::drawMiniTimeline() {
             int len0 = std::max(1, cd.b0 - cd.a0);
             if (cd.state == 4) {   // перенос одного ключа
                 int to = frameAt(ui.px());
-                if (to != cd.fe0) { moveKeyFrame(*sel, cd.fe0, to, kb); cd.fe0 = to; scene.evaluate(frameF_); }
+                if (to != cd.fe0) { moveKeyFrame(*sel, cd.fe0, to, kb, km); cd.fe0 = to; scene.evaluate(frameF_); }
             } else if (sel->type == ObjType::Effect) {
                 int ns = sel->fxStart, ne = sel->fxEnd;
                 if (cd.state == 1) {
@@ -698,7 +747,7 @@ void App::drawMiniTimeline() {
                     float k = (float)(ne - a0) / len0;
                     mp = [=](int f) { return a0 + (int)std::lround((f - a0) * k); };
                 }
-                remapObject(*sel, cd.keys, cd.tracks, mp, kb, &cd.parents);
+                remapObject(*sel, cd.keys, cd.tracks, mp, -1, &cd.parents, &cd.meshes);   // перенос/обрезка блока двигает всё тело целиком
                 scene.evaluate(frameF_);
             }
         }
@@ -721,7 +770,7 @@ void App::drawMiniTimeline() {
         for (auto& d : zDots)
             if (!ignore && ui.tapOn(d.second, keyHit(d.first))) {
                 playing_ = false; gotoFrame(d.first);
-                tlSel_.clear(); tlSel_.push_back({kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
+                tlSel_.clear(); if (km < 0) tlSel_.push_back({kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
             }
         if (ui.record) for (auto& d : zDots) ui.rects.emplace("tl:key" + std::to_string(d.first), keyHit(d.first));
     } else if (sel && !has) {

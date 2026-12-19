@@ -63,6 +63,23 @@ struct BoneTrack {
 };
 
 // Физика твёрдого тела: включается с выбранного кадра, до него объект идёт по ключам.
+// Движение отдельного меша модели: ключи позиции/поворота/масштаба (TKey: t - смещение в мировых осях, r - Эйлер, s - масштаб) и упрощённая физика.
+struct MeshPhys {
+    bool enabled = false;
+    int start = 1;          // кадр, с которого меш отпускается и падает
+    int shape = 0;          // 0 коробка по габаритам меша, 1 шар
+    float bounce = 0.3f, friction = 0.6f;
+    bool inherit = true;    // подхватить скорость, с которой меш двигался по ключам/анимации
+    bool collide = true;    // сталкиваться со статичными препятствиями (объекты с физикой «препятствие»)
+    Vec3 vel;               // добавочная скорость, м/с
+};
+struct MeshXf {
+    int mesh = 0;
+    std::vector<TKey> keys;
+    MeshPhys phys;
+    int bakedFrom = 0;      // с какого кадра ключи созданы запеканием физики (0 - нет)
+};
+
 struct PhysProps {
     bool enabled = false;
     int kind = 0;        // 0 падает и сталкивается, 1 неподвижное препятствие (пол, стена)
@@ -177,6 +194,8 @@ struct Object {
     int model = -1;
     Mat4 fit;  // нормализация модели (2 м по наибольшему размеру, ноги на земле)
     bool matOverride = false;
+    std::vector<MeshXf> meshXf;  // движение отдельных мешей (ключи + физика меша)
+    std::vector<Mat4> meshM;     // рантайм: мировая поправка каждого меша на текущем кадре (пусто - нет смещений); не сохраняется
     std::vector<int> hideMesh;  // индексы мешей модели, скрытых глазком в списке (на объект не влияет)
     bool meshHidden(int mi) const { return std::find(hideMesh.begin(), hideMesh.end(), mi) != hideMesh.end(); }
     float color[3] = {0.8f, 0.8f, 0.8f};
@@ -210,6 +229,13 @@ struct Object {
     float fovDeg = 40.f;
     std::vector<ScalarKey> fovKeys;   // угол обзора по ключам (наезд/отъезд зумом)
     float fovNow = 40.f;              // значение на текущем кадре (вычисляется)
+    // кинополосы (letterbox): формат 0 - 16:9, 1 - 2.39:1, 2 - 4:3; lbPass - непрозрачность полос во вьюпорте (паспарту 0.5..1);
+    // lbKeys - появление/исчезновение полос по ключам (0 - нет полос, 1 - полные), без ключей полосы всегда полные
+    bool lbOn = false;
+    int lbFormat = 0;
+    float lbPass = 0.85f;
+    std::vector<ScalarKey> lbKeys;
+    float lbNow = 0.f;                // степень полос на текущем кадре 0..1 (вычисляется)
     int lookAtId = -1;                // камера всегда смотрит на этот объект (-1 - нет)
     float shake = 0.f;                // тряска камеры 0..1 (кадры, взрывы, бег с рук)
     float shakeSpeed = 1.f;           // скорость тряски
@@ -330,6 +356,13 @@ struct RenderSettings {
     float vrOpacity = 1.f;
     int vrMode = 0;              // 0 фон (позади сцены), 1 поверх сцены
     bool vrFit = true;           // true - вписать с сохранением пропорций, false - заполнить
+    // положение видео в кадре (жесты во вьюпорте в режиме «Поверх сцены»): сдвиг в долях кадра, масштаб, поворот
+    float vrOffX = 0.f, vrOffY = 0.f;   // от центра, доли ширины/высоты кадра; Y растёт вниз
+    float vrScale = 1.f;
+    float vrRot = 0.f;                  // радианы, по часовой стрелке
+    bool vrFlipX = false, vrFlipY = false;
+    int vrRot90 = 0;                    // поворот кнопкой «Поворот 90°», 0..3
+    bool vrLocked = false;              // «Зафиксировать видео»: касания проходят сквозь него в 3D-сцену
 };
 
 struct ProjectSettings {
@@ -385,6 +418,9 @@ public:
     // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
     void evalMaterialKeys(float f);
     void evalCameras(float f);
+    // полосы активной камеры для кадра с пропорциями outAspect (ширина/высота): доля высоты сверху и снизу, доля ширины по бокам, паспарту
+    bool letterboxFor(float outAspect, float& barV, float& barH, float& pass) const;
+    static float letterboxAspect(int format) { return format == 1 ? 2.39f : format == 2 ? 4.f / 3.f : 16.f / 9.f; }
     static float sampleScalarKeys(const std::vector<ScalarKey>& k, float f, float def);   // bloodProgress и смена текстуры на кадре f
     int applyPoseToR6(int id, const PoseClip& clip, int startFrame, std::string* err = nullptr, float follow = 0.8f);  // follow 1 = без сглаживания
     static std::unique_ptr<Model> primitiveModel(const std::string& kind, std::string* title = nullptr);
@@ -471,9 +507,24 @@ public:
     void resetEffects();
 
     // ---- точное место на модели (кровь, искры, вспышка) ----
-    struct SurfaceHit { int obj = -1; Vec3 p, n; int node = -1; float dist = 0.f; float u = 0.f, v = 0.f; bool hasUV = false; };
+    struct SurfaceHit { int mesh = -1; int obj = -1; Vec3 p, n; int node = -1; float dist = 0.f; float u = 0.f, v = 0.f; bool hasUV = false; };
     // Луч по настоящей позе мешей (с костями). Если objId < 0 - по всем видимым моделям. node - ближайшая кость (-1, если скелета нет).
     bool raycastModels(const Vec3& origin, const Vec3& dir, int objId, SurfaceHit& out) const;
+    // ---- отдельные меши модели ----
+    // Мировая точка поворота меша (центр вершин в текущей позе, без смещения меша).
+    bool meshPivot(const Object& o, int mi, Vec3& out) const;
+    // Габариты меша в мировых осях (в текущей позе, без смещения меша).
+    bool meshBounds(const Object& o, int mi, Vec3& lo, Vec3& hi) const;
+    static TKey meshPoseAt(const MeshXf* x, float f);        // поза по ключам (единичная, если ключей нет)
+    MeshXf* meshXfOf(Object& o, int mi, bool create);
+    const MeshXf* meshXfOf(const Object& o, int mi) const;
+    void setMeshPose(int objId, int mi, int frame, const TKey& k);   // ставит ключ (первый ключ дополняется «покоем» на первом кадре)
+    bool deleteMeshKey(int objId, int mi, int frame);
+    void updateMeshMatrices(Object& o, float f);
+    int bakeMeshPhysics(int objId, int mi);                  // запекает падение меша в ключи; возвращает число ключей (0 - нечего запекать)
+    void clearMeshBake(int objId, int mi);                   // убирает запечённые ключи, возвращая меш на анимацию
+    int modelMeshCount(const Object& o) const;
+
     // Поставить эффект в точку поверхности: ось Z - по нормали (наружу), эффект цепляется к ближайшей кости и следует за телом.
     bool placeEffectOnSurface(int effectId, const SurfaceHit& h, bool followBone);
 
@@ -496,6 +547,7 @@ public:
     static Mat4 eulerMat(Vec3 r) { return fromQuat(quatEuler(r.x, r.y, r.z)); }
     int hlObj = -1, hlTex = -1;   // подсветка полигонов материала (рисует рендерер, не сохраняется)
     float hlAmt = 0.f;
+    int outBone = -1, outMesh = -1;   // что обводить у выбранной модели: одну кость (с потомками) или один меш (-1 = всё); ставит App каждый кадр
     bool wouldCycle(int child, int parent) const;  // прицепление child к parent создало бы цикл
 
 private:

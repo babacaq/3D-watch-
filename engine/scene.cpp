@@ -382,6 +382,7 @@ void Scene::evalCameras(float f) {
         Object& o = *op;
         if (o.type != ObjType::Camera) continue;
         o.fovNow = clampf(sampleScalarKeys(o.fovKeys, f, o.fovDeg), 5.f, 150.f);
+        o.lbNow = o.lbOn ? clampf(sampleScalarKeys(o.lbKeys, f, 1.f), 0.f, 1.f) : 0.f;
         Vec3 pos = transformPoint(o.world, {0, 0, 0});
         bool changed = false;
         Mat4 w = o.world;
@@ -570,7 +571,7 @@ int Scene::duplicate(int id) {
     Object* o = new Object();
     o->id = nextId_++;
     o->type = s->type; o->visible = s->visible; o->t = s->t + Vec3(0.5f, 0, 0.5f); o->r = s->r; o->s = s->s;
-    o->hideMesh = s->hideMesh; o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
+    o->hideMesh = s->hideMesh; o->meshXf = s->meshXf; o->keys = s->keys; o->parents = s->parents; o->clipKeys = s->clipKeys; o->visKeys = s->visKeys;
     o->model = s->model; o->fit = s->fit; o->matOverride = s->matOverride;
     o->video = s->video;
     o->blood = s->blood; o->bloodKeys = s->bloodKeys; o->texSlots = s->texSlots; o->texKeys = s->texKeys; o->swapTex = s->swapTex;
@@ -584,7 +585,7 @@ int Scene::duplicate(int id) {
     std::memcpy(o->color, s->color, sizeof o->color);
     o->metallic = s->metallic; o->roughness = s->roughness; o->emission = s->emission; o->castShadow = s->castShadow; o->glass = s->glass; o->glassAlpha = s->glassAlpha; o->fxTarget = s->fxTarget;
     o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
-    o->fovDeg = s->fovDeg; o->fovKeys = s->fovKeys; o->lookAtId = s->lookAtId; o->shake = s->shake; o->shakeSpeed = s->shakeSpeed; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
+    o->fovDeg = s->fovDeg; o->fovKeys = s->fovKeys; o->lbOn = s->lbOn; o->lbFormat = s->lbFormat; o->lbPass = s->lbPass; o->lbKeys = s->lbKeys; o->lookAtId = s->lookAtId; o->shake = s->shake; o->shakeSpeed = s->shakeSpeed; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
     o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->fxCount = s->fxCount; o->fxFocus = s->fxFocus; o->fxBounce = s->fxBounce; o->fxFriction = s->fxFriction; std::memcpy(o->fxColor, s->fxColor, sizeof o->fxColor); o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks;
     o->name = uniqueName(s->name);
     for (auto& k : o->keys) k.t = k.t + Vec3(0.5f, 0, 0.5f);
@@ -966,6 +967,7 @@ void Scene::evaluate(float f) {
     }
     std::vector<char> state(objects.size(), 0);
     for (auto& o : objects) worldOf(*o, f, state);
+    for (auto& o : objects) if (o->type == ObjType::Model) updateMeshMatrices(*o, f);
     for (auto& o : objects)
         if (o->type == ObjType::Effect && (o->fx == FxKind::Glass || o->fx == FxKind::Break) && o->visibleNow && f >= (float)o->fxStart)
             if (Object* tg = find(o->fxTarget)) tg->visibleNow = false;
@@ -1529,6 +1531,8 @@ std::string Scene::toJson() const {
     o.key("dofTarget"); o.num(r.dofTarget); o.raw(","); o.key("dofBone"); o.num(r.dofBone); o.raw(","); o.key("dofSamples"); o.num(r.dofSamples); o.raw(",");
     o.key("vrShow"); o.raw(r.vrShow ? "true," : "false,"); o.key("vrPath"); o.str(r.vrPath); o.raw(","); o.key("vrLabel"); o.str(r.vrLabel); o.raw(",");
     o.key("vrOffset"); o.num(r.vrOffset); o.raw(","); o.key("vrOpacity"); o.num(r.vrOpacity); o.raw(","); o.key("vrMode"); o.num(r.vrMode); o.raw(","); o.key("vrFit"); o.raw(r.vrFit ? "true," : "false,");
+    o.key("vrOffX"); o.num(r.vrOffX); o.raw(","); o.key("vrOffY"); o.num(r.vrOffY); o.raw(","); o.key("vrScale"); o.num(r.vrScale); o.raw(","); o.key("vrRot"); o.num(r.vrRot); o.raw(",");
+    o.key("vrFlipX"); o.raw(r.vrFlipX ? "true," : "false,"); o.key("vrFlipY"); o.raw(r.vrFlipY ? "true," : "false,"); o.key("vrRot90"); o.num(r.vrRot90); o.raw(","); o.key("vrLocked"); o.raw(r.vrLocked ? "true," : "false,");
     o.key("stillSamples"); o.num(r.stillSamples); o.raw(","); o.key("videoSamples"); o.num(r.videoSamples); o.raw(","); o.key("videoBitrate"); o.num(r.videoBitrateMbps);
     o.raw("},");
     o.key("master"); o.num(masterVolume); o.raw(",");
@@ -1587,6 +1591,25 @@ std::string Scene::toJson() const {
         o.raw("],");
         o.key("matOverride"); o.raw(b.matOverride ? "true," : "false,"); o.key("color"); o.arr3(b.color); o.raw(",");
         o.key("metallic"); o.num(b.metallic); o.raw(","); o.key("roughness"); o.num(b.roughness); o.raw(","); o.key("emission"); o.num(b.emission); o.raw(",");
+        if (!b.meshXf.empty()) {   // движение отдельных мешей: ключи [кадр,tx,ty,tz,rx,ry,rz,sx,sy,sz,ease] и физика меша
+            o.key("meshXf"); o.raw("[");
+            for (size_t q = 0; q < b.meshXf.size(); q++) {
+                const MeshXf& x = b.meshXf[q];
+                if (q) o.raw(",");
+                o.raw("{"); o.key("m"); o.num(x.mesh); o.raw(","); o.key("bk"); o.num(x.bakedFrom); o.raw(",");
+                o.key("ph"); o.raw("["); o.num(x.phys.enabled ? 1 : 0); o.raw(","); o.num(x.phys.start); o.raw(","); o.num(x.phys.shape); o.raw(","); o.num(x.phys.bounce); o.raw(","); o.num(x.phys.friction); o.raw(",");
+                o.num(x.phys.inherit ? 1 : 0); o.raw(","); o.num(x.phys.collide ? 1 : 0); o.raw(","); o.num(x.phys.vel.x); o.raw(","); o.num(x.phys.vel.y); o.raw(","); o.num(x.phys.vel.z); o.raw("],");
+                o.key("k"); o.raw("[");
+                for (size_t i = 0; i < x.keys.size(); i++) {
+                    const TKey& k = x.keys[i];
+                    if (i) o.raw(",");
+                    o.num(k.frame); o.raw(","); o.num(k.t.x); o.raw(","); o.num(k.t.y); o.raw(","); o.num(k.t.z); o.raw(","); o.num(k.r.x); o.raw(","); o.num(k.r.y); o.raw(","); o.num(k.r.z); o.raw(",");
+                    o.num(k.s.x); o.raw(","); o.num(k.s.y); o.raw(","); o.num(k.s.z); o.raw(","); o.num(k.ease);
+                }
+                o.raw("]}");
+            }
+            o.raw("],");
+        }
         if (!b.hideMesh.empty()) { o.key("hideMesh"); o.raw("["); for (size_t q = 0; q < b.hideMesh.size(); q++) { if (q) o.raw(","); o.raw(std::to_string(b.hideMesh[q])); } o.raw("],"); }
         o.key("castShadow"); o.raw(b.castShadow ? "true," : "false,"); o.key("glass"); o.raw(b.glass ? "true," : "false,"); o.key("glassAlpha"); o.num(b.glassAlpha); o.raw(","); o.key("normalMul"); o.num(b.normalMul); o.raw(","); o.key("fxTarget"); o.num(b.fxTarget); o.raw(",");
         if (!b.video.path.empty() || b.video.fx != 1 || b.video.start != 1) {
@@ -1618,6 +1641,11 @@ std::string Scene::toJson() const {
             o.key("fovKeys"); o.raw("[");
             for (size_t i = 0; i < b.fovKeys.size(); i++) { if (i) o.raw(","); o.num(b.fovKeys[i].frame); o.raw(","); o.num(b.fovKeys[i].v); o.raw(","); o.num(b.fovKeys[i].ease); }
             o.raw("]},");
+        }
+        if (b.type == ObjType::Camera && (b.lbOn || !b.lbKeys.empty())) {
+            o.key("lb"); o.raw("["); o.num(b.lbOn ? 1 : 0); o.raw(","); o.num(b.lbFormat); o.raw(","); o.num(b.lbPass);
+            for (auto& k : b.lbKeys) { o.raw(","); o.num(k.frame); o.raw(","); o.num(k.v); o.raw(","); o.num(k.ease); }
+            o.raw("],");
         }
         o.key("fx"); o.num((int)b.fx); o.raw(","); o.key("fxStart"); o.num(b.fxStart); o.raw(","); o.key("fxEnd"); o.num(b.fxEnd); o.raw(",");
         o.key("fxScale"); o.num(b.fxScale); o.raw(","); o.key("fxRate"); o.num(b.fxRate); o.raw(",");
@@ -1699,6 +1727,29 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         o->metallic = (float)b["metallic"].number(0); o->roughness = (float)b["roughness"].number(0.5); o->emission = (float)b["emission"].number(0);
         o->castShadow = jbool(b["castShadow"], true);
         for (size_t q = 0; q < b["hideMesh"].size(); q++) o->hideMesh.push_back((int)b["hideMesh"][q].number());
+        for (size_t q = 0; q < b["meshXf"].size(); q++) {
+            const auto& xj = b["meshXf"][q];
+            MeshXf x;
+            x.mesh = xj["m"].integer(0); x.bakedFrom = xj["bk"].integer(0);
+            const auto& pj = xj["ph"];
+            if (pj.size() >= 10) {
+                x.phys.enabled = pj[0].integer(0) != 0; x.phys.start = pj[1].integer(1); x.phys.shape = pj[2].integer(0);
+                x.phys.bounce = (float)pj[3].number(0.3); x.phys.friction = (float)pj[4].number(0.6);
+                x.phys.inherit = pj[5].integer(1) != 0; x.phys.collide = pj[6].integer(1) != 0;
+                x.phys.vel = Vec3((float)pj[7].number(0), (float)pj[8].number(0), (float)pj[9].number(0));
+            }
+            const auto& kj = xj["k"];
+            for (size_t i = 0; i + 10 < kj.size(); i += 11) {
+                TKey k;
+                k.frame = kj[i].integer(1);
+                k.t = Vec3((float)kj[i + 1].number(0), (float)kj[i + 2].number(0), (float)kj[i + 3].number(0));
+                k.r = Vec3((float)kj[i + 4].number(0), (float)kj[i + 5].number(0), (float)kj[i + 6].number(0));
+                k.s = Vec3((float)kj[i + 7].number(1), (float)kj[i + 8].number(1), (float)kj[i + 9].number(1));
+                k.ease = kj[i + 10].integer(1);
+                x.keys.push_back(k);
+            }
+            o->meshXf.push_back(x);
+        }
         o->normalMul = (float)b["normalMul"].number(1.0);
         {
             const Json& vj = b["video"];
@@ -1733,6 +1784,14 @@ bool Scene::applyScene(const Json& j, std::string* err) {
             o->lookAtId = cj["look"].integer(-1); o->shake = (float)cj["shake"].number(0); o->shakeSpeed = (float)cj["shakeSpeed"].number(1);
             for (size_t i = 0; i + 2 < cj["fovKeys"].size(); i += 3) { ScalarKey k; k.frame = cj["fovKeys"][i].integer(1); k.v = (float)cj["fovKeys"][i + 1].number(40); k.ease = cj["fovKeys"][i + 2].integer(1); o->fovKeys.push_back(k); }
             std::sort(o->fovKeys.begin(), o->fovKeys.end(), [](const ScalarKey& a, const ScalarKey& c) { return a.frame < c.frame; });
+        }
+        {
+            const Json& lj = b["lb"];
+            if (lj.size() >= 3) {
+                o->lbOn = lj[0].integer(0) != 0; o->lbFormat = std::max(0, std::min(2, lj[1].integer(0))); o->lbPass = clampf((float)lj[2].number(0.85), 0.5f, 1.f);
+                for (size_t i = 3; i + 2 < lj.size(); i += 3) { ScalarKey k; k.frame = lj[i].integer(1); k.v = (float)lj[i + 1].number(1); k.ease = lj[i + 2].integer(1); o->lbKeys.push_back(k); }
+                std::sort(o->lbKeys.begin(), o->lbKeys.end(), [](const ScalarKey& a, const ScalarKey& c) { return a.frame < c.frame; });
+            }
         }
         o->fx = (FxKind)clampf((float)b["fx"].integer(0), 0, (float)(kFxKinds - 1));
         o->fxVariant = b["fxVar"].integer(0); o->fxPower = (float)b["fxPower"].number(1); o->fxPush = jbool(b["fxPush"], true);
@@ -1820,6 +1879,11 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     if (r["vrLabel"].type == Json::Str) render.vrLabel = r["vrLabel"].string();
     render.vrOffset = (float)r["vrOffset"].number(0); render.vrOpacity = (float)r["vrOpacity"].number(d.vrOpacity);
     render.vrMode = std::max(0, std::min(1, r["vrMode"].integer(0))); render.vrFit = jbool(r["vrFit"], d.vrFit);
+    render.vrOffX = (float)r["vrOffX"].number(0); render.vrOffY = (float)r["vrOffY"].number(0);
+    render.vrScale = std::max(0.05f, std::min(20.f, (float)r["vrScale"].number(1)));
+    render.vrRot = (float)r["vrRot"].number(0);
+    render.vrFlipX = jbool(r["vrFlipX"], false); render.vrFlipY = jbool(r["vrFlipY"], false);
+    render.vrRot90 = ((r["vrRot90"].integer(0) % 4) + 4) % 4; render.vrLocked = jbool(r["vrLocked"], false);
     masterVolume = (float)j["master"].number(1);
     {
         const Json& rv = j["reverb"];

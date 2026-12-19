@@ -144,6 +144,9 @@ public:
     bool playing() const { return playing_; }
     void setSelBone(int n) { selBone_ = n; }
     int selBoneNow() const { return selBone_; }
+    int selMeshNow() const { return selMesh_; }
+    void meshKeyNowTest() { meshKeyNow(); }
+    void setSelMesh(int n) { selMesh_ = n; selMeshObj_ = scene.selected; if (n >= 0) selBone_ = -1; }
     void setTlZoom(float z, float pan) { tlZoom_ = z; tlPan_ = pan; }
     float tlPanNow() const { return tlPan_; }
     int bloodPickNow() const { return bloodPick_; }
@@ -272,7 +275,7 @@ private:
     int dndId_ = -1, dndHoldId_ = -1, dndHover_ = -1, dndBone_ = -1, dndExpand_ = -1;
     double dndT0_ = 0, dndHoverT0_ = 0;
     int quickSel_ = -2;                  // для чипов нижней полосы: при смене выбора ряд возвращается к началу
-    struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; std::vector<ParentKey> parents; int fs0 = 0, fe0 = 0; float acc = 0; };
+    struct ClipDrag { int state = 0; int a0 = 0, b0 = 0; int objId = -1; std::vector<TKey> keys; std::vector<BoneTrack> tracks; std::vector<ParentKey> parents; std::vector<MeshXf> meshes; int fs0 = 0, fe0 = 0; float acc = 0; };
     ClipDrag clipDrag_;
     // перенос ключа удержанием: ключ захватывается, если палец стоит на ромбе >= 0.28 с
     int keyHoldF_ = -1;                  // кадр ромба, на котором стоит палец
@@ -446,6 +449,13 @@ private:
 
     // кости
     int selBone_ = -1;
+    int selMesh_ = -1;          // выбранный меш модели (-1 - выбран весь объект или кость)
+    int selMeshObj_ = -1;       // объект, которому принадлежит selMesh_
+    bool meshGizmo() const;
+    void meshKeyNow();          // ключ позы выбранного меша на текущем кадре
+    std::string meshLabelOf(const Object& o, int mi) const;
+    Mat4 gMeshW0_;
+    TKey gMeshPose0_;
     int bloodPick_ = -1;        // объект, на котором касанием по модели выбирают центр пятна (-1 - выключено)
     int placeFx_ = -1;          // эффект, который сейчас ставят касанием по модели (-1 - режим выключен)
     bool placeFollow_ = true;   // после установки эффект едет вместе с ближайшей костью
@@ -491,7 +501,7 @@ private:
     double lastAutosave_ = 0;
 
     // жесты
-    enum class Gest { None, Armed, Orbit, Pinch, Gizmo, Timeline, Bone } gest_ = Gest::None;
+    enum class Gest { None, Armed, Orbit, Pinch, Gizmo, Timeline, Bone, Video } gest_ = Gest::None;
     uint32_t vpId_ = 0, tlId_ = 0;
     int gizmoMode_ = 0;
     bool snap_ = false;
@@ -506,6 +516,15 @@ private:
     float gTanX_ = 1, gTanY_ = 0, gRingPx_ = 60;  // вращение кольцом: направление пальца по экрану и радиус кольца в пикселях
     bool gTrackPending_ = false;                   // нажали внутри кольца: тап выберет объект, сдвиг начнёт вращение «шаром»
     float pinchD0_ = 0, pinchPrevD_ = 0;
+    // видео-референс поверх сцены: перенос, масштаб, поворот, замок
+    bool videoQuad(float& cx, float& cy, float& hw, float& hh) const;   // рамка видео на экране (центр и полуразмеры до поворота)
+    bool videoHit(float x, float y) const;
+    Rect videoLockRect() const;
+    void drawVideoLock();
+    void drawLetterbox();   // кинополосы камеры поверх 3D, но под интерфейсом; касания не перехватывают
+    float vidLastX_ = 0, vidLastY_ = 0, vidPrevD_ = 0, vidPrevAng_ = 0, vidLastMx_ = 0, vidLastMy_ = 0;
+    bool vidTwo_ = false, vidLockPress_ = false;
+
     float pinchMx_ = 0, pinchMy_ = 0;
     bool editStarted_ = false;
 

@@ -1568,6 +1568,103 @@ int main(int argc, char** argv) {
         CHECK(hid, "u13: hidden meshes persisted");
     }
 
+    // --- Update14: меши (ключи, физика, выбор лучом), кинополосы, положение видео ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 120; s.proj.fps = 24;
+        s.render.floor = true;
+        int id = s.addModel(makeRig(false), "rig", "Rig");
+        Object* o = s.find(id);
+        CHECK(o && s.modelMeshCount(*o) >= 1, "u14: model has meshes (%d)", o ? s.modelMeshCount(*o) : -1);
+        s.setLocal(id, {0, 6, 0}, {0, 0, 0}, {1, 1, 1});
+        s.evaluate(1);
+        Vec3 c0;
+        CHECK(s.meshPivot(*o, 0, c0), "u14: mesh pivot");
+        // ключи позы меша: сдвиг на 2 м к кадру 21, интерполяция и покой до первого ключа
+        TKey k; k.t = {2, 0, 0};
+        s.setMeshPose(id, 0, 21, k);
+        CHECK(o->meshXf.size() == 1 && o->meshXf[0].keys.size() == 2, "u14: rest key + pose key (%zu)", o->meshXf.empty() ? 0 : o->meshXf[0].keys.size());
+        s.evaluate(1);
+        Vec3 a1 = o->meshM.empty() ? Vec3() : transformPoint(o->meshM[0], c0);
+        s.evaluate(11);
+        Vec3 a2 = transformPoint(o->meshM[0], c0);
+        s.evaluate(21);
+        Vec3 a3 = transformPoint(o->meshM[0], c0);
+        CHECK(near3(a1, c0, 1e-3f), "u14: mesh at rest before key");
+        CHECK(std::fabs(a2.x - c0.x - 1.f) < 0.06f, "u14: mesh interpolates (%f)", a2.x - c0.x);
+        CHECK(std::fabs(a3.x - c0.x - 2.f) < 1e-3f, "u14: mesh at key (%f)", a3.x - c0.x);
+        // луч по мешу возвращает индекс меша
+        s.evaluate(1);
+        Vec3 ctr;
+        s.meshPivot(*o, 0, ctr);
+        Scene::SurfaceHit h;
+        CHECK(s.raycastModels(ctr + Vec3(0, 0, 20), Vec3(0, 0, -1), -1, h) && h.mesh >= 0, "u14: raycast gives mesh index (%d)", h.mesh);
+        // сохранение/загрузка
+        std::string js = s.saveProject();
+        Scene s2;
+        std::string e2;
+        CHECK(s2.loadProject(js, &e2), "u14: reload (%s)", e2.c_str());
+        bool okx = false;
+        for (auto& op : s2.objects) if (!op->meshXf.empty() && op->meshXf[0].keys.size() == 2 && std::fabs(op->meshXf[0].keys[1].t.x - 2.f) < 1e-4f) okx = true;
+        CHECK(okx, "u14: mesh keys persisted");
+        // физика меша: падение с высоты 6 м на пол, запекание в ключи
+        s.deleteMeshKey(id, 0, 21);
+        s.deleteMeshKey(id, 0, 1);
+        MeshXf* x = s.meshXfOf(*o, 0, true);
+        x->phys.enabled = true; x->phys.start = 10; x->phys.bounce = 0.3f;
+        int n = s.bakeMeshPhysics(id, 0);
+        CHECK(n >= 3, "u14: bake produced keys (%d)", n);
+        CHECK(x->bakedFrom == 10, "u14: baked from start");
+        s.evaluate(9);
+        Vec3 b9; s.meshPivot(*o, 0, b9);
+        Vec3 p9 = transformPoint(o->meshM.empty() ? Mat4() : o->meshM[0], b9);
+        CHECK(near3(p9, b9, 1e-3f), "u14: mesh stays before physics start");
+        s.evaluate(30);
+        Vec3 b30; s.meshPivot(*o, 0, b30);
+        Vec3 p30 = transformPoint(o->meshM[0], b30);
+        CHECK(p30.y < b30.y - 1.f, "u14: mesh fell at frame 30 (%f -> %f)", b30.y, p30.y);
+        s.evaluate(120);
+        Vec3 b120; s.meshPivot(*o, 0, b120);
+        Vec3 p120 = transformPoint(o->meshM[0], b120);
+        Vec3 lo, hi;
+        s.meshBounds(*o, 0, lo, hi);
+        float hy = (hi.y - lo.y) * 0.5f;
+        CHECK(p120.y > hy - 0.05f && p120.y < hy + 0.3f, "u14: mesh rests on the floor (y=%f half=%f)", p120.y, hy);
+        // положение на кадре 120 не зависит от анимации тела: перемещение объекта не уносит упавший меш
+        s.clearMeshBake(id, 0);
+        s.evaluate(120);
+        CHECK(near3(transformPoint(o->meshM[0], b120), b120, 1e-3f), "u14: clear bake returns mesh to animation");
+        // кинополосы
+        int cam = s.addCamera();
+        Object* c = s.find(cam);
+        s.activeCamera = cam;
+        c->lbOn = true; c->lbFormat = 1;
+        s.evaluate(1);
+        float bv, bh, ps;
+        CHECK(s.letterboxFor(16.f / 9.f, bv, bh, ps) && bv > 0.04f && bh == 0.f, "u14: 2.39 bars on 16:9 (%f)", bv);
+        float expect = (1.f - (16.f / 9.f) / 2.39f) * 0.5f;
+        CHECK(std::fabs(bv - expect) < 1e-3f, "u14: bar size %f vs %f", bv, expect);
+        c->lbKeys.push_back({1, 1.f, 1}); c->lbKeys.push_back({25, 0.f, 1});
+        s.evaluate(25);
+        CHECK(!s.letterboxFor(16.f / 9.f, bv, bh, ps), "u14: bars gone at key 0");
+        s.evaluate(13);
+        CHECK(s.letterboxFor(16.f / 9.f, bv, bh, ps) && bv < expect && bv > 0.f, "u14: bars partial between keys (%f)", bv);
+        c->lbKeys.clear(); c->lbFormat = 2;
+        s.evaluate(1);
+        CHECK(s.letterboxFor(16.f / 9.f, bv, bh, ps) && bv == 0.f && bh > 0.1f, "u14: 4:3 pillarbox on 16:9 (%f)", bh);
+        c->lbPass = 0.6f;
+        // видео-референс: положение сохраняется
+        s.render.vrOffX = 0.2f; s.render.vrOffY = -0.1f; s.render.vrScale = 1.5f; s.render.vrRot = 0.7f; s.render.vrFlipX = true; s.render.vrRot90 = 3; s.render.vrLocked = true;
+        std::string js3 = s.saveProject();
+        Scene s3;
+        std::string e3;
+        CHECK(s3.loadProject(js3, &e3), "u14: reload 2 (%s)", e3.c_str());
+        CHECK(std::fabs(s3.render.vrOffX - 0.2f) < 1e-4f && std::fabs(s3.render.vrScale - 1.5f) < 1e-4f && s3.render.vrFlipX && s3.render.vrRot90 == 3 && s3.render.vrLocked, "u14: video placement persisted");
+        const Object* c3 = nullptr;
+        for (auto& op : s3.objects) if (op->type == ObjType::Camera && op->lbOn) c3 = op.get();
+        CHECK(c3 && c3->lbFormat == 2 && std::fabs(c3->lbPass - 0.6f) < 1e-3f, "u14: letterbox persisted");
+    }
+
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);
     return fails ? 1 : 0;
 }

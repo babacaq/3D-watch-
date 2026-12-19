@@ -781,6 +781,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
     const Object* bestO = nullptr;
     Vec3 bestN;
     float bestU = 0.f, bestV = 0.f;
+    int bestMesh = -1;
     for (auto& op : objects) {
         const Object& o = *op;
         if (o.type != ObjType::Model || !o.visibleNow || o.model < 0 || o.model >= (int)models.size() || !models[o.model].model) continue;
@@ -808,6 +809,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
         for (size_t mi = 0; mi < m.meshes.size(); mi++) {
             const MeshData& md = m.meshes[mi];
             if (md.verts.empty() || md.indices.size() < 3) continue;
+            if (o.meshHidden((int)mi)) continue;   // скрытый глазком меш выбрать нельзя
             if (md.alphaMode == 2) continue;  // стекло и прозрачное не считаем телом
             const bool skinned = md.skin >= 0 && o.anim && md.skin < (int)o.anim->jointMat.size();
             Mat4 M = o.world * o.fit;
@@ -816,6 +818,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
                 for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
                     if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), (int)mi) != m.nodes[ni].meshes.end()) { M = M * o.anim->world[ni]; break; }
             }
+            if (mi < o.meshM.size()) M = o.meshM[mi] * M;   // смещение меша по ключам / физике
             std::vector<Vec3> wp(md.verts.size());
             for (size_t vi = 0; vi < md.verts.size(); vi++) {
                 const Vertex& v = md.verts[vi];
@@ -838,7 +841,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
                 if (v < 0.f || u + v > 1.f) continue;
                 float t = dot(e2, qv) * inv;
                 if (t > 1e-4f && t < bestT) {
-                    bestT = t; bestO = &o;
+                    bestT = t; bestO = &o; bestMesh = (int)mi;
                     Vec3 n = normalize(cross(e1, e2));
                     if (dot(n, rd) > 0.f) n = n * -1.f;  // нормаль смотрит на камеру (наружу)
                     bestN = n;
@@ -851,6 +854,7 @@ bool Scene::raycastModels(const Vec3& ro, const Vec3& rd0, int objId, SurfaceHit
     }
     if (!bestO) return false;
     out.obj = bestO->id;
+    out.mesh = bestMesh;
     out.p = ro + rd * bestT;
     out.n = bestN;
     out.u = bestU; out.v = bestV; out.hasUV = true;
@@ -1014,6 +1018,291 @@ bool Scene::findImpactFrame(int objId, int& frame, Vec3* where, Vec3* dir, float
     if (dir) *dir = bd;
     if (speed) *speed = bs;
     return true;
+}
+
+
+// ============================================================ отдельные меши: ключи и упрощённая физика
+int Scene::modelMeshCount(const Object& o) const {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)models.size() || !models[o.model].model) return 0;
+    return (int)models[o.model].model->meshes.size();
+}
+
+// мировые вершины меша (выборка не больше ~600 точек) в текущей позе анимации, без смещения меша
+static bool meshSamples(const Scene& sc, const Object& o, int mi, std::vector<Vec3>& out) {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)sc.models.size() || !sc.models[o.model].model || !o.anim) return false;
+    const Model& m = *sc.models[o.model].model;
+    if (mi < 0 || mi >= (int)m.meshes.size()) return false;
+    const MeshData& md = m.meshes[(size_t)mi];
+    if (md.verts.empty()) return false;
+    const bool skinned = md.skin >= 0 && md.skin < (int)o.anim->jointMat.size();
+    Mat4 M = o.world * o.fit;
+    if (!skinned) {
+        for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
+            if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), mi) != m.nodes[ni].meshes.end()) { if (!md.modelSpace) M = M * o.anim->world[ni]; break; }
+    }
+    size_t step = std::max<size_t>(1, md.verts.size() / 600);
+    for (size_t vi = 0; vi < md.verts.size(); vi += step) {
+        const Vertex& v = md.verts[vi];
+        Vec3 lp = skinned ? skinPoint(v, o.anim->jointMat[(size_t)md.skin]) : Vec3(v.p[0], v.p[1], v.p[2]);
+        out.push_back(transformPoint(M, lp));
+    }
+    return !out.empty();
+}
+
+bool Scene::meshBounds(const Object& o, int mi, Vec3& lo, Vec3& hi) const {
+    std::vector<Vec3> pts;
+    if (!meshSamples(*this, o, mi, pts)) return false;
+    lo = hi = pts[0];
+    for (auto& p : pts) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    return true;
+}
+
+bool Scene::meshPivot(const Object& o, int mi, Vec3& out) const {
+    Vec3 lo, hi;
+    if (!meshBounds(o, mi, lo, hi)) return false;
+    out = (lo + hi) * 0.5f;
+    return true;
+}
+
+MeshXf* Scene::meshXfOf(Object& o, int mi, bool create) {
+    for (auto& x : o.meshXf) if (x.mesh == mi) return &x;
+    if (!create) return nullptr;
+    o.meshXf.push_back(MeshXf());
+    o.meshXf.back().mesh = mi;
+    return &o.meshXf.back();
+}
+const MeshXf* Scene::meshXfOf(const Object& o, int mi) const {
+    for (auto& x : o.meshXf) if (x.mesh == mi) return &x;
+    return nullptr;
+}
+
+// ключи делятся на «ручные» (кадр < bakedFrom, смещение от анимации) и «запечённые» (кадр >= bakedFrom, абсолютный центр меша в мире)
+static TKey sampleKeys(const std::vector<TKey>& K, float f) {
+    TKey id;
+    id.frame = (int)f;
+    if (K.empty()) return id;
+    if (f <= (float)K.front().frame) return K.front();
+    if (f >= (float)K.back().frame) return K.back();
+    for (size_t i = 0; i + 1 < K.size(); i++) {
+        if (f >= (float)K[i].frame && f <= (float)K[i + 1].frame) {
+            const TKey &a = K[i], &b = K[i + 1];
+            float t = (f - (float)a.frame) / std::max(1.f, (float)(b.frame - a.frame));
+            if (a.ease == 2) t = 0.f; else if (a.ease == 1) t = t * t * (3.f - 2.f * t);
+            TKey r;
+            r.frame = (int)f;
+            r.t = a.t + (b.t - a.t) * t; r.r = a.r + (b.r - a.r) * t; r.s = a.s + (b.s - a.s) * t;
+            return r;
+        }
+    }
+    return K.back();
+}
+
+TKey Scene::meshPoseAt(const MeshXf* x, float f) {
+    if (!x || x->keys.empty()) { TKey id; id.frame = (int)f; return id; }
+    if (x->bakedFrom <= 0) return sampleKeys(x->keys, f);
+    std::vector<TKey> manual;
+    for (auto& k : x->keys) if (k.frame < x->bakedFrom) manual.push_back(k);
+    return sampleKeys(manual, f);   // для запечённого участка (f >= bakedFrom) абсолютную позу берёт updateMeshMatrices
+}
+
+void Scene::updateMeshMatrices(Object& o, float f) {
+    if (o.meshXf.empty()) { if (!o.meshM.empty()) o.meshM.clear(); return; }
+    int n = modelMeshCount(o);
+    if (n <= 0) { o.meshM.clear(); return; }
+    o.meshM.assign((size_t)n, Mat4());
+    for (auto& x : o.meshXf) {
+        if (x.mesh < 0 || x.mesh >= n || x.keys.empty()) continue;
+        Vec3 pw;
+        if (!meshPivot(o, x.mesh, pw)) continue;
+        TKey k;
+        if (x.bakedFrom > 0 && f >= (float)x.bakedFrom) {
+            std::vector<TKey> baked;
+            for (auto& q : x.keys) if (q.frame >= x.bakedFrom) baked.push_back(q);
+            k = sampleKeys(baked, f);
+            k.t = k.t - pw;   // абсолютный центр -> смещение от текущего центра меша по анимации
+        } else k = meshPoseAt(&x, f);
+        o.meshM[(size_t)x.mesh] = translate(k.t) * translate(pw) * eulerMat(k.r) * scaleM(k.s) * translate(pw * -1.f);
+    }
+}
+
+void Scene::setMeshPose(int objId, int mi, int frame, const TKey& pose) {
+    Object* o = find(objId);
+    if (!o || mi < 0 || mi >= modelMeshCount(*o)) return;
+    MeshXf* x = meshXfOf(*o, mi, true);
+    if (x->bakedFrom > 0 && frame >= x->bakedFrom) { x->keys.erase(std::remove_if(x->keys.begin(), x->keys.end(), [&](const TKey& k) { return k.frame >= x->bakedFrom; }), x->keys.end()); x->bakedFrom = 0; }   // ручная правка поверх запекания сбрасывает его
+    if (x->keys.empty() && frame > proj.frameStart) {   // первый ключ: до него меш стоит в покое
+        TKey rest;
+        rest.frame = proj.frameStart;
+        x->keys.push_back(rest);
+    }
+    TKey k = pose;
+    k.frame = frame;
+    bool done = false;
+    for (auto& e : x->keys) if (e.frame == frame) { k.ease = e.ease; e = k; done = true; break; }
+    if (!done) {
+        x->keys.push_back(k);
+        std::sort(x->keys.begin(), x->keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
+    }
+    updateMeshMatrices(*o, (float)frame_);
+}
+
+bool Scene::deleteMeshKey(int objId, int mi, int frame) {
+    Object* o = find(objId);
+    if (!o) return false;
+    MeshXf* x = meshXfOf(*o, mi, false);
+    if (!x) return false;
+    for (size_t i = 0; i < x->keys.size(); i++)
+        if (x->keys[i].frame == frame) {
+            x->keys.erase(x->keys.begin() + (long)i);
+            if (x->bakedFrom > 0 && (x->keys.empty() || x->keys.back().frame < x->bakedFrom)) x->bakedFrom = 0;
+            if (x->keys.size() == 1 && x->keys[0].frame == proj.frameStart && x->keys[0].t.x == 0 && x->keys[0].t.y == 0 && x->keys[0].t.z == 0) x->keys.clear();
+            updateMeshMatrices(*o, (float)frame_);
+            return true;
+        }
+    return false;
+}
+
+void Scene::clearMeshBake(int objId, int mi) {
+    Object* o = find(objId);
+    if (!o) return;
+    MeshXf* x = meshXfOf(*o, mi, false);
+    if (!x || x->bakedFrom <= 0) return;
+    const int b = x->bakedFrom;
+    x->keys.erase(std::remove_if(x->keys.begin(), x->keys.end(), [b](const TKey& k) { return k.frame >= b; }), x->keys.end());
+    x->bakedFrom = 0;
+    updateMeshMatrices(*o, (float)frame_);
+}
+
+// Упрощённая физика меша: коробка/шар падает с кадра start под тяжестью, отскакивает от пола и статичных препятствий.
+// Результат пишется в ключи меша (запекание), поэтому играет и экспортируется как обычная анимация.
+int Scene::bakeMeshPhysics(int objId, int mi) {
+    Object* o = find(objId);
+    if (!o || mi < 0 || mi >= modelMeshCount(*o)) return 0;
+    MeshXf* x0 = meshXfOf(*o, mi, false);
+    if (!x0 || !x0->phys.enabled) return 0;
+    const MeshPhys P = x0->phys;
+    const int fps = std::max(1, proj.fps);
+    const int start = std::max(proj.frameStart, P.start), end = std::max(start + 1, proj.frameEnd);
+    const float keepFrame = frame_;
+    clearMeshBake(objId, mi);
+    x0 = meshXfOf(*o, mi, false);
+    x0->keys.erase(std::remove_if(x0->keys.begin(), x0->keys.end(), [start](const TKey& k) { return k.frame >= start; }), x0->keys.end());
+    const bool wasBaking = baking_;
+    baking_ = true;
+    auto naturalAt = [&](int fr, Vec3& c, Vec3& half) {
+        evaluate((float)fr);
+        Vec3 lo, hi;
+        if (!meshBounds(*o, mi, lo, hi)) return false;
+        c = (lo + hi) * 0.5f; half = (hi - lo) * 0.5f;
+        return true;
+    };
+    Vec3 cA, hA, cB, hB;
+    bool ok = naturalAt(start, cB, hB);
+    const int prev = std::max(proj.frameStart, start - 1);
+    if (ok && !naturalAt(prev, cA, hA)) cA = cB;
+    if (!ok) { baking_ = wasBaking; evaluate(keepFrame); return 0; }
+    const TKey p0 = meshPoseAt(meshXfOf(*o, mi, false), (float)start), pPrev = meshPoseAt(meshXfOf(*o, mi, false), (float)prev);
+    Vec3 pos = cB + p0.t;
+    Vec3 vel = P.inherit && start > prev ? ((cB + p0.t) - (cA + pPrev.t)) * (float)fps : Vec3();
+    vel = vel + P.vel;
+    Vec3 half(hB.x * p0.s.x, hB.y * p0.s.y, hB.z * p0.s.z);
+    if (P.shape == 1) { float r = std::max(half.x, std::max(half.y, half.z)) * 0.8f; half = {r, r, r}; }
+    Vec3 rot = p0.r;
+    std::vector<std::pair<Vec3, Vec3>> obst;   // статичные препятствия: мировые коробки объектов с физикой «препятствие»
+    if (P.collide)
+        for (auto& op : objects) {
+            const Object& q = *op;
+            if (q.id == o->id || !q.phys.enabled || q.phys.kind != 1 || !q.visibleNow) continue;
+            Vec3 lo, hi;
+            if (!localBox(q, lo, hi)) continue;
+            Mat4 M = q.world * q.fit;
+            Vec3 a(1e30f, 1e30f, 1e30f), b(-1e30f, -1e30f, -1e30f);
+            for (int i = 0; i < 8; i++) {
+                Vec3 w = transformPoint(M, {(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z});
+                a = {std::min(a.x, w.x), std::min(a.y, w.y), std::min(a.z, w.z)};
+                b = {std::max(b.x, w.x), std::max(b.y, w.y), std::max(b.z, w.z)};
+            }
+            obst.push_back({a, b});
+        }
+    const float bnc = clampf(P.bounce, 0.f, 0.95f), fr = clampf(P.friction, 0.f, 2.f);
+    struct Smp { int f; Vec3 pos, rot; };
+    std::vector<Smp> dense;
+    const int sub = 4;
+    const float h = 1.f / (float)fps / (float)sub;
+    bool rest = false;
+    Vec3 spin(0, 0, 0);
+    for (int f = start; f <= end; f++) {
+        if (f > start && !rest) {
+            for (int s = 0; s < sub; s++) {
+                vel.y -= 9.81f * h;
+                pos = pos + vel * h;
+                rot = rot + spin * h;
+                bool ground = false;
+                auto land = [&]() { if (vel.y < 0.f) vel.y = std::fabs(vel.y) * bnc < 0.4f ? 0.f : -vel.y * bnc; float k = std::max(0.f, 1.f - fr * 4.f * h); vel.x *= k; vel.z *= k; ground = true; };
+                if (render.floor && pos.y - half.y < 0.f) { pos.y = half.y; land(); }
+                for (auto& bx : obst) {
+                    Vec3 lo = bx.first - half, hi = bx.second + half;
+                    if (pos.x <= lo.x || pos.x >= hi.x || pos.y <= lo.y || pos.y >= hi.y || pos.z <= lo.z || pos.z >= hi.z) continue;
+                    float d[6] = {pos.x - lo.x, hi.x - pos.x, pos.y - lo.y, hi.y - pos.y, pos.z - lo.z, hi.z - pos.z};
+                    int a = 0;
+                    for (int i = 1; i < 6; i++) if (d[i] < d[a]) a = i;
+                    if (a == 3) { pos.y = hi.y; land(); }
+                    else if (a == 2) { pos.y = lo.y; if (vel.y > 0.f) vel.y = -vel.y * bnc; }
+                    else if (a == 0) { pos.x = lo.x; if (vel.x > 0.f) vel.x = -vel.x * bnc; }
+                    else if (a == 1) { pos.x = hi.x; if (vel.x < 0.f) vel.x = -vel.x * bnc; }
+                    else if (a == 4) { pos.z = lo.z; if (vel.z > 0.f) vel.z = -vel.z * bnc; }
+                    else { pos.z = hi.z; if (vel.z < 0.f) vel.z = -vel.z * bnc; }
+                }
+                if (P.shape == 1 && ground) { float r = std::max(0.02f, half.y); spin = {vel.z / r, 0.f, -vel.x / r}; }
+                else if (ground) spin = spin * std::max(0.f, 1.f - 6.f * h);
+                if (ground && length(vel) < 0.04f) { vel = Vec3(); spin = Vec3(); rest = true; break; }
+            }
+        }
+        dense.push_back({f, pos, rot});
+    }
+    // прореживание: оставляем кадры, без которых линейная интерполяция уходит дальше 3 мм
+    std::vector<size_t> keep;
+    keep.push_back(0);
+    size_t anchor = 0;
+    for (size_t i = 1; i < dense.size(); i++) {
+        bool bad = false;
+        for (size_t j = anchor + 1; j < i && !bad; j++) {
+            float t = (float)(dense[j].f - dense[anchor].f) / (float)std::max(1, dense[i].f - dense[anchor].f);
+            Vec3 lin = dense[anchor].pos + (dense[i].pos - dense[anchor].pos) * t;
+            Vec3 lr = dense[anchor].rot + (dense[i].rot - dense[anchor].rot) * t;
+            if (length(lin - dense[j].pos) > 0.003f || length(lr - dense[j].rot) > 0.01f) bad = true;
+        }
+        if (bad) { keep.push_back(i - 1); anchor = i - 1; i--; }
+    }
+    if (keep.back() != dense.size() - 1) keep.push_back(dense.size() - 1);
+    x0 = meshXfOf(*o, mi, false);
+    if (x0->keys.empty() && start > proj.frameStart) { TKey rest0; rest0.frame = std::max(proj.frameStart, start - 1); x0->keys.push_back(rest0); }
+    for (size_t idx : keep) {
+        TKey k;
+        k.frame = dense[idx].f; k.t = dense[idx].pos; k.r = dense[idx].rot; k.s = p0.s; k.ease = 0;
+        x0->keys.push_back(k);
+    }
+    std::sort(x0->keys.begin(), x0->keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
+    x0->bakedFrom = start;
+    baking_ = wasBaking;
+    evaluate(keepFrame);
+    return (int)keep.size();
+}
+
+
+// Полосы активной камеры: cинематографическое окно нужной пропорции внутри кадра outAspect, масштабированное степенью lbNow.
+bool Scene::letterboxFor(float outAspect, float& barV, float& barH, float& pass) const {
+    barV = barH = 0.f; pass = 1.f;
+    const Object* c = find(activeCamera);
+    if (!c || c->type != ObjType::Camera || !c->lbOn || c->lbNow <= 0.001f || outAspect <= 0.01f) return false;
+    const float ar = letterboxAspect(c->lbFormat);
+    if (outAspect > ar) barH = (1.f - ar / outAspect) * 0.5f * c->lbNow;    // кадр шире окна: полосы по бокам
+    else barV = (1.f - outAspect / ar) * 0.5f * c->lbNow;                   // кадр уже окна: полосы сверху и снизу
+    pass = clampf(c->lbPass, 0.5f, 1.f);
+    return barV > 1e-4f || barH > 1e-4f;
 }
 
 }  // namespace eng

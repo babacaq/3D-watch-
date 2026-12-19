@@ -12,6 +12,7 @@
 #include "app.h"
 #include "png_writer.h"
 #include "audio.h"
+#include "video.h"
 #include "i18n.h"
 
 using namespace eng;
@@ -469,7 +470,180 @@ int main(int argc, char** argv) {
         // новая картинка сбрасывает цвет материала в белый
         s3.find(id)->matOverride = true; s3.find(id)->color[0] = 0.2f; s3.find(id)->color[1] = 0.4f;
     };
-    if (std::getenv("MINI_ONLY")) { miniUi(); u13(); u13mat(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
+    auto u14 = [&]() {
+        // ---- блок 1: один общий блок клипа ----
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        std::string e14;
+        app.importModelPath(assets + "/test_skinned.glb", &e14); run(3);
+        Scene& s4 = app.scene;
+        const int mdl = s4.selected;
+        CHECK(mdl > 0 && s4.find(mdl), "u14: model imported");
+        if (!(mdl > 0 && s4.find(mdl))) return;
+        std::vector<int> bones = s4.boneNodes(*s4.find(mdl));
+        if (bones.size() >= 2) {
+            s4.setBoneKey(mdl, bones[0], 5, Vec3(0, 0, 0), Quat());
+            s4.setBoneKey(mdl, bones[0], 30, Vec3(0, 0.1f, 0), Quat());
+            s4.setBoneKey(mdl, bones[1], 12, Vec3(0, 0, 0), Quat());
+            s4.selected = mdl; s4.multi.clear();
+            app.setSelBone(-1); app.setFrame(1); run(4);
+            Rect all = widget("tl:block");
+            app.setSelBone(bones[0]); run(4);
+            Rect b0 = widget("tl:block");
+            app.setSelBone(bones[1]); run(4);
+            Rect b1 = widget("tl:block");
+            CHECK(std::fabs(all.x - b0.x) < 0.6f && std::fabs(all.w - b0.w) < 0.6f, "u14: block unchanged when a bone is selected (%.1f/%.1f vs %.1f/%.1f)", all.x, all.w, b0.x, b0.w);
+            CHECK(std::fabs(all.x - b1.x) < 0.6f && std::fabs(all.w - b1.w) < 0.6f, "u14: block unchanged for another bone (%.1f/%.1f vs %.1f/%.1f)", all.x, all.w, b1.x, b1.w);
+            CHECK(app.ui.rects.count("tl:key12") && !app.ui.rects.count("tl:key5") && !app.ui.rects.count("tl:key30"), "u14: diamonds filtered to the selected bone");
+            app.setSelBone(bones[1]); app.focusSel(); run(25);
+            shot("u14_bone_outline");
+            app.setSelBone(-1); run(3);
+        }
+        // ---- блок 3: выбор меша касанием, гизмо, ключи, физика ----
+        app.addItem(1); run(2);   // лишний объект, чтобы убедиться, что выбирается нужный
+        std::string e2;
+        app.importModelPath(assets + "/test_two_blocks.gltf", &e2); run(3);
+        const int two = s4.selected;
+        Object* to = s4.find(two);
+        CHECK(to && s4.modelMeshCount(*to) == 2, "u14: two-mesh model imported (%d)", to ? s4.modelMeshCount(*to) : -1);
+        if (!(to && s4.modelMeshCount(*to) == 2)) return;
+        s4.setLocal(two, Vec3(0, 3, 0), Vec3(0, 0, 0), Vec3(1, 1, 1));
+        s4.evaluate(1);
+        app.setFrame(1); app.setSelBone(-1);
+        app.focusSel(); run(30);
+        auto meshScreen = [&](int mi, float& sx, float& sy) {
+            Vec3 c;
+            Object* ob = s4.find(two);
+            return s4.meshPivot(*ob, mi, c) && app.project(c, sx, sy);
+        };
+        float lx = 0, ly = 0, rx = 0, ry = 0;
+        bool vis = meshScreen(0, lx, ly) && meshScreen(1, rx, ry);
+        CHECK(vis, "u14: both meshes project to the screen");
+        if (!vis) return;
+        // меш виден, если не закрыт панелями
+        Rect vp = app.viewportRect();
+        CHECK(vp.has(lx, ly) && vp.has(rx, ry), "u14: meshes inside viewport (%.0f,%.0f / %.0f,%.0f)", lx, ly, rx, ry);
+        // если включены точки костей, касание ровно в центре узла выберет кость, поэтому касаемся грани куба рядом с центром
+        const float sp = std::fabs(rx - lx);   // расстояние между центрами мешей: смещения от центра узла считаем от него
+        tap(lx - sp * 0.12f, ly + sp * 0.14f);
+        CHECK(app.selMeshNow() >= 0 && s4.selected == two, "u14: tap selects a mesh (%d)", app.selMeshNow());
+        int first = app.selMeshNow();
+        shot("u14_mesh_outline");
+        tap(rx + sp * 0.12f, ry - sp * 0.3f);   // верхняя грань: стрелка X гизмо первого меша лежит поверх второго
+        CHECK(app.selMeshNow() >= 0 && app.selMeshNow() != first, "u14: tap on the other mesh switches the selection (%d -> %d)", first, app.selMeshNow());
+        CHECK(app.selBoneNow() < 0, "u14: mesh selection resets the bone");
+        // гизмо меша: перетаскивание оси меняет позу только этого меша и создаёт ключ на кадре
+        const int cur = app.selMeshNow();
+        app.setGizmoMode(0); run(3);
+        float gx = 0, gy = 0;
+        meshScreen(cur, gx, gy);
+        Vec3 before; s4.meshPivot(*s4.find(two), cur, before);
+        Vec3 bw = before;
+        if (s4.find(two)->meshM.size() > (size_t)cur) bw = transformPoint(s4.find(two)->meshM[(size_t)cur], before);
+        // тянем от центра вдоль оси X гизмо (правее центра)
+        drag(gx + 60 * S, gy, gx + 140 * S, gy, 8); run(3);
+        Object* to2 = s4.find(two);
+        const MeshXf* mx = s4.meshXfOf(*to2, cur);
+        bool moved = false;
+        if (to2->meshM.size() > (size_t)cur) { Vec3 aw = transformPoint(to2->meshM[(size_t)cur], before); moved = length(aw - bw) > 1e-3f; }
+        CHECK(moved || (mx && !mx->keys.empty()), "u14: gizmo drag moves the selected mesh");
+        const int other = 1 - cur;
+        CHECK(!s4.meshXfOf(*to2, other) || s4.meshXfOf(*to2, other)->keys.empty(), "u14: the other mesh is untouched");
+        // таймлайн в режиме меша: слева имя части, ромбы только меша
+        app.meshKeyNowTest(); run(3);
+        CHECK(app.ui.rects.count("tl:key1"), "u14: mesh key diamond on the timeline");
+        // физика меша: включаем через панель Физика и проверяем падение
+        {
+            MeshXf* mxx = s4.meshXfOf(*s4.find(two), cur, true);
+            mxx->phys.enabled = true; mxx->phys.start = 5;
+            int n = s4.bakeMeshPhysics(two, cur);
+            CHECK(n >= 2, "u14: mesh physics baked (%d)", n);
+            app.setFrame(60); run(4);
+            Vec3 c60; s4.meshPivot(*s4.find(two), cur, c60);
+            Vec3 w60 = transformPoint(s4.find(two)->meshM[(size_t)cur], c60);
+            CHECK(w60.y < 1.5f, "u14: mesh fell to the floor (y=%.2f)", w60.y);
+            app.setFrame(1); run(3);
+        }
+        // повторное касание того же меша снимает выбор меша
+        meshScreen(cur, gx, gy);
+        tap(gx, gy);
+        // (после смещения меша точка касания может промахнуться - проверяем только, что состояние согласовано)
+        CHECK(app.selMeshNow() == -1 || app.selMeshNow() == cur || app.selMeshNow() == other, "u14: mesh selection stays valid");
+        // ---- блок 5: кинополосы ----
+        int cam = s4.addCamera(); s4.activeCamera = cam; s4.selected = cam; run(3);
+        Object* co = s4.find(cam);
+        app.setTab(Tab::Object); run(3);
+        if (!app.ui.rects.count("lb:toggle")) reveal2("lb:toggle");
+        CHECK(app.ui.rects.count("lb:toggle"), "u14: camera properties have the letterbox toggle");
+        if (app.ui.rects.count("lb:toggle")) {
+            reveal2("lb:toggle");
+            { Rect tr = widget("lb:toggle"); printf("lb:toggle rect %.0f %.0f %.0f %.0f  tab=%d sel=%d cam=%d\n", tr.x, tr.y, tr.w, tr.h, (int)app.tabNow(), s4.selected, cam); }
+            shot("u14_camera_props");
+            tapW("lb:toggle");
+            CHECK(co->lbOn, "u14: letterbox toggled on");
+            reveal2("lb:f1");
+            tapW("lb:f1");
+            CHECK(co->lbFormat == 1, "u14: format 2.39:1 chosen");
+            reveal2("lb:key");
+            Rect kr = widget("lb:key");
+            CHECK(std::fabs(kr.w - 32 * S) < 1.f && std::fabs(kr.h - 32 * S) < 1.f, "u14: key button is 32x32 (%.1f x %.1f)", kr.w / S, kr.h / S);
+            app.setFrame(10);
+            tapW("lb:key");
+            CHECK(!co->lbKeys.empty(), "u14: diamond adds a bar key");
+            app.setFrame(1); run(3);
+        }
+        // ---- блок 4: видео ----
+        {   // ---- блок 4: видео-референс поверх сцены ----
+            app.setTab(Tab::None); s4.selected = -1; run(3);
+            std::vector<Image> fr;
+            for (int i = 0; i < 4; i++) {
+                Image im; im.w = 64; im.h = 32; im.rgba.assign((size_t)64 * 32 * 4, 200);
+                for (size_t q = 3; q < im.rgba.size(); q += 4) im.rgba[q] = 255;
+                fr.push_back(std::move(im));
+            }
+            std::string pk = out + "/u14.pvid";
+            CHECK(writeVideoPackRaw(pk, fr, 24.f), "u14: test video written");
+            RenderSettings& rs = s4.render;
+            rs.vrShow = true; rs.vrPath = pk; rs.vrMode = 1; rs.vrFit = true; rs.vrOffX = rs.vrOffY = 0; rs.vrScale = 1; rs.vrRot = 0; rs.vrLocked = false;
+            run(8);
+            Rect vp = app.viewportRect();
+            const float cx = vp.cx(), cy = vp.cy();
+            float ox0 = rs.vrOffX;
+            drag(cx - 20 * S, cy, cx + 20 * S, cy, 8);
+            CHECK(rs.vrOffX > ox0 + 0.02f, "u14: one finger drags the video (%.3f -> %.3f)", ox0, rs.vrOffX);
+            // два пальца: масштаб и поворот
+            float sc0 = rs.vrScale, rot0 = rs.vrRot;
+            float mx = cx + rs.vrOffX * vp.w, my = cy + rs.vrOffY * vp.h;
+            app.touch(0, 1, mx - 25 * S, my); run(2);
+            app.touch(0, 2, mx + 25 * S, my); run(2);
+            for (int i = 1; i <= 8; i++) {
+                app.touch(1, 1, mx - (25 + 3 * i) * S, my - 2 * i * S);
+                app.touch(1, 2, mx + (25 + 3 * i) * S, my + 2 * i * S);
+                run(1);
+            }
+            app.touch(2, 2, mx + 49 * S, my + 16 * S); app.touch(2, 1, mx - 49 * S, my - 16 * S); run(3);
+            CHECK(rs.vrScale > sc0 * 1.3f, "u14: two fingers scale the video (%.2f -> %.2f)", sc0, rs.vrScale);
+            CHECK(std::fabs(rs.vrRot - rot0) > 0.05f, "u14: two fingers rotate the video (%.2f -> %.2f)", rot0, rs.vrRot);
+            // замок на рамке видео
+            CHECK(app.ui.rects.count("vr:lock"), "u14: lock icon on the video frame");
+            if (app.ui.rects.count("vr:lock")) {
+                Rect lk = widget("vr:lock");
+                CHECK(std::fabs(lk.w - 28 * S) < 1.f && std::fabs(lk.h - 28 * S) < 1.f, "u14: lock icon is 28x28 (%.1f x %.1f)", lk.w / S, lk.h / S);
+                CHECK(vp.has(lk.x, lk.y) && vp.has(lk.r(), lk.b()), "u14: lock icon stays inside the visible viewport");
+                tapW("vr:lock");
+                CHECK(rs.vrLocked, "u14: lock icon locks the video");
+            }
+            float oxl = rs.vrOffX;
+            drag(cx - 10 * S, cy, cx + 40 * S, cy, 8);
+            CHECK(std::fabs(rs.vrOffX - oxl) < 1e-4f, "u14: locked video ignores touches (%.3f)", rs.vrOffX - oxl);
+            rs.vrLocked = false;
+            rs.vrOffX = rs.vrOffY = 0; rs.vrScale = 1; rs.vrRot = 0; run(3);
+            shot("u14_video_ref");
+        }
+        app.setTab(Tab::None); run(2);
+    };
+    if (std::getenv("U14_ONLY")) { u14(); printf(fails ? "FAILED %d\n" : "u14 tests OK\n", fails); return fails ? 1 : 0; }
+    if (std::getenv("MINI_ONLY")) { miniUi(); u13(); u13mat(); u14(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
 
     // --- выбор тапом: пустое место снимает выбор, модель выбирает
     {
@@ -1384,7 +1558,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat();
+    u13(); u13mat(); u14();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

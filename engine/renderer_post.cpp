@@ -406,6 +406,7 @@ void Renderer::drawVelocity(Scene& sc, PostSet& ps, const Mat4& vp, const Mat4& 
                     M = base * o.anim->world[ni];
                     PM = pbase * (havePrev ? ps0->nodeWorld[ni] : o.anim->world[ni]);
                 }
+                if ((size_t)mi < o.meshM.size()) { M = o.meshM[(size_t)mi] * M; PM = o.meshM[(size_t)mi] * PM; }
                 glUniformMatrix4fv(uM, 1, GL_FALSE, M.m);
                 glUniformMatrix4fv(uPM, 1, GL_FALSE, PM.m);
                 glUniform1i(uSk, skinned ? 1 : 0);
@@ -562,6 +563,8 @@ precision highp float;
 uniform sampler2D u_tex;
 uniform vec2 u_off; uniform vec2 u_scale; uniform float u_opacity; uniform int u_mode;
 uniform float u_exposure, u_contrast, u_sat, u_vig, u_outScale;
+uniform vec4 u_user;   // x,y - сдвиг центра (uv, Y вверх), z - масштаб, w - поворот по часовой
+uniform float u_ad; uniform int u_rot90; uniform vec2 u_flip;
 in vec2 v_uv; out vec4 o;
 vec3 acesInv(vec3 y){
   vec3 a = 2.43 * y - 2.51, b = 0.59 * y - 0.03, c = 0.14 * y;
@@ -569,7 +572,15 @@ vec3 acesInv(vec3 y){
   return max((-b - d) / (2.0 * a), 0.0);
 }
 void main(){
-  vec2 q = (v_uv - u_off) / u_scale;
+  vec2 uvp = v_uv - 0.5 - u_user.xy;
+  uvp.x *= u_ad;
+  float cs = cos(u_user.w), sn = sin(u_user.w);
+  uvp = vec2(cs * uvp.x - sn * uvp.y, sn * uvp.x + cs * uvp.y) / max(u_user.z, 0.01);
+  uvp.x /= u_ad;
+  vec2 q = (uvp + 0.5 - u_off) / u_scale;
+  if (u_flip.x > 0.5) q.x = 1.0 - q.x;
+  if (u_flip.y > 0.5) q.y = 1.0 - q.y;
+  for (int i = 0; i < 3; i++) { if (i < u_rot90) { vec2 c = q - 0.5; q = vec2(-c.y, c.x) + 0.5; } }
   bool inside = q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0;
   if (u_mode == 0) {
     if (!inside) { o = vec4(0.0); return; }
@@ -643,6 +654,7 @@ void Renderer::drawVideoRef(Scene& sc, bool background, int dstW, int dstH) {
     const RenderSettings& rs = sc.render;
     if (!vrP_ || !vrTex_ || dstW < 1 || dstH < 1) return;
     float ad = (float)dstW / dstH, av = (float)vrTexW_ / std::max(1, vrTexH_);
+    if (rs.vrRot90 & 1) av = 1.f / av;   // видео повёрнуто на 90°: меняются стороны
     float sx = 1.f, sy = 1.f;
     bool contain = rs.vrFit;
     if ((av > ad) == contain) sy = ad / av; else sx = av / ad;  // contain: вписать; иначе заполнить кадр с обрезкой
@@ -655,6 +667,10 @@ void Renderer::drawVideoRef(Scene& sc, bool background, int dstW, int dstH) {
     glUniform1i(U("u_tex"), 0);
     glUniform2f(U("u_off"), (1.f - sx) * 0.5f, (1.f - sy) * 0.5f);
     glUniform2f(U("u_scale"), sx, sy);
+    glUniform4f(U("u_user"), rs.vrOffX, -rs.vrOffY, rs.vrScale, rs.vrRot);
+    glUniform1f(U("u_ad"), ad);
+    glUniform1i(U("u_rot90"), rs.vrRot90 & 3);
+    glUniform2f(U("u_flip"), rs.vrFlipX ? 1.f : 0.f, rs.vrFlipY ? 1.f : 0.f);
     glUniform1f(U("u_opacity"), clampf(rs.vrOpacity, 0.f, 1.f));
     glUniform1i(U("u_mode"), background ? 1 : 0);
     glUniform1f(U("u_exposure"), std::pow(2.f, rs.exposure));

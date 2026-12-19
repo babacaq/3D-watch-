@@ -252,6 +252,72 @@ void App::panelPhysics(const Rect& r) {
         int cf = curFrame();
         PhysProps& ph = o->phys;
         auto refresh = [this]() { scene.resetEffects(); scene.evaluate((float)frameF_); scene.simulateTo(curFrame()); };
+        if (selMesh_ >= 0 && selMesh_ < scene.modelMeshCount(*o) && selBone_ < 0) {
+            // ---- физика выбранного меша: падение, пол, статичные препятствия; результат запекается в ключи меша ----
+            const int mi = selMesh_;
+            sectionLabel("Физика меша: " + meshLabelOf(*o, mi));
+            const MeshXf* mx = scene.meshXfOf(*o, mi);
+            MeshPhys mp = mx ? mx->phys : MeshPhys();
+            auto setPhys = [this, id, mi](const std::function<void(MeshPhys&)>& fn) {
+                Object* ob = scene.find(id);
+                if (!ob) return;
+                beginEdit();
+                MeshXf* x = scene.meshXfOf(*ob, mi, true);
+                fn(x->phys);
+                if (x->phys.enabled) scene.bakeMeshPhysics(id, mi); else scene.clearMeshBake(id, mi);
+                scene.evaluate((float)frameF_);
+                editStarted_ = false;
+            };
+            {
+                Rect t = row(42);
+                bool v = mp.enabled;
+                if (ui.toggle(t, "Физика меша включена", v)) setPhys([&](MeshPhys& q) { q.enabled = v; if (v && q.start <= scene.proj.frameStart) q.start = std::max(cf, scene.proj.frameStart); });
+            }
+            if (mp.enabled) {
+                Rect seg2 = row(40);
+                int k2 = ui.segmented(seg2, {"Коробка", "Шар"}, mp.shape);
+                if (k2 >= 0 && k2 != mp.shape) setPhys([&](MeshPhys& q) { q.shape = k2; });
+                Rect b = row(44);
+                if (ui.button(b, "Начать с текущего кадра (" + std::to_string(cf) + ")", 1, 13.5f)) setPhys([&](MeshPhys& q) { q.start = cf; });
+                {
+                    float st = (float)mp.start;
+                    Rect line = row(38);
+                    auto ap = [setPhys](float nv) { setPhys([&](MeshPhys& q) { q.start = std::max(0, (int)std::lround(nv)); }); };
+                    if (slide(line, "Кадр включения", st, 0, 0, "%.0f", 0.2f, ap)) ap(st);
+                }
+                auto mprop = [&](const char* lab, float MeshPhys::*fld, float lo, float hi) {
+                    float v = mp.*fld;
+                    Rect line = row(38);
+                    auto ap = [setPhys, fld, lo, hi](float nv) { setPhys([&](MeshPhys& q) { q.*fld = clampf(nv, lo, hi); }); };
+                    if (slide(line, lab, v, lo, hi, "%.2f", (hi - lo) / std::max(1.f, line.w / ui.S), ap)) ap(v);
+                };
+                mprop("Упругость (отскок)", &MeshPhys::bounce, 0.f, 1.f);
+                mprop("Трение", &MeshPhys::friction, 0.f, 1.5f);
+                {
+                    Rect t = row(40);
+                    bool v = mp.inherit;
+                    if (ui.toggle(t, "Сохранить скорость движения", v)) setPhys([&](MeshPhys& q) { q.inherit = v; });
+                }
+                {
+                    Rect t = row(40);
+                    bool v = mp.collide;
+                    if (ui.toggle(t, "Сталкиваться с препятствиями", v)) setPhys([&](MeshPhys& q) { q.collide = v; });
+                }
+                float vy = mp.vel.y;
+                Rect line = row(38);
+                auto apv = [setPhys](float nv) { setPhys([&](MeshPhys& q) { q.vel.y = clampf(nv, -25.f, 25.f); }); };
+                if (slide(line, "Толчок вверх (Y), м/с", vy, -25.f, 25.f, "%.1f", 50.f / std::max(1.f, line.w / ui.S), apv)) apv(vy);
+                Rect b2 = row(42);
+                if (ui.button(b2, "Запечь заново", 0, 13.5f)) setPhys([&](MeshPhys&) {});
+                mx = scene.meshXfOf(*o, mi);
+                Rect hint = row(54);
+                ui.label(hint, mx && mx->bakedFrom > 0 ? "Падение запечено в ключи меша: они видны на шкале времени. Пол на высоте 0; препятствия - объекты с физикой «Неподвижный»." : "Меш пока не падает: проверьте кадр включения.", 11, theme::textDim, 0);
+            } else {
+                Rect hint = row(54);
+                ui.label(hint, "Меш упадёт под тяжестью с выбранного кадра, отскочит от пола и неподвижных предметов. Результат запекается в ключи меша.", 11.5f, theme::textDim, 0);
+            }
+            sectionLabel("Физика всего объекта");
+        }
         {
             Rect t = row(42);
             bool v = ph.enabled;

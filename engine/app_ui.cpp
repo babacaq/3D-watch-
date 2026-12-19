@@ -702,6 +702,7 @@ void App::drawTimeline() {
     if (ui.iconBtn(addR, Icon::KeyAdd, false, nullptr, true) && sel) {
         beginEdit();
         if (boneMode) { boneKeyNow(); toast("Ключ позы: " + boneName(selBone_)); }
+        else if (isModel && selMesh_ >= 0) meshKeyNow();
         else if (scene.insertKey(sel->id, cf)) toast(isModel ? "Ключ положения всего тела (чтобы ключить кость, выберите её точкой)" : "Ключ положения");
         else toast("Ключ не создан");
         editStarted_ = false;
@@ -710,7 +711,7 @@ void App::drawTimeline() {
         if (!tlSel_.empty()) tlDeleteSel();
         else {
             beginEdit();
-            bool ok = boneMode ? scene.deleteBoneKey(sel->id, selBone_, cf) : scene.deleteKey(sel->id, cf);
+            bool ok = boneMode ? scene.deleteBoneKey(sel->id, selBone_, cf) : (isModel && selMesh_ >= 0) ? scene.deleteMeshKey(sel->id, selMesh_, cf) : scene.deleteKey(sel->id, cf);
             if (!ok) toast("На этом кадре нет ключа");
             editStarted_ = false;
         }
@@ -1749,6 +1750,52 @@ void App::panelObject(const Rect& r) {
                 Rect hint = row(44);
                 ui.label(hint, "Зум по ключам: поставьте ключ в начале с одним углом и в конце с другим - камера плавно наезжает или отъезжает без движения.", 11, theme::textDim, 0);
             }
+            {   // кинополосы: формат, паспарту (затемнение краёв во вьюпорте), ключ появления/исчезновения
+                sectionLabel("Кинополосы (Letterbox)");
+                Rect t = row(40);
+                bool on = o->lbOn;
+                if (ui.toggle(t, "Кинополосы (Letterbox)", on)) { beginEdit(); o->lbOn = on; scene.evalCameras((float)cf); editStarted_ = false; }
+                if (ui.record) ui.rects.emplace("lb:toggle", t);
+                if (o->lbOn) {
+                    Rect fr = row(38);
+                    int fk = ui.segmented(fr, {"16:9", "2.39:1", "4:3"}, o->lbFormat);
+                    if (fk >= 0 && fk != o->lbFormat) { beginEdit(); o->lbFormat = fk; editStarted_ = false; }
+                    if (ui.record) { ui.rects.emplace("lb:f0", cell(fr, 0, 3)); ui.rects.emplace("lb:f1", cell(fr, 1, 3)); ui.rects.emplace("lb:f2", cell(fr, 2, 3)); }
+                    float pv = o->lbPass * 100.f;
+                    Rect pr = row(38);
+                    char pl[64];
+                    std::snprintf(pl, sizeof pl, "Паспарту: %.0f%%", pv);
+                    auto ap = [this, id](float nv) { Object* ob = scene.find(id); if (!ob) return; beginEdit(); ob->lbPass = clampf(nv, 50.f, 100.f) / 100.f; };
+                    if (slide(pr, pl, pv, 50.f, 100.f, "", 50.f / std::max(1.f, pr.w / S), ap)) ap(pv);
+                    if (ui.record) ui.rects.emplace("lb:pass", pr);
+                    // ромб 32x32: ключ появления/исчезновения полос на текущем кадре (повторное нажатие меняет значение ключа)
+                    Rect kr = row(36);
+                    const float kb = 32 * S;
+                    Rect key(kr.r() - kb, kr.cy() - kb * 0.5f, kb, kb);
+                    bool has = false;
+                    for (auto& k : o->lbKeys) if (k.frame == cf) has = true;
+                    char ml[96];
+                    std::snprintf(ml, sizeof ml, "Полосы на кадре %d: %s", cf, o->lbNow > 0.5f ? "есть" : "нет");
+                    ui.label(Rect(kr.x, kr.y, kr.w - kb - 8 * S, kr.h), ml, 12.5f, theme::text, 0);
+                    if (ui.record) ui.rects.emplace("lb:key", key);
+                    if (ui.iconBtn(key, Icon::Key, has, nullptr, false)) {
+                        beginEdit();
+                        const float cur = o->lbNow > 0.5f ? 1.f : 0.f;
+                        if (o->lbKeys.empty() && cf > scene.proj.frameStart) { ScalarKey k0; k0.frame = scene.proj.frameStart; k0.v = cur; k0.ease = 1; o->lbKeys.push_back(k0); }
+                        bool found = false;
+                        for (auto& k : o->lbKeys) if (k.frame == cf) { k.v = k.v > 0.5f ? 0.f : 1.f; found = true; }
+                        if (!found) { ScalarKey k; k.frame = cf; k.v = cur > 0.5f ? 0.f : 1.f; k.ease = 1; o->lbKeys.push_back(k); std::sort(o->lbKeys.begin(), o->lbKeys.end(), [](const ScalarKey& a, const ScalarKey& b) { return a.frame < b.frame; }); }
+                        scene.evalCameras((float)cf);
+                        editStarted_ = false;
+                    }
+                    if (!o->lbKeys.empty()) {
+                        Rect cr = row(36);
+                        if (ui.button(cr, "Убрать ключи полос", 0, 12.5f)) { beginEdit(); o->lbKeys.clear(); scene.evalCameras((float)cf); editStarted_ = false; }
+                    }
+                    Rect hint = row(54);
+                    ui.label(hint, "Полосы видны в виде из камеры поверх сцены, но под интерфейсом, и не мешают касаниям. В PNG и MP4 они чисто чёрные по пропорциям выходного кадра. Ключ: полосы плавно выезжают или исчезают.", 11, theme::textDim, 0);
+                }
+            }
             propF(*o, "Тряска камеры", [](Object& x) -> float& { return x.shake; }, 0.f, 1.f, "%.2f", 0);
             if (o->shake > 0.f) propF(*o, "Скорость тряски", [](Object& x) -> float& { return x.shakeSpeed; }, 0.2f, 4.f, "%.1f", 0);
             {
@@ -2141,6 +2188,26 @@ void App::panelRender(const Rect& r) {
             Rect t2 = row(38);
             bool fit = rs.vrFit;
             if (ui.toggle(t2, "Вписать кадр целиком (без обрезки)", fit)) { beginEdit(); rs.vrFit = fit; editStarted_ = false; }
+            if (rs.vrMode != 0) {   // положение видео: жестами во вьюпорте (1 палец - перенос, 2 - масштаб и поворот) или кнопками
+                Rect fl = row(40);
+                if (ui.button(cell(fl, 0, 2), "Отразить ↔", rs.vrFlipX ? 1 : 0, 12.5f)) { beginEdit(); rs.vrFlipX = !rs.vrFlipX; editStarted_ = false; }
+                if (ui.button(cell(fl, 1, 2), "Отразить ↕", rs.vrFlipY ? 1 : 0, 12.5f)) { beginEdit(); rs.vrFlipY = !rs.vrFlipY; editStarted_ = false; }
+                if (ui.record) { ui.rects.emplace("vr:flipX", cell(fl, 0, 2)); ui.rects.emplace("vr:flipY", cell(fl, 1, 2)); }
+                Rect rr2 = row(40);
+                if (ui.button(cell(rr2, 0, 2), "Поворот 90°", 0, 12.5f)) { beginEdit(); rs.vrRot90 = (rs.vrRot90 + 1) & 3; editStarted_ = false; }
+                if (ui.button(cell(rr2, 1, 2), "Сбросить", 0, 12.5f)) {
+                    beginEdit();
+                    rs.vrOffX = rs.vrOffY = 0.f; rs.vrScale = 1.f; rs.vrRot = 0.f; rs.vrFlipX = rs.vrFlipY = false; rs.vrRot90 = 0;
+                    editStarted_ = false;
+                }
+                if (ui.record) { ui.rects.emplace("vr:rot90", cell(rr2, 0, 2)); ui.rects.emplace("vr:reset", cell(rr2, 1, 2)); }
+                Rect lk = row(38);
+                bool locked = rs.vrLocked;
+                if (ui.toggle(lk, "Зафиксировать видео", locked)) { beginEdit(); rs.vrLocked = locked; editStarted_ = false; }
+                if (ui.record) ui.rects.emplace("vr:lockToggle", lk);
+                Rect hint = row(40);
+                ui.label(hint, "Один палец по видео двигает его, два пальца меняют размер и поворот. Замок на рамке или этот переключатель пропускает касания в 3D-сцену.", 11, theme::textDim, 0);
+            }
         }
         Rect h = row(62);
         ui.label(h, "Кадр видео = (кадр таймлайна - 1 - сдвиг) × (fps видео / fps сцены). Режим «За сценой» заменяет небо и пол и отключает свечение, чтобы видео осталось точным. Видео разбирается аппаратным декодером в несколько потоков, до 720p и 60 секунд.", 11, theme::textDim, 0);

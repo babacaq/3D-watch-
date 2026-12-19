@@ -34,3 +34,4 @@ jobs:
         with:
           name: PrismLab-apk
           path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 3

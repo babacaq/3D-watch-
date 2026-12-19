@@ -182,6 +182,7 @@ private:
     GLuint pbr_ = 0, depthP_ = 0, beam_ = 0, sky_ = 0, ssao_ = 0, blur_ = 0, down_ = 0, up_ = 0, tone_ = 0, fxaa_ = 0, acc_ = 0;
     Locs L_, dL_, mL_;
     GLuint maskP_ = 0, outlineP_ = 0;
+    GLint maskJsel_ = -1, maskUseSel_ = -1;
     Target mask_;
     GLuint emptyVao_ = 0;
     GLuint weatherP_ = 0;
@@ -204,6 +205,9 @@ private:
     VideoRef vref_;
     GLuint vrP_ = 0, vrTex_ = 0;
     int vrTexW_ = 0, vrTexH_ = 0, vrIdx_ = -1;
+public:
+    float videoRefAspect() const { return vrTexH_ > 0 ? (float)vrTexW_ / (float)vrTexH_ : 0.f; }   // 0 - видео не загружено
+private:
     bool vrBg_ = false, vrFg_ = false;   // в этом кадре видео рисуется за сценой / поверх
     GLuint unscaledTex_ = 0;  // результат постобработки из накопителя (без масштаба вывода)
     Mat4 lastLightVP_;
