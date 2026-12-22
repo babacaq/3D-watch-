@@ -328,10 +328,20 @@ PostFx Renderer::postFromSettings(Scene& sc, const View& v, bool exportMode) {
     fx.mb = (exportMode ? r.mbExport : r.mbView) && r.mbShutter > 0.001f && mbSt > 0.001f;
     fx.dof = exportMode ? r.dofExport : r.dofView;
     fx.shutter = r.mbShutter; fx.mbStrength = mbSt;
+    const FxNow& cn = sc.fxNow;   // FX-клипы включают эффект на время клипа, даже если он выключен в «Рендер»
+    if (cn.v[FXC_MOTION_BLUR] > 0.001f) {
+        fx.mb = true; fx.shutter = std::max(0.5f, r.mbShutter);
+        fx.mbStrength = (exportMode ? r.mbExport : r.mbView) ? std::max(mbSt, cn.v[FXC_MOTION_BLUR]) : cn.v[FXC_MOTION_BLUR];
+    }
     fx.mbSamples = clampf((float)r.mbSamples, 6.f, 8.f);
     fx.fstop = std::max(0.7f, r.dofFStop);
     fx.focus = std::max(0.2f, r.dofFocus);
     fx.dofSamples = (int)clampf((float)r.dofSamples, 8.f, 12.f);
+    if (cn.v[FXC_DOF] > 0.001f) {
+        float fs = 16.f / (1.f + 5.f * cn.v[FXC_DOF]);
+        fx.fstop = fx.dof ? std::min(std::max(0.7f, r.dofFStop), fs) : fs;
+        fx.dof = true;
+    }
     float d = 0;
     if (fx.dof && r.dofAuto && autofocusDistance(sc, v, d)) fx.focus = d;
     return fx;

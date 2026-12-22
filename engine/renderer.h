@@ -183,6 +183,9 @@ private:
     Locs L_, dL_, mL_;
     GLuint maskP_ = 0, outlineP_ = 0;
     GLint maskJsel_ = -1, maskUseSel_ = -1;
+    bool vpSolid_ = false;                 // быстрый вьюпорт (Solid): без теневых проходов, DoF и Motion Blur
+    bool cullOn_ = false; Mat4 cullVP_;    // отсечение по пирамиде видимости в основных проходах вьюпорта
+    int cullStat_ = 0, drawStat_ = 0;      // сколько мешей отсечено / нарисовано в последнем кадре (для проверки)
     Target mask_;
     GLuint emptyVao_ = 0;
     GLuint weatherP_ = 0;
@@ -206,6 +209,11 @@ private:
     GLuint vrP_ = 0, vrTex_ = 0;
     int vrTexW_ = 0, vrTexH_ = 0, vrIdx_ = -1;
 public:
+    GLuint previewTexture(const std::string& path) { return imageTexture(path, true); }   // миниатюра картинки материала в интерфейсе
+    void setViewportSolid(bool b) { vpSolid_ = b; }
+    bool viewportSolid() const { return vpSolid_; }
+    int cullSkipped() const { return cullStat_; }
+    int meshesDrawn() const { return drawStat_; }
     float videoRefAspect() const { return vrTexH_ > 0 ? (float)vrTexW_ / (float)vrTexH_ : 0.f; }   // 0 - видео не загружено
 private:
     bool vrBg_ = false, vrFg_ = false;   // в этом кадре видео рисуется за сценой / поверх

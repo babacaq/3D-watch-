@@ -28,10 +28,42 @@ constexpr int kFxKinds = 14;
 // Вспышка выстрела: 0 пистолет, 1 дробовик, 2 автомат. Кровь: 0 брызги (удар), 1 течёт (рана).
 constexpr int kMuzzleVariants = 3;
 
+// Кривая замедления сегмента между ключами: ease 0 линейная, 1 плавная, 2 ступенька, 3 кубическая Безье с
+// касательными (x1,y1,x2,y2) как в CSS cubic-bezier: x - доля времени сегмента, y - доля значения (может выходить за 0..1).
+inline float bezierEase(const float* bz, float t) {
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    const float x1 = bz[0], y1 = bz[1], x2 = bz[2], y2 = bz[3];
+    auto X = [&](float s) { float a = 1.f - s; return 3.f * a * a * s * x1 + 3.f * a * s * s * x2 + s * s * s; };
+    auto Y = [&](float s) { float a = 1.f - s; return 3.f * a * a * s * y1 + 3.f * a * s * s * y2 + s * s * s; };
+    float lo = 0.f, hi = 1.f, s = t;
+    for (int i = 0; i < 28; i++) {   // X(s) монотонна при x1,x2 в 0..1: делим отрезок пополам
+        s = (lo + hi) * 0.5f;
+        if (X(s) < t) lo = s; else hi = s;
+    }
+    return Y(s);
+}
+inline float easeCurve(int ease, const float* bz, float t) {
+    if (ease == 2) return 0.f;
+    if (ease == 1) return t * t * (3.f - 2.f * t);
+    if (ease == 3 && bz) return bezierEase(bz, t);
+    return t;
+}
+// Пресеты кривых для ключей (graph editor): линейная, плавная (Ease In-Out), резкий удар (Ease Out).
+struct EasePreset { int ease; float bz[4]; };
+inline EasePreset easePreset(int i) {
+    switch (i) {
+        case 0: return {0, {0.f, 0.f, 1.f, 1.f}};
+        case 1: return {3, {0.42f, 0.f, 0.58f, 1.f}};
+        case 2: return {3, {0.05f, 0.85f, 0.25f, 1.f}};
+        default: return {2, {0.f, 0.f, 1.f, 1.f}};
+    }
+}
+
 struct TKey {
     int frame = 1;
     Vec3 t, r, s{1, 1, 1};  // r - углы Эйлера XYZ в радианах (как в Blender)
-    int ease = 1;           // интерполяция до следующего ключа: 0 линейная, 1 плавная, 2 ступенька
+    int ease = 1;           // интерполяция до следующего ключа: 0 линейная, 1 плавная, 2 ступенька, 3 Безье (см. bz)
+    float bz[4] = {0.42f, 0.f, 0.58f, 1.f};
 };
 struct ParentKey {
     int frame = 1;
@@ -56,10 +88,41 @@ struct BoneKey {
     Vec3 t;
     Quat r;
     int ease = 1;
+    float bz[4] = {0.42f, 0.f, 0.58f, 1.f};
 };
 struct BoneTrack {
     int node = -1;
     std::vector<BoneKey> keys;
+};
+
+// IK-контроллер кости. kind 0: двухзвенный (бедро-колено-стопа, плечо-локоть-кисть) с целью и полюсом (Pole Target);
+// kind 1: Aim / Look-At - одна кость `root` разворачивается на цель. target и pole задаются в МИРОВЫХ координатах.
+// Ключ материала объекта: цвет, металличность, шероховатость и прозрачность (0-100) меняются во времени вместе.
+struct MatKey {
+    int frame = 1;
+    float color[3] = {1, 1, 1};
+    float metallic = 0.f, roughness = 0.5f, transp = 0.f;
+};
+// Материал отдельного слота (меша): свои цвет/металличность/шероховатость/прозрачность и своя картинка вместо текстуры.
+struct MeshMat {
+    int mesh = 0;
+    bool tint = false;                 // true: параметры ниже заменяют материал меша
+    float color[3] = {1, 1, 1};
+    float metallic = 0.f, roughness = 0.5f, transp = 0.f;
+    std::string texPath;               // непустой: картинка вместо текстуры меша
+};
+
+struct IkKey {
+    int frame = 1;
+    Vec3 target, pole;
+};
+struct IkChain {
+    bool enabled = false;
+    int kind = 0;
+    int root = -1, mid = -1, tip = -1;
+    Vec3 target, pole;
+    float weight = 1.f;
+    std::vector<IkKey> keys;
 };
 
 // Физика твёрдого тела: включается с выбранного кадра, до него объект идёт по ключам.
@@ -260,6 +323,11 @@ struct Object {
     SecondaryProps sec;
     ClothProps cloth;
     std::vector<BoneTrack> boneTracks;
+    std::vector<IkChain> ik;
+    std::vector<MatKey> matKeys;       // ключи материала всего объекта
+    std::vector<MeshMat> meshMat;      // материалы отдельных слотов
+    std::string texOverride;           // картинка вместо текстур всех мешей (напрямую из галереи)
+    const MeshMat* meshMatFor(int mi) const { for (const auto& m : meshMat) if (m.mesh == mi) return &m; return nullptr; }
 
     // ---- вычисляется при evaluate() ----
     Mat4 world;
@@ -272,6 +340,25 @@ struct Object {
 // Погода: сила (0..1) можно менять по ключам, например дождь начинается на 30-м кадре.
 enum class Weather { None = 0, Rain = 1, Snow = 2, Fog = 3, Storm = 4, Sand = 5 };
 struct WeatherKey { int frame = 1; float amount = 1.f; };
+// ---- FX-клипы на таймлайне: временные эффекты движка с началом/концом, силой и плавным появлением/затуханием
+enum FxClipKind { FXC_MOTION_BLUR = 0, FXC_DOF, FXC_SHAKE, FXC_FLASH, FXC_BARS, FXC_STAINS, FXC_VIGNETTE, FXC_GLOW, FXC_DESAT, FXC_FADE, FXC_COUNT };
+struct FxClip {
+    int id = 0, kind = 0;
+    int start = 1, end = 24;         // кадры (включительно)
+    float strength = 1.f;            // 0..1
+    int fadeIn = 4, fadeOut = 4;     // кадры плавного нарастания и затухания
+};
+// Сила клипа на кадре f (0, если клип не активен): ступенька с линейными краями Fade In / Fade Out, умноженная на strength.
+inline float fxClipEnv(const FxClip& c, float f) {
+    if (f < (float)c.start || f > (float)c.end) return 0.f;
+    float w = 1.f;
+    if (c.fadeIn > 0) w = std::min(w, (f - (float)c.start + 1.f) / (float)(c.fadeIn + 1));
+    if (c.fadeOut > 0) w = std::min(w, ((float)c.end - f + 1.f) / (float)(c.fadeOut + 1));
+    return std::max(0.f, std::min(1.f, w)) * std::max(0.f, std::min(1.f, c.strength));
+}
+// Суммарное действие клипов на текущем кадре (вычисляется в Scene::evaluate, не сохраняется)
+struct FxNow { float v[FXC_COUNT] = {0}; bool any() const { for (float x : v) if (x > 0.001f) return true; return false; } };
+
 struct TodKey { int frame = 1; float hours = 12.f; };  // время суток, часы; между ключами время идёт вперёд (18 -> 6 через ночь)
 
 // Звуковая дорожка: файл (WAV, Java переводит mp3/m4a/ogg), положение на шкале, обрезка, громкость, фейды.
@@ -363,6 +450,9 @@ struct RenderSettings {
     bool vrFlipX = false, vrFlipY = false;
     int vrRot90 = 0;                    // поворот кнопкой «Поворот 90°», 0..3
     bool vrLocked = false;              // «Зафиксировать видео»: касания проходят сквозь него в 3D-сцену
+    // FX-клипы («+» на таймлайне)
+    std::vector<FxClip> fxClips;
+    int fxClipNext = 1;
 };
 
 struct ProjectSettings {
@@ -418,6 +508,7 @@ public:
     // Видео -> R6: ключи костей из точек позы (pose_world_landmarks). Возвращает число ключевых кадров, 0 при ошибке.
     void evalMaterialKeys(float f);
     void evalCameras(float f);
+    void evalFxClips(float f);
     // полосы активной камеры для кадра с пропорциями outAspect (ширина/высота): доля высоты сверху и снизу, доля ширины по бокам, паспарту
     bool letterboxFor(float outAspect, float& barV, float& barH, float& pass) const;
     static float letterboxAspect(int format) { return format == 1 ? 2.39f : format == 2 ? 4.f / 3.f : 16.f / 9.f; }
@@ -428,6 +519,12 @@ public:
     int addLight(LightKind k);
     int addCamera();
     int addEffect(FxKind k);
+    FxNow fxNow;   // FX-клипы на текущем кадре
+    int addFxClip(int kind, int start, int end);             // id нового клипа
+    FxClip* fxClipById(int id);
+    bool removeFxClip(int id);
+    static const char* fxClipName(int kind);
+    static float fxClipDefaultStrength(int kind);
     int addGlass();
     int addVideoScreen(bool tv);  // телевизор или тонкая видео-панель
     bool setVideo(int id, const std::string& packPath, const std::string& label, std::string* err = nullptr);
@@ -488,6 +585,22 @@ public:
     bool boneFromWorld(const Object& o, int node, const Quat& rw, const Vec3& worldMove, const Vec3& t0, const Quat& d0, Vec3& tOut, Quat& dOut) const;
     bool boneWorldPos(const Object& o, int node, Vec3& p) const;  // положение сустава в мире
 
+    // ---- IK / FK ----
+    // Цепочка находится по кончику (two-bone: стопа/кисть) или по кости (aim). -1, если нет.
+    int ikIndex(const Object& o, int node) const;
+    // Включить IK на кости: поза не прыгает (цель и полюс берутся из текущего FK). kind: 0 двухзвенный, 1 aim.
+    bool ikEnable(int id, int node, int kind);
+    // Выключить IK: текущие повороты костей цепочки записываются в FK-ключи на кадре frame, поза остаётся прежней.
+    bool ikDisable(int id, int chain, int frame);
+    // Двигает цель/полюс: без ключей меняет статичные значения, с ключами - пишет ключ на кадре frame.
+    bool ikSetTarget(int id, int chain, const Vec3& target, const Vec3* pole, int frame);
+    bool ikKeyAt(const Object& o, int chain, int frame) const;
+    bool ikSetKey(int id, int chain, int frame);   // ключ с тем, что показано сейчас
+    bool ikDeleteKey(int id, int chain, int frame);
+    void ikTargetsAt(const IkChain& c, float f, Vec3& target, Vec3& pole) const;
+    // Решение IK для всех включённых цепочек объекта: поправки костей поверх FK, затем матрицы пересчитываются.
+    void ikApply(Object& o, float f);
+
     // ---- физика ----
     void setPhysicsDeferred(bool d) { deferBake_ = d; }  // пока палец на экране (тянут гизмо, ползунок) физика не пересчитывается, это убирает лаги
     bool physicsStale() const { return deferBake_ && phys_.valid && phys_.sig != physSignature(); }
@@ -515,6 +628,12 @@ public:
     bool meshPivot(const Object& o, int mi, Vec3& out) const;
     // Габариты меша в мировых осях (в текущей позе, без смещения меша).
     bool meshBounds(const Object& o, int mi, Vec3& lo, Vec3& hi) const;
+    // Отсоединение меша: запекает меш в текущей позе (скиннинг и смещение меша учтены) в новую статичную модель,
+    // вершины в мировых координатах относительно центра AABB (Origin to AABB Center). center - мировой центр.
+    std::unique_ptr<Model> bakeMeshModel(const Object& o, int mi, Vec3& center) const;
+    // Новый самостоятельный корневой объект на месте меша. keepOriginal=false: меш скрывается в исходной модели (Separate),
+    // true: исходная модель не меняется (умное копирование). source - файл, из которого проект загрузит модель.
+    int separateMesh(int id, int mi, bool keepOriginal, const std::string& source);
     static TKey meshPoseAt(const MeshXf* x, float f);        // поза по ключам (единичная, если ключей нет)
     MeshXf* meshXfOf(Object& o, int mi, bool create);
     const MeshXf* meshXfOf(const Object& o, int mi) const;

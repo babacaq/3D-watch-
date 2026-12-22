@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 
 #include "glb_export.h"
+#include "json.h"
 #include "importer.h"
 #include "geometry.h"
 #include "r6.h"
@@ -1663,6 +1665,275 @@ int main(int argc, char** argv) {
         const Object* c3 = nullptr;
         for (auto& op : s3.objects) if (op->type == ObjType::Camera && op->lbOn) c3 = op.get();
         CHECK(c3 && c3->lbFormat == 2 && std::fabs(c3->lbPass - 0.6f) < 1e-3f, "u14: letterbox persisted");
+    }
+
+    // --- Update15: кэш скиннинга, IK/FK ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 120; s.proj.fps = 24;
+        int id = s.addModel(makeRig(false), "rig", "Rig");
+        Object* o = s.find(id);
+        s.evaluate(5);
+        int h0 = o->anim->cacheHits, m0 = o->anim->cacheMisses;
+        s.evaluate(5);
+        CHECK(o->anim->cacheHits == h0 + 1 && o->anim->cacheMisses == m0, "u15: skinning cache hit on same frame (%d/%d)", o->anim->cacheHits - h0, o->anim->cacheMisses - m0);
+        s.setBoneKey(id, 1, 5, Vec3(), quatEuler(0.3f, 0, 0));   // поза кости меняет подпись -> пересчёт
+        CHECK(o->anim->cacheMisses > m0, "u15: bone pose invalidates cache");
+        s.clearBone(id, 1);
+        // IK: левая нога
+        int hips = -1, legL = -1, footL = -1;
+        const Model& m = *s.models[o->model].model;
+        for (size_t i = 0; i < m.nodes.size(); i++) { if (m.nodes[i].name == "Hips") hips = (int)i; if (m.nodes[i].name == "LegL") legL = (int)i; if (m.nodes[i].name == "FootL") footL = (int)i; }
+        s.setLocal(id, {1, 0, 2}, {0, 0.4f, 0}, {1, 1, 1});
+        s.evaluate(1);
+        Vec3 f0;
+        s.boneWorldPos(*o, footL, f0);
+        CHECK(s.ikEnable(id, footL, 0), "u15: ik enable");
+        Vec3 f1;
+        s.boneWorldPos(*o, footL, f1);
+        CHECK(near3(f0, f1, 2e-3f), "u15: no pose jump on enable (%f %f %f vs %f %f %f)", f0.x, f0.y, f0.z, f1.x, f1.y, f1.z);
+        int ci = s.ikIndex(*o, footL);
+        CHECK(ci >= 0 && o->ik[(size_t)ci].enabled && o->ik[(size_t)ci].root == hips && o->ik[(size_t)ci].mid == legL, "u15: chain bones");
+        Vec3 tg = o->ik[(size_t)ci].target + Vec3(0.08f, 0.1f, 0.05f);
+        s.ikSetTarget(id, ci, tg, nullptr, 1);
+        Vec3 f2;
+        s.boneWorldPos(*o, footL, f2);
+        CHECK(near3(f2, tg, 5e-3f), "u15: foot reaches target (%f %f %f vs %f %f %f)", f2.x, f2.y, f2.z, tg.x, tg.y, tg.z);
+        // цель за пределами досягаемости: нога вытягивается к цели, длины костей не меняются
+        Vec3 far = o->ik[(size_t)ci].target + Vec3(0, 5, 0);
+        s.ikSetTarget(id, ci, far, nullptr, 1);
+        Vec3 pa, pb, pc;
+        s.boneWorldPos(*o, hips, pa); s.boneWorldPos(*o, legL, pb); s.boneWorldPos(*o, footL, pc);
+        Vec3 f3a, f3b;
+        s.ikSetTarget(id, ci, tg, nullptr, 1);
+        Vec3 qa, qb, qc;
+        s.boneWorldPos(*o, hips, qa); s.boneWorldPos(*o, legL, qb); s.boneWorldPos(*o, footL, qc);
+        CHECK(std::fabs(length(pb - pa) - length(qb - qa)) < 1e-3f && std::fabs(length(pc - pb) - length(qc - qb)) < 1e-3f, "u15: bone lengths kept");
+        // ключ IK: цель на кадре 30 другая, между ключами интерполяция
+        s.ikSetKey(id, ci, 1);
+        Vec3 tg2 = tg + Vec3(0.2f, 0.f, 0.f);
+        s.ikSetTarget(id, ci, tg2, nullptr, 30);
+        CHECK(s.ikKeyAt(*o, ci, 1) && s.ikKeyAt(*o, ci, 30), "u15: ik keys");
+        s.evaluate(15);
+        Vec3 tm, pm;
+        s.ikTargetsAt(o->ik[(size_t)ci], 15.f, tm, pm);
+        CHECK(std::fabs(tm.x - (tg.x + 0.2f * 14.f / 29.f)) < 1e-3f, "u15: ik key interpolation");
+        // сохранение/загрузка
+        std::string js = s.saveProject();
+        Scene s2;
+        std::string e2;
+        CHECK(s2.loadProject(js, &e2), "u15: reload (%s)", e2.c_str());
+        const Object* o2 = nullptr;
+        for (auto& op : s2.objects) if (op->type == ObjType::Model) o2 = op.get();
+        CHECK(o2 && o2->ik.size() == 1 && o2->ik[0].enabled && o2->ik[0].keys.size() == 2 && o2->ik[0].tip == footL, "u15: ik persisted");
+        // выключение IK: поза остаётся, FK-ключи записаны
+        s.evaluate(30);
+        Vec3 g0;
+        s.boneWorldPos(*o, footL, g0);
+        CHECK(s.ikDisable(id, ci, 30), "u15: ik disable");
+        Vec3 g1;
+        s.boneWorldPos(*o, footL, g1);
+        CHECK(near3(g0, g1, 3e-3f), "u15: pose kept after IK off (%f %f %f vs %f %f %f)", g0.x, g0.y, g0.z, g1.x, g1.y, g1.z);
+        CHECK(s.boneHasKey(*o, hips, 30) && s.boneHasKey(*o, legL, 30), "u15: FK keys written");
+        // Aim: кость ArmR смотрит на цель
+        int armR = -1;
+        for (size_t i = 0; i < m.nodes.size(); i++) if (m.nodes[i].name == "ArmR") armR = (int)i;
+        s.evaluate(1);
+        CHECK(s.ikEnable(id, armR, 1), "u15: aim enable");
+        int ai = s.ikIndex(*o, armR);
+        Vec3 ap;
+        s.boneWorldPos(*o, armR, ap);
+        Vec3 at = ap + Vec3(0, 2, 0);
+        s.ikSetTarget(id, ai, at, nullptr, 1);
+        Vec3 hp;
+        int handR = -1;
+        for (size_t i = 0; i < m.nodes.size(); i++) if (m.nodes[i].name == "HandR") handR = (int)i;
+        s.boneWorldPos(*o, handR, hp);
+        Vec3 dd = normalize(hp - ap);
+        CHECK(dd.y > 0.99f, "u15: aim bone points at target (%f)", dd.y);
+    }
+
+    // --- Update15: отсоединение меша, умное копирование ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 24; s.proj.fps = 24;
+        int id = s.addModel(makeRig(false), "rig", "Rig");
+        Object* o = s.find(id);
+        s.setBoneKey(id, 0, 1, Vec3(), Vec3(0, 0, 0).x == 0 ? quatEuler(0.f, 0.f, 0.f) : Quat());
+        s.setBoneKey(id, 0, 10, Vec3(0.3f, 0, 0), quatEuler(0.f, 0.5f, 0.f));   // тело повёрнуто: меш запекается в позе
+        s.setLocal(id, {2, 0, 1}, {0, 0.3f, 0}, {1.5f, 1.5f, 1.5f});
+        s.evaluate(10);
+        Vec3 lo0, hi0;
+        CHECK(s.meshBounds(*o, 0, lo0, hi0), "u15: skinned mesh bounds");
+        int nid = s.separateMesh(id, 0, false, "sep_test.glb");
+        Object* n = s.find(nid);
+        CHECK(n && nid != id && n->parents.empty() && n->keys.empty(), "u15: separated object is a free root");
+        o = s.find(id);
+        CHECK(std::find(o->hideMesh.begin(), o->hideMesh.end(), 0) != o->hideMesh.end(), "u15: original mesh hidden after separate");
+        Vec3 lo1, hi1;
+        CHECK(n && s.meshBounds(*n, 0, lo1, hi1), "u15: separated bounds");
+        CHECK(near3(lo0, lo1, 2e-3f) && near3(hi0, hi1, 2e-3f), "u15: separated mesh keeps world place (%f,%f,%f vs %f,%f,%f)", lo0.x, lo0.y, lo0.z, lo1.x, lo1.y, lo1.z);
+        CHECK(near3(n->t, (lo0 + hi0) * 0.5f, 2e-3f), "u15: origin at AABB centre");
+        const Model& nm = *s.models[(size_t)n->model].model;
+        CHECK(nm.skins.empty() && nm.meshes.size() == 1 && nm.meshes[0].skin == -1, "u15: skinning removed");
+        // без костей: поворот тела на другом кадре не двигает отсоединённый меш
+        s.evaluate(1);
+        Vec3 lo2, hi2;
+        s.meshBounds(*s.find(nid), 0, lo2, hi2);
+        CHECK(near3(lo1, lo2, 1e-4f), "u15: separated mesh ignores the old skeleton");
+        // файл: экспорт и повторный импорт дают тот же меш
+        GlbOptions go;
+        go.f0 = go.f1 = 10; go.mesh = true; go.rootMotion = false;
+        std::vector<uint8_t> glb;
+        std::string ge;
+        CHECK(exportSkeletalGlb(s, nid, go, glb, ge), "u15: separated mesh exports (%s)", ge.c_str());
+        FileReader none = [](const std::string&, std::vector<uint8_t>&) { return false; };
+        auto back = importModel("sep.glb", glb.data(), glb.size(), none, &ge);
+        CHECK(back && back->triangles() == nm.triangles() && back->meshes.size() == 1, "u15: separated mesh survives GLB round trip (%zu vs %zu)", back ? back->triangles() : 0, nm.triangles());
+        if (back) {
+            Vec3 sz0 = nm.bmax - nm.bmin, sz1 = back->bmax - back->bmin;
+            CHECK(near3(sz0, sz1, 5e-3f), "u15: round trip keeps size");
+        }
+        // умное копирование: оригинал остаётся целым
+        s.evaluate(10);
+        int nObj = (int)s.objects.size();
+        int cid = s.separateMesh(id, 1, true, "copy_test.glb");
+        CHECK(cid >= 0 && (int)s.objects.size() == nObj + 1, "u15: smart copy adds object");
+        CHECK(std::find(s.find(id)->hideMesh.begin(), s.find(id)->hideMesh.end(), 1) == s.find(id)->hideMesh.end(), "u15: smart copy keeps original mesh visible");
+        // проект сохраняется вместе с новым объектом
+        std::string js = s.saveProject();
+        Scene s2;
+        std::string e2;
+        s2.modelLoader = [&](const std::string&) -> std::unique_ptr<Model> {
+            std::string e3;
+            return importModel("x.glb", glb.data(), glb.size(), none, &e3);
+        };
+        CHECK(s2.loadProject(js, &e2), "u15: reload with separated meshes (%s)", e2.c_str());
+        bool fitId = false;
+        for (auto& op : s2.objects) if (op->name == s.find(nid)->name) fitId = near3(transformPoint(op->fit, {1, 2, 3}), {1, 2, 3}, 1e-5f);
+        CHECK(fitId, "u15: fit stays identity after reload (no double scaling)");
+    }
+
+    // --- Update15: FX-клипы ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 120; s.proj.fps = 24;
+        int cam = s.addCamera();
+        (void)cam;
+        int c1 = s.addFxClip(FXC_FLASH, 10, 19);
+        int c2 = s.addFxClip(FXC_SHAKE, 30, 60);
+        FxClip* k1 = s.fxClipById(c1);
+        CHECK(k1 && c1 != c2 && k1->kind == FXC_FLASH, "u15: fx clip created");
+        s.evaluate(5);
+        CHECK(s.fxNow.v[FXC_FLASH] == 0.f && !s.fxNow.any(), "u15: no fx outside clips");
+        k1->fadeIn = 0; k1->fadeOut = 5; k1->strength = 1.f;
+        s.evaluate(10);
+        float e10 = s.fxNow.v[FXC_FLASH];
+        s.evaluate(19);
+        float e19 = s.fxNow.v[FXC_FLASH];
+        CHECK(e10 > 0.99f && e19 < e10 && e19 > 0.f, "u15: flash decays by Fade Out (%f -> %f)", e10, e19);
+        s.evaluate(20);
+        CHECK(s.fxNow.v[FXC_FLASH] == 0.f, "u15: clip ends after its last frame");
+        s.fxClipById(c2)->fadeIn = 6;
+        s.evaluate(30);
+        float a30 = s.fxNow.v[FXC_SHAKE];
+        s.evaluate(45);
+        float a45 = s.fxNow.v[FXC_SHAKE];
+        CHECK(a30 < a45 && a45 > 0.5f, "u15: Fade In ramps up (%f -> %f)", a30, a45);
+        // трим и перенос
+        s.fxClipById(c2)->start = 40; s.fxClipById(c2)->end = 50;
+        s.evaluate(35);
+        CHECK(s.fxNow.v[FXC_SHAKE] == 0.f, "u15: trimmed clip inactive before start");
+        // сохранение проекта
+        std::string js = s.saveProject();
+        Scene s2;
+        std::string e;
+        CHECK(s2.loadProject(js, &e), "u15: fx project reload (%s)", e.c_str());
+        CHECK(s2.render.fxClips.size() == 2 && s2.render.fxClips[1].start == 40 && s2.render.fxClips[1].end == 50 && s2.render.fxClips[1].fadeIn == 6, "u15: fx clips persisted");
+        CHECK(s2.fxClipById(c1) && s2.render.fxClipNext > c2, "u15: fx ids persisted");
+        CHECK(s2.removeFxClip(c1) && s2.render.fxClips.size() == 1, "u15: fx clip removed");
+    }
+
+    // --- Update15: GLB для Godot 4 ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 24; s.proj.fps = 24;
+        int id = s.addModel(makeRig(true), "rig", "Rig");
+        Object* o = s.find(id);
+        Model& mm = *s.models[o->model].model;
+        int nb = 0;
+        for (auto& nd : mm.nodes) if (nd.name == "HandR" || nd.name == "ArmR") { nd.name = "Arm.L:x"; nb++; }   // одинаковые и запрещённые имена
+        CHECK(nb == 2, "u15: glb test renamed two arms");
+        int footL = -1;
+        for (size_t i = 0; i < mm.nodes.size(); i++) if (mm.nodes[i].name == "FootL") footL = (int)i;
+        s.evaluate(1);
+        CHECK(s.ikEnable(id, footL, 0), "u15: glb ik enable");
+        o = s.find(id);
+        int ci = s.ikIndex(*o, footL);
+        s.ikSetTarget(id, ci, o->ik[(size_t)ci].target + Vec3(0.1f, 0.12f, 0.f), nullptr, 1);
+        o->hideMesh.push_back(0);   // скрытый меш не должен попасть в файл
+        GlbOptions go; go.f0 = 1; go.f1 = 12; go.fps = 24; go.mesh = true; go.rootMotion = true;
+        std::vector<uint8_t> glb; std::string ge;
+        CHECK(exportSkeletalGlb(s, id, go, glb, ge), "u15: godot glb export (%s)", ge.c_str());
+        auto rd = [&](size_t off) { return (uint32_t)glb[off] | ((uint32_t)glb[off + 1] << 8) | ((uint32_t)glb[off + 2] << 16) | ((uint32_t)glb[off + 3] << 24); };
+        CHECK(glb.size() % 4 == 0 && rd(8) == glb.size(), "u15: glb total length");
+        uint32_t jl = rd(12);
+        CHECK(jl % 4 == 0 && rd(16) == 0x4E4F534A, "u15: JSON chunk aligned");
+        size_t binHdr = 20 + jl;
+        uint32_t bl = rd(binHdr);
+        CHECK(bl % 4 == 0 && rd(binHdr + 4) == 0x004E4942 && binHdr + 8 + bl == glb.size(), "u15: BIN chunk aligned and sized");
+        Json J;
+        JsonParser jp((const char*)&glb[20], jl);
+        CHECK(jp.parse(J), "u15: glb JSON parses");
+        CHECK((uint32_t)J["buffers"][(size_t)0]["byteLength"].number() == bl, "u15: buffer byteLength == BIN chunk (%u vs %u)", (unsigned)J["buffers"][(size_t)0]["byteLength"].number(), bl);
+        std::set<std::string> names;
+        bool uniq = true, clean = true;
+        for (size_t i = 0; i < J["nodes"].size(); i++) {
+            const std::string& nm = J["nodes"][i]["name"].str;
+            if (!names.insert(nm).second) uniq = false;
+            if (nm.find_first_of(".:/@%\"") != std::string::npos) clean = false;
+        }
+        CHECK(uniq, "u15: unique node names");
+        CHECK(clean, "u15: node names have no characters Godot rewrites");
+        // POSITION min/max точные
+        bool mmOk = true; int nPos = 0;
+        const float* bin = (const float*)&glb[binHdr + 8];
+        for (size_t mi = 0; mi < J["meshes"].size(); mi++) {
+            const Json& at = J["meshes"][mi]["primitives"][(size_t)0]["attributes"];
+            const Json& ac = J["accessors"][(size_t)at["POSITION"].integer()];
+            const Json& bv = J["bufferViews"][(size_t)ac["bufferView"].integer()];
+            const float* p = (const float*)((const uint8_t*)bin + (size_t)bv["byteOffset"].number());
+            size_t cnt = (size_t)ac["count"].number();
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+            for (size_t v = 0; v < cnt; v++) for (int c = 0; c < 3; c++) { lo[c] = std::min(lo[c], p[v * 3 + c]); hi[c] = std::max(hi[c], p[v * 3 + c]); }
+            for (int c = 0; c < 3; c++) if (std::fabs(ac["min"][(size_t)c].number() - lo[c]) > 1e-6 || std::fabs(ac["max"][(size_t)c].number() - hi[c]) > 1e-6) mmOk = false;
+            nPos++;
+        }
+        CHECK(nPos > 0 && mmOk, "u15: POSITION min/max exact (%d meshes)", nPos);
+        // IK запечён в ключи вращения ноги, кватернионы единичные
+        bool legRot = false, qUnit = true;
+        const Json& an = J["animations"][(size_t)0];
+        for (size_t ch = 0; ch < an["channels"].size(); ch++) {
+            const Json& c = an["channels"][ch];
+            const Json& sm = an["samplers"][(size_t)c["sampler"].integer()];
+            const Json& ac = J["accessors"][(size_t)sm["output"].integer()];
+            if (c["target"]["path"].str == "rotation") {
+                const Json& bv = J["bufferViews"][(size_t)ac["bufferView"].integer()];
+                const float* p = (const float*)((const uint8_t*)bin + (size_t)bv["byteOffset"].number());
+                for (size_t k = 0; k < (size_t)ac["count"].number(); k++) {
+                    float l = std::sqrt(p[k * 4] * p[k * 4] + p[k * 4 + 1] * p[k * 4 + 1] + p[k * 4 + 2] * p[k * 4 + 2] + p[k * 4 + 3] * p[k * 4 + 3]);
+                    if (std::fabs(l - 1.f) > 1e-5f) qUnit = false;
+                }
+                int nd = c["target"]["node"].integer();
+                if (J["nodes"][(size_t)nd]["name"].str == "LegL") legRot = true;
+            }
+        }
+        CHECK(legRot, "u15: IK baked into LegL rotation keys");
+        CHECK(qUnit, "u15: exported quaternions are unit length");
+        // скрытый меш не экспортирован
+        size_t meshesAll = 0;
+        for (auto& nd : mm.nodes) meshesAll += nd.meshes.size();
+        CHECK(J["meshes"].size() + 1 == meshesAll, "u15: hidden mesh left out (%zu of %zu)", J["meshes"].size(), meshesAll);
     }
 
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);

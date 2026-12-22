@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "app.h"
 #include "i18n.h"
 #include "glb_export.h"
@@ -262,7 +263,9 @@ void App::newProject() {
     for (auto& m : scene.models) if (m.model) m.model->release();
     scene.clear();
     playing_ = false;
-    selBone_ = -1;
+    selBone_ = -1; selMesh_ = -1; selMeshObj_ = -1;   // номера объектов в новом проекте начинаются заново
+    fxSel_ = -1; fxLane_ = false; fxDrag_ = FxDrag();
+    multiMode_ = false; showBones_ = false;
     tab_ = Tab::None;
     tlZoom_ = 1.f; tlPan_ = 0.f; clipSel_ = -1; objPanelOpen_ = addGridOpen_ = moreOpen_ = false;
     frameF_ = 1.0;
@@ -428,7 +431,9 @@ void App::renderViewport() {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(theme::bg.r, theme::bg.g, theme::bg.b, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    renderer.setViewportSolid(vpSolid_);
     PostFx fx = Renderer::postFromSettings(scene, view_, false);
+    if (vpSolid_) { fx.mb = false; fx.dof = false; }
     if (fx.mb) Renderer::trackMotion(scene, view_, cam != nullptr, motion_);
     renderer.renderView(scene, view_, targetFbo_, r, ov, viewScale_, fx.any() ? &fx : nullptr, fx.mb ? &motion_ : nullptr);
 }
@@ -685,7 +690,41 @@ void App::syncMulti() {
     scene.multi.erase(std::remove_if(scene.multi.begin(), scene.multi.end(), [this](int id) { return !scene.find(id); }), scene.multi.end());
 }
 
+int App::separateMeshNow(bool keepOriginal) {
+    Object* o = scene.find(scene.selected);
+    if (!o || o->type != ObjType::Model || selMesh_ < 0 || selMeshObj_ != o->id || selMesh_ >= scene.modelMeshCount(*o)) return -1;
+    const int mi = selMesh_, oid = o->id;
+    std::string src = (plat.dataDir.empty() ? std::string("mesh") : plat.dataDir + "/models/mesh") + "_" + std::to_string((long long)std::time(nullptr)) + "_" + std::to_string(++sepCounter_) + ".glb";
+    scene.pushUndo();
+    int nid = scene.separateMesh(oid, mi, keepOriginal, src);
+    if (nid < 0) { toast("Не удалось отделить меш"); return -1; }
+    uploadPending();
+    selMesh_ = -1; selMeshObj_ = -1; selBone_ = -1;
+    // файл нужен проекту: при загрузке модель берётся из него
+    if (!plat.dataDir.empty()) {
+        mkdir(plat.dataDir.c_str(), 0755);
+        mkdir((plat.dataDir + "/models").c_str(), 0755);
+        GlbOptions op;
+        op.f0 = op.f1 = curFrame(); op.mesh = true; op.rootMotion = false;
+        std::vector<uint8_t> bytes;
+        std::string err;
+        bool ok = exportSkeletalGlb(scene, nid, op, bytes, err);
+        if (ok) { std::ofstream f(src, std::ios::binary); f.write((const char*)bytes.data(), (std::streamsize)bytes.size()); ok = (bool)f; }
+        if (!ok) toast("Меш отделён, но файл модели не записан: после перезагрузки проекта он не восстановится");
+    }
+    scene.evaluate((float)frameF_);
+    autoSaveDirty_ = true;
+    return nid;
+}
+
 void App::duplicateSelection() {
+    // умное копирование: выбран отдельный меш - копируем только его в новый самостоятельный объект на том же месте
+    if (selMesh_ >= 0 && selMeshObj_ == scene.selected && scene.multi.empty()) {
+        Object* so = scene.find(scene.selected);
+        if (so && so->type == ObjType::Model && scene.modelMeshCount(*so) > 1) {
+            if (separateMeshNow(true) >= 0) { toast("Скопирован только выбранный меш — новый объект на том же месте"); return; }
+        }
+    }
     std::vector<int> ids = scene.selection();
     if (ids.empty()) return;
     scene.pushUndo();
@@ -763,7 +802,7 @@ void App::pickAt(float x, float y) {
         const Object* so = scene.find(scene.selected);
         if (!camView_ && so && so->type == ObjType::Model && (showBones_ || tab_ == Tab::Bones)) {
             int node;
-            if (boneAtScreen(x, y, node)) { selBone_ = node; return; }
+            if (settings.boneStyle != 3 && boneAtScreen(x, y, node)) { selBone_ = node; return; }
             selBone_ = -1;  // нажали мимо костей - снимаем выбор кости
         }
     }
@@ -1301,8 +1340,11 @@ void App::viewportGestures() {
             float bx, by;
             if (boneScreenPos(*so, selBone_, bx, by) && std::hypot(bx - ui.downX(), by - ui.downY()) < ui.dp(34)) boneGrab = true;
         }
-        const bool vidGrab = h < 0 && !boneGrab && !scene.render.vrLocked && videoHit(ui.downX(), ui.downY());
-        if (vidGrab) { gest_ = Gest::Video; vidTwo_ = false; vidLastX_ = ui.downX(); vidLastY_ = ui.downY(); ui.claimPointer(); }
+        int ikC = -1, ikW = 0;
+        const bool ikGrab = h < 0 && ikHandleAt(ui.downX(), ui.downY(), ikC, ikW);
+        const bool vidGrab = h < 0 && !boneGrab && !ikGrab && !scene.render.vrLocked && videoHit(ui.downX(), ui.downY());
+        if (ikGrab) { gest_ = Gest::Ik; ikChain_ = ikC; ikGrab_ = ikW; ui.claimPointer(); }
+        else if (vidGrab) { gest_ = Gest::Video; vidTwo_ = false; vidLastX_ = ui.downX(); vidLastY_ = ui.downY(); ui.claimPointer(); }
         else if (boneGrab) { gest_ = Gest::Bone; ui.claimPointer(); }
         else if (h == 4) { gest_ = Gest::Armed; gizmoActive_ = 4; gTrackPending_ = true; }  // тап выберет, сдвиг повернёт
         else if (h >= 0) { gest_ = Gest::Gizmo; gizmoActive_ = h; ui.claimPointer(); gTrackPending_ = false; }
@@ -1336,6 +1378,34 @@ void App::viewportGestures() {
                 vidLastX_ = ui.px(); vidLastY_ = ui.py();
             }
             ui.claimPointer();
+        }
+    } else if (gest_ == Gest::Ik) {
+        // цель/полюс едут по плоскости, перпендикулярной взгляду камеры, через их текущее положение
+        if (ui.pointerDown() && ui.moved()) {
+            ui.claimPointer();
+            Object* so = scene.find(scene.selected);
+            if (so && ikChain_ >= 0 && ikChain_ < (int)so->ik.size()) {
+                const IkChain& c = so->ik[(size_t)ikChain_];
+                Vec3 T, P;
+                scene.ikTargetsAt(c, (float)curFrame(), T, P);
+                Vec3 cur = ikGrab_ == 1 ? T : P;
+                Vec3 ro, rd;
+                rayFromScreen(ui.px(), ui.py(), ro, rd);
+                Vec3 fwd = normalize(cur - eye_);
+                Vec3 ctr, cd;
+                rayFromScreen(viewRect_.cx(), viewRect_.cy(), ctr, cd);
+                fwd = normalize(cd);
+                float den = dot(rd, fwd);
+                if (std::fabs(den) > 1e-5f) {
+                    float t = dot(cur - ro, fwd) / den;
+                    if (t > 0.f) {
+                        Vec3 np = ro + rd * t;
+                        beginEdit();
+                        if (ikGrab_ == 1) scene.ikSetTarget(so->id, ikChain_, np, nullptr, curFrame());
+                        else scene.ikSetTarget(so->id, ikChain_, T, &np, curFrame());
+                    }
+                }
+            }
         }
     } else if (gest_ == Gest::Bone) {
         if (ui.pointerDown() && ui.moved()) { ui.claimPointer(); boneDrag(ui.dragDx(), ui.dragDy()); }
@@ -1387,7 +1457,7 @@ void App::viewportGestures() {
                 lastTapT_ = -10;
             } else { lastTapT_ = now_; lastTapX_ = ui.px(); lastTapY_ = ui.py(); }
         }
-        if (gest_ == Gest::Gizmo || gest_ == Gest::Bone) { scene.simulateTo((int)std::lround(frameF_)); }
+        if (gest_ == Gest::Gizmo || gest_ == Gest::Bone || gest_ == Gest::Ik) { scene.simulateTo((int)std::lround(frameF_)); }
         gest_ = Gest::None;
         gizmoActive_ = -1;
         gOthersInit_ = false;

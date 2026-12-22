@@ -505,6 +505,32 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
             rd.renderView(sc, v, fbo, RectI{0, 0, W, H}, ov2, 1.f);
             if (rd.rtP_.alive()) { printf("FAIL: viewport post targets not freed\n"); bad++; }
         }
+        // 7) FX-клипы: вспышка засвечивает кадр, затемнение гасит, пятна и виньетка меняют картинку
+        {
+            auto meanLuma = [&](const std::vector<uint8_t>& im) { double t = 0; for (size_t i = 0; i < im.size(); i += 4) t += (im[i] + im[i + 1] + im[i + 2]) / 3.0; return t / (double)(im.size() / 4); };
+            double l0 = meanLuma(base);
+            struct Case { int kind; const char* name; int want; };   // want: 1 ярче, -1 темнее, 0 просто отличается
+            const Case cs[] = {{FXC_FLASH, "flash", 1}, {FXC_FADE, "fade", -1}, {FXC_STAINS, "stains", 0}, {FXC_VIGNETTE, "vignette", -1}, {FXC_DESAT, "desat", 0}, {FXC_GLOW, "glow", 0}};
+            for (const Case& cc : cs) {
+                sc.render.fxClips.clear();
+                int idc = sc.addFxClip(cc.kind, 1, 200);
+                sc.fxClipById(idc)->fadeIn = 0; sc.fxClipById(idc)->fadeOut = 0; sc.fxClipById(idc)->strength = 1.f;
+                sc.evaluate(30);
+                std::vector<uint8_t> im;
+                rd.renderStill(sc, v, 540, 960, 2, im);
+                savePPM(out + "/fx_" + cc.name + ".ppm", im, 540, 960, false);
+                double l1 = meanLuma(im);
+                size_t dd = diffCount(base, im, 8);
+                printf("FX %s: luma %.1f -> %.1f, differing %zu\n", cc.name, l0, l1, dd);
+                if (dd < 200) { printf("FAIL: FX clip %s has no visible effect\n", cc.name); bad++; }
+                if (cc.want == 1 && !(l1 > l0 + 20)) { printf("FAIL: flash does not brighten\n"); bad++; }
+                if (cc.want == -1 && !(l1 < l0 - 3)) { printf("FAIL: FX %s does not darken\n", cc.name); bad++; }
+            }
+            sc.render.fxClips.clear(); sc.evaluate(30);
+            std::vector<uint8_t> again;
+            rd.renderStill(sc, v, 540, 960, 2, again);
+            if (diffCount(base, again, 2) > 50) { printf("FAIL: image does not return to normal without clips\n"); bad++; }
+        }
         GLenum eg = glGetError(); if (eg) { printf("FAIL: GL error 0x%x after post tests\n", eg); bad++; }
         printf(bad ? "POST TESTS FAILED (%d)\n" : "post tests OK\n", bad);
         if (bad) return 1;

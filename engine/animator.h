@@ -1,5 +1,6 @@
 // Проигрыватель скелетной анимации: сэмплирование клипов, кроссфейд, матрицы костей.
 #pragma once
+#include <cstdint>
 #include <vector>
 
 #include "model.h"
@@ -41,6 +42,11 @@ public:
     std::vector<Mat4> world;                  // мировые матрицы всех узлов
     std::vector<std::vector<Mat4>> jointMat;  // по скинам: world[joint] * invBind
     float travelSpeed() const;
+    // Кэш скиннинга (dirty flag): если клип, время, поправки костей и рэгдолл не изменились, матрицы не пересчитываются.
+    int cacheHits = 0, cacheMisses = 0;
+    void invalidateCache() { sigOk_ = false; }
+    // Пересчёт с теми же клипами (после добавления поправок IK).
+    void reevaluate() { evaluate(lastA_, lastTA_, lastB_, lastTB_, lastW_); }
 
 private:
     struct State {
@@ -51,6 +57,11 @@ private:
     State cur_, prev_;
     float blendT_ = 1.f, blendDur_ = 0.25f;
     Pose pose_, poseA_;
+    uint64_t sig_ = 0;
+    int lastA_ = -1, lastB_ = -1;
+    float lastTA_ = 0, lastTB_ = 0, lastW_ = 0;
+    bool sigOk_ = false;
+    uint64_t inputSig(int clipA, float timeA, int clipB, float timeB, float w) const;
 
     void restPose(Pose& p) const;
     void sample(const Clip& c, float time, Pose& p) const;

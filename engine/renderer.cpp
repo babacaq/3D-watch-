@@ -612,6 +612,7 @@ in vec2 v_uv; out vec4 o;
 uniform sampler2D u_hdr; uniform sampler2D u_ao; uniform sampler2D u_bloom;
 uniform int u_useAo, u_useBloom;
 uniform float u_exposure, u_bloomStr, u_contrast, u_sat, u_vig, u_inScale;
+uniform float u_flash, u_dirt, u_fade;
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 float hash(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 void main(){
@@ -627,6 +628,21 @@ void main(){
   c = (c - 0.5) * u_contrast + 0.5;
   vec2 q = v_uv - 0.5;
   c *= 1.0 - u_vig * smoothstep(0.25, 0.95, length(q) * 1.15);
+  if (u_dirt > 0.001) {   // FX «Пятна на объективе»: мягкие тёмные и матовые пятна, сильнее по краям кадра
+    float d = 0.0;
+    for (int i = 0; i < 9; i++) {
+      float fi = float(i);
+      vec2 cc = vec2(fract(sin(fi * 12.9898 + 1.7) * 43758.5453), fract(sin(fi * 78.233 + 4.1) * 24634.6345)) - 0.5;
+      cc *= 1.3;
+      float rr = 0.06 + 0.09 * fract(sin(fi * 39.3468) * 9137.13);
+      d += (1.0 - smoothstep(rr * 0.35, rr, length(q - cc)));
+    }
+    float edge = 0.55 + 0.9 * smoothstep(0.2, 0.7, length(q));
+    d = clamp(d, 0.0, 1.0) * edge;
+    c = mix(c, c * 0.55 + vec3(0.06, 0.05, 0.04) * 0.5, clamp(d * u_dirt, 0.0, 0.85));
+  }
+  c = mix(c, vec3(1.0), clamp(u_flash, 0.0, 1.0));   // FX «Вспышка света»
+  c *= 1.0 - clamp(u_fade, 0.0, 1.0);                // FX «Затемнение»
   c += (hash(gl_FragCoord.xy) - 0.5) / 255.0;
   o = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
@@ -1396,22 +1412,88 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
         std::sort(list.begin(), list.end(), [&](Object* a, Object* b) {
             return length(transformPoint(a->world, {0, 0, 0}) - eye) > length(transformPoint(b->world, {0, 0, 0}) - eye);
         });
+    // Отсечение по пирамиде видимости: только основные проходы вьюпорта (тени и экспорт рисуют всё)
+    float fp[6][4];
+    const bool cull = cullOn_ && pass != 0;
+    if (cull) {
+        const float* q = cullVP_.m;
+        for (int i = 0; i < 6; i++) {
+            int ax = i >> 1;
+            float sgn = (i & 1) ? -1.f : 1.f;
+            for (int c = 0; c < 4; c++) fp[i][c] = q[c * 4 + 3] + sgn * q[c * 4 + ax];
+            float n = std::sqrt(fp[i][0] * fp[i][0] + fp[i][1] * fp[i][1] + fp[i][2] * fp[i][2]);
+            if (n > 1e-8f) for (int c = 0; c < 4; c++) fp[i][c] /= n;
+        }
+    }
+    auto sphereVisible = [&](const Vec3& c, float rad) {
+        for (int i = 0; i < 6; i++) if (fp[i][0] * c.x + fp[i][1] * c.y + fp[i][2] * c.z + fp[i][3] < -rad) return false;
+        return true;
+    };
     for (Object* op : list) {
         Object& o = *op;
         const Model& m = *sc.models[o.model].model;
         Mat4 base = o.world * o.fit;
         int lastSkin = -2;
-        for (int ni : m.order) {
-            for (int mi : m.nodes[ni].meshes) {
+        bool objCull = false;
+        if (cull && !o.clothRt) {   // объект целиком: габарит всех узлов скелета с запасом на деформацию мешей
+            Vec3 lo, hi;
+            if (sc.localBox(o, lo, hi)) {
+                Vec3 mn(1e30f, 1e30f, 1e30f), mx(-1e30f, -1e30f, -1e30f);
+                for (size_t ni = 0; ni < o.anim->world.size(); ni++) {
+                    Vec3 p = transformPoint(base * o.anim->world[ni], {0, 0, 0});
+                    mn = {std::min(mn.x, p.x), std::min(mn.y, p.y), std::min(mn.z, p.z)};
+                    mx = {std::max(mx.x, p.x), std::max(mx.y, p.y), std::max(mx.z, p.z)};
+                }
+                Mat4 bm = o.world * o.fit;
+                float diag = 0.f;
+                for (int k = 0; k < 8; k++) {
+                    Vec3 p = transformPoint(bm, {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z});
+                    mn = {std::min(mn.x, p.x), std::min(mn.y, p.y), std::min(mn.z, p.z)};
+                    mx = {std::max(mx.x, p.x), std::max(mx.y, p.y), std::max(mx.z, p.z)};
+                }
+                diag = length(mx - mn);
+                float rad = diag * 0.5f * 1.25f + 0.5f;   // запас на анимацию, смещения мешей и тонкие детали
+                if (!o.meshM.empty()) rad += diag;         // смещённые меши могут улетать далеко
+                if (!sphereVisible((mn + mx) * 0.5f, rad)) { objCull = true; cullStat_ += (int)m.meshes.size(); }
+            }
+        }
+        if (objCull) continue;
+        // Порядок отрисовки мешей: непрозрачные и тени сортируются по скину и текстуре (меньше переключений
+        // uniform-массива костей и glBindTexture); прозрачные идут в исходном порядке узлов.
+        std::vector<std::pair<int, int>> items;
+        for (int ni : m.order) for (int mi : m.nodes[ni].meshes) items.push_back({ni, mi});
+        if (pass != 2 && items.size() > 2 && !o.clothRt)
+            std::stable_sort(items.begin(), items.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                const MeshData& x = m.meshes[a.second];
+                const MeshData& y = m.meshes[b.second];
+                if (x.skin != y.skin) return x.skin < y.skin;
+                return x.texture < y.texture;
+            });
+        for (const auto& it : items) {
+            const int ni = it.first, mi = it.second;
+            {
                 if (o.meshHidden(mi)) continue;
                 const MeshData* mp = &m.meshes[mi];
+                if (cull && !o.clothRt && (size_t)mi >= o.meshM.size() && !(mp->skin >= 0 && mp->skin < (int)o.anim->jointMat.size()) && !mp->verts.empty()) {
+                    mp->bounds();   // статичный меш: точная сфера по его габаритам
+                    Vec3 c((mp->bbMin[0] + mp->bbMax[0]) * 0.5f, (mp->bbMin[1] + mp->bbMax[1]) * 0.5f, (mp->bbMin[2] + mp->bbMax[2]) * 0.5f);
+                    float lr = length(Vec3(mp->bbMax[0] - mp->bbMin[0], mp->bbMax[1] - mp->bbMin[1], mp->bbMax[2] - mp->bbMin[2])) * 0.5f;
+                    Mat4 W = mp->modelSpace ? base : base * o.anim->world[ni];
+                    float sc3 = std::max(length(Vec3(W.m[0], W.m[1], W.m[2])), std::max(length(Vec3(W.m[4], W.m[5], W.m[6])), length(Vec3(W.m[8], W.m[9], W.m[10]))));
+                    if (!sphereVisible(transformPoint(W, c), lr * sc3 * 1.02f + 0.01f)) { cullStat_++; continue; }
+                }
+                drawStat_++;
                 if (o.clothRt && (size_t)mi < o.clothRt->meshes.size() && !o.clothRt->meshes[(size_t)mi].verts.empty()) {
                     MeshData& cm = o.clothRt->meshes[(size_t)mi];  // ткань: деформированная копия меша
                     if (!cm.vao) cm.upload(); else if (cm.stale) cm.updateVerts();
                     mp = &cm;
                 }
                 const MeshData& md = *mp;
-                bool blend = md.alphaMode == 2 || o.glass;
+                const MeshMat* mm = o.meshMatFor(mi);
+                const bool slotTint = mm && mm->tint && !o.glass;
+                const bool glassNow = o.glass || (slotTint && mm->transp > 0.5f);
+                const float glassA = o.glass ? o.glassAlpha : (slotTint ? 0.8f * (1.f - mm->transp / 100.f) : 0.f);
+                bool blend = md.alphaMode == 2 || glassNow;
                 if ((pass == 2) != blend && pass != 0) continue;
                 Mat4 M;
                 bool skinned = md.skin >= 0 && md.skin < (int)o.anim->jointMat.size();
@@ -1428,6 +1510,13 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                 glUniform1i(L.skinned, skinned ? 1 : 0);
                 bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
                 GLuint baseId = tex ? m.textures[md.texture].id : 0;
+                {   // картинка из галереи вместо текстуры: для слота или для всего объекта
+                    const std::string& tp = (mm && !mm->texPath.empty()) ? mm->texPath : o.texOverride;
+                    if (!tp.empty() && pass != 0) {
+                        GLuint alt = imageTexture(tp, true);
+                        if (alt) { baseId = alt; tex = true; }
+                    }
+                }
                 if (tex && o.swapTex >= 0 && md.texture == o.swapTex && o.texNow >= 1 && o.texNow <= (int)o.texSlots.size()) {
                     GLuint alt = imageTexture(o.texSlots[(size_t)o.texNow - 1], true);  // смена текстуры по ключу
                     if (alt) baseId = alt;
@@ -1450,7 +1539,12 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                     };
                     bind(1, md.texMR, L.hasMR); bind(2, md.texNormal, L.hasN); bind(3, md.texEmissive, L.hasE); bind(4, md.texOcclusion, L.hasO);
                     glActiveTexture(GL_TEXTURE0);
-                    if (o.matOverride) {
+                    if (slotTint) {
+                        glUniform4f(L.tint, mm->color[0], mm->color[1], mm->color[2], 1.f);
+                        glUniform1i(L.useVC, 0);
+                        glUniform1f(L.metal, mm->metallic); glUniform1f(L.rough, mm->roughness);
+                        glUniform3f(L.emis, 0.f, 0.f, 0.f);
+                    } else if (o.matOverride) {
                         glUniform4f(L.tint, o.color[0], o.color[1], o.color[2], 1.f);
                         glUniform1i(L.useVC, 0);
                         glUniform1f(L.metal, o.metallic); glUniform1f(L.rough, o.roughness);
@@ -1467,7 +1561,7 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                     {   // кровь на одежде
                         const BloodSettings& bl = o.blood;
                         int mode = 0;
-                        if (!o.glass && tex && o.bloodNow > 0.002f && (bl.target < 0 || bl.target == md.texture)) mode = 1;
+                        if (!glassNow && tex && o.bloodNow > 0.002f && (bl.target < 0 || bl.target == md.texture)) mode = 1;
                         GLuint maskId = 0;
                         if (mode && !bl.maskPath.empty()) { maskId = imageTexture(bl.maskPath, false); if (maskId) mode = 2; }
                         glUniform1i(L.bloodMode, mode);
@@ -1480,15 +1574,16 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                         glBindTexture(GL_TEXTURE_2D, maskId ? maskId : whiteTex_);
                         glActiveTexture(GL_TEXTURE0);
                     }
-                    glUniform1i(L.glass, o.glass ? 1 : 0);
-                    if (o.glass) {
-                        glUniform4f(L.tint, o.color[0], o.color[1], o.color[2], o.glassAlpha);
+                    glUniform1i(L.glass, glassNow ? 1 : 0);
+                    if (glassNow) {
+                        const float* gc = slotTint ? mm->color : o.color;
+                        glUniform4f(L.tint, gc[0], gc[1], gc[2], glassA);
                         glUniform1i(L.useVC, 0);
                         glUniform1f(L.metal, 0.f); glUniform1f(L.rough, 0.03f);
                         glUniform3f(L.emis, 0.f, 0.f, 0.f);
                     }
-                    if (pass == 2) glBlendFunc(o.glass ? GL_ONE : GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                    if (md.doubleSided || o.glass) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
+                    if (pass == 2) glBlendFunc(glassNow ? GL_ONE : GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    if (md.doubleSided || glassNow) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
                 }
                 md.draw();
             }
@@ -1610,7 +1705,7 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glUniform1f(L_.fogDen, fl.fogDen);
     glUniform3f(L_.fogCol, fl.fogCol[0], fl.fogCol[1], fl.fogCol[2]);
     glUniform1i(L_.glass, 0);
-    glUniform1i(L_.shadowOn, (r.shadows && fl.hasSun && shadowFbo_) ? 1 : 0);
+    glUniform1i(L_.shadowOn, (r.shadows && fl.hasSun && shadowFbo_ && !vpSolid_) ? 1 : 0);
     glUniform1f(L_.texel, 1.f / shadowSize_);
     glUniform1f(L_.shadowSoft, r.shadowSoft);
     glUniform1f(L_.pass, (float)pass);
@@ -1883,12 +1978,16 @@ void Renderer::tonemap(TargetSet& s, GLuint hdrTex, bool useAo, GLuint dstFbo, R
     glUniform1i(glGetUniformLocation(tone_, "u_ao"), 1);
     glUniform1i(glGetUniformLocation(tone_, "u_bloom"), 2);
     glUniform1i(glGetUniformLocation(tone_, "u_useAo"), useAo ? 1 : 0);
-    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), (rs.bloom && !vrBg_ && !s.bloom.empty()) ? 1 : 0);
+    const FxNow& fxn = sc.fxNow;
+    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), ((rs.bloom || fxn.v[FXC_GLOW] > 0.001f) && !vrBg_ && !s.bloom.empty()) ? 1 : 0);
     glUniform1f(glGetUniformLocation(tone_, "u_exposure"), std::pow(2.f, rs.exposure));
-    glUniform1f(glGetUniformLocation(tone_, "u_bloomStr"), rs.bloomStrength);
+    glUniform1f(glGetUniformLocation(tone_, "u_bloomStr"), rs.bloomStrength + fxn.v[FXC_GLOW] * 0.9f);
     glUniform1f(glGetUniformLocation(tone_, "u_contrast"), rs.contrast);
-    glUniform1f(glGetUniformLocation(tone_, "u_sat"), rs.saturation);
-    glUniform1f(glGetUniformLocation(tone_, "u_vig"), rs.vignette ? 0.35f : 0.f);
+    glUniform1f(glGetUniformLocation(tone_, "u_sat"), rs.saturation * (1.f - 0.95f * fxn.v[FXC_DESAT]));
+    glUniform1f(glGetUniformLocation(tone_, "u_vig"), std::min(0.95f, (rs.vignette ? 0.35f : 0.f) + 0.6f * fxn.v[FXC_VIGNETTE]));
+    glUniform1f(glGetUniformLocation(tone_, "u_flash"), fxn.v[FXC_FLASH]);
+    glUniform1f(glGetUniformLocation(tone_, "u_dirt"), fxn.v[FXC_STAINS]);
+    glUniform1f(glGetUniformLocation(tone_, "u_fade"), fxn.v[FXC_FADE]);
     glUniform1f(glGetUniformLocation(tone_, "u_inScale"), ((hdrTex == s.accum.color && s.accum.color) || (unscaledTex_ && hdrTex == unscaledTex_)) ? 1.f : inScale_);
     fullscreen();
 }
@@ -1923,12 +2022,14 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
     gatherLights(sc, fl);
     hasSun_ = fl.hasSun; sunDir_ = fl.sunDir; contactOn_ = sc.render.contactShadows;
     Mat4 lvp;
-    bool sh = sc.render.shadows && fl.hasSun && shadowFbo_;
+    bool sh = sc.render.shadows && fl.hasSun && shadowFbo_ && !vpSolid_;   // «Быстрый» вьюпорт: тени не считаются
     if (sh) shadowPass(sc, fl, 0, lvp, 0.f, &v);
     ensureSet(rt_, rw, rh, false);
     prepareVideoRef(sc, false);
     bool post = fx && fx->any();
+    cullOn_ = true; cullVP_ = v.proj * v.view; cullStat_ = drawStat_ = 0;   // только вьюпорт: экспорт рисует всё
     scenePass(sc, rt_, v, sh ? lvp : Mat4(), fl, 0, true, post ? nullptr : &ov);
+    cullOn_ = false;
     bool useAo = sc.render.ao;
     if (useAo) ssaoPass(rt_, v, 0, sc.render.aoStrength);
     GLuint colorTex = rt_.hdr.color;
@@ -1937,7 +2038,7 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
         colorTex = postProcess(sc, rt_, rtP_, colorTex, false, v, *fx, mp);
         post = true;
     } else if (rtP_.alive()) freePost(rtP_);  // выключено: ни памяти, ни проходов
-    if (sc.render.bloom && !vrBg_) bloomPass(rt_, colorTex, 1.2f);  // с видео-подложкой свечение выключено: иначе светлые места видео светятся
+    if ((sc.render.bloom || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(rt_, colorTex, 1.2f);  // с видео-подложкой свечение выключено: иначе светлые места видео светятся
     tonemap(rt_, colorTex, useAo, rt_.ldr.fbo, RectI{0, 0, rw, rh}, sc, false);
     if (post) overlayAfterPost(sc, rt_, v, ov);
     unscaledTex_ = 0;
@@ -2077,6 +2178,8 @@ void Renderer::outlinePass(Scene& sc, const View& v, int rw, int rh, GLuint targ
 
 bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, std::vector<uint8_t>& rgba, const PostFx* fx, const MotionPrev* mp) {
     if (!ready_) return false;
+    struct SolidGuard { bool& r; bool old; ~SolidGuard() { r = old; } } solidGuard{vpSolid_, vpSolid_};
+    vpSolid_ = false; cullOn_ = false;   // экспорт: всегда полное качество, тени и все эффекты
     if (fxScene_ != &sc) { sc.particles().init(); fxScene_ = &sc; }
     w = std::max(16, std::min(w, maxExportSide()));
     h = std::max(16, std::min(h, maxExportSide()));
@@ -2109,7 +2212,7 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
     unscaledTex_ = 0;
     if (fx && fx->any()) colorTex = postProcess(sc, st_, stP_, colorTex, true, v, *fx, mp);
     else if (stP_.alive()) freePost(stP_);
-    if (sc.render.bloom && !vrBg_) bloomPass(st_, colorTex, 1.2f);
+    if ((sc.render.bloom || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(st_, colorTex, 1.2f);
     tonemap(st_, colorTex, false, st_.ldr.fbo, RectI{0, 0, w, h}, sc, false);
     unscaledTex_ = 0;
     if (vrFg_) {

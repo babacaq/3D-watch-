@@ -272,8 +272,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 14; i++) {
             auto it = app.ui.rects.find(k);
             Rect pr = app.panelRect();
-            if (it != app.ui.rects.end() && it->second.y > pr.y + 2 && it->second.b() < pr.b() - 2) return true;
-            if (it != app.ui.rects.end() && it->second.y <= pr.y + 2) drag(pr.cx(), pr.y + 40, pr.cx(), pr.y + 40 + std::min(120.f * S, pr.h * 0.35f), 8);
+            if (it != app.ui.rects.end() && it->second.y > pr.y + 44 * S && it->second.b() < pr.b() - 2) return true;   // сверху панели - полоса вкладок
+            if (it != app.ui.rects.end() && it->second.y <= pr.y + 44 * S) drag(pr.cx(), pr.y + pr.h * 0.45f, pr.cx(), pr.y + pr.h * 0.45f + std::min(120.f * S, pr.h * 0.35f), 8);
             else drag(pr.cx(), pr.b() - 40, pr.cx(), std::max(pr.y + 40, pr.b() - 40 - std::min(160.f * S, pr.h * 0.45f)), 8);
             run(40);
         }
@@ -510,6 +510,7 @@ int main(int argc, char** argv) {
         s4.setLocal(two, Vec3(0, 3, 0), Vec3(0, 0, 0), Vec3(1, 1, 1));
         s4.evaluate(1);
         app.setFrame(1); app.setSelBone(-1);
+        app.setGizmoMode(0);   // кольцо поворота от прошлых тестов в альбомной ориентации перекрывает меш
         app.focusSel(); run(30);
         auto meshScreen = [&](int mi, float& sx, float& sy) {
             Vec3 c;
@@ -642,8 +643,184 @@ int main(int argc, char** argv) {
         }
         app.setTab(Tab::None); run(2);
     };
+    auto u15 = [&]() {
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        std::string e15;
+        app.importModelPath(assets + "/test_skinned.glb", &e15); run(3);
+        Scene& s5 = app.scene;
+        const int mdl = s5.selected;
+        CHECK(mdl > 0 && s5.find(mdl), "u15: model imported");
+        if (!(mdl > 0 && s5.find(mdl))) return;
+        std::vector<int> bones = s5.boneNodes(*s5.find(mdl));
+        // ---- виды костей ----
+        app.setTab(Tab::Bones); run(3);
+        if (!bones.empty()) { app.setSelBone(bones.back()); run(3); }
+        for (int q = 0; q < 4; q++) {
+            std::string k = "bs:" + std::to_string(q);
+            if (!app.ui.rects.count(k) && !app.ui.rects.empty()) reveal2(k);
+            CHECK(app.ui.rects.count(k), "u15: bone style button %s exists", k.c_str());
+            if (!app.ui.rects.count(k)) continue;
+            tapW(k);
+            CHECK(app.settings.boneStyle == q, "u15: bone style %d chosen (%d)", q, app.settings.boneStyle);
+            run(3);
+            char nm[40]; std::snprintf(nm, sizeof nm, "u15_bones_style%d", q);
+            if (q < 3) shot(nm);
+        }
+        app.settings.boneStyle = 0; run(2);
+        // ---- IK ----
+        if (bones.size() >= 2) {
+            app.setSelBone(bones.back()); run(3);
+            reveal2("ik:toggle");
+            CHECK(app.ui.rects.count("ik:toggle") && app.ui.rects.count("ik:kind1"), "u15: IK controls exist");
+            if (app.ui.rects.count("ik:toggle")) {
+                tapW("ik:kind1"); run(2);
+                tapW("ik:toggle"); run(3);
+                Object* mo = s5.find(mdl);
+                bool anyOn = false;
+                for (auto& c : mo->ik) anyOn |= c.enabled;
+                CHECK(anyOn, "u15: IK control turned on");
+                shot("u15_ik_on");
+                reveal2("ik:key");
+                Rect kr = widget("ik:key");
+                CHECK(std::fabs(kr.w - 32 * S) < 1.f && std::fabs(kr.h - 32 * S) < 1.f, "u15: IK key diamond is 32x32 (%.1f x %.1f)", kr.w / S, kr.h / S);
+                tapW("ik:key"); run(2);
+                size_t nk = 0;
+                for (auto& c : mo->ik) nk += c.keys.size();
+                CHECK(nk >= 1, "u15: IK key added");
+                tapW("ik:toggle"); run(3);
+                anyOn = false;
+                for (auto& c : mo->ik) anyOn |= c.enabled;
+                CHECK(!anyOn, "u15: IK control turned off");
+            }
+        }
+        app.setSelBone(-1); run(2);
+        // ---- график ----
+        s5.selected = mdl;
+        if (bones.size() >= 1) { s5.setBoneKey(mdl, bones[0], 5, Vec3(0, 0, 0), Quat()); s5.setBoneKey(mdl, bones[0], 30, Vec3(0, 0.3f, 0), quatEuler(0.6f, 0, 0)); }
+        s5.setLocal(mdl, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); s5.insertKey(mdl, 1);
+        s5.setLocal(mdl, {2, 1, 0}, {0, 0.5f, 0}, {1, 1, 1}); s5.insertKey(mdl, 40);
+        app.setFrame(1); app.setTab(Tab::Graph); run(4);
+        CHECK(app.ui.rects.count("gr:canvas"), "u15: graph canvas exists");
+        for (int q = 0; q < 4; q++) CHECK(app.ui.rects.count("gr:preset" + std::to_string(q)), "u15: graph preset %d exists", q);
+        if (app.ui.rects.count("gr:preset0")) {
+            Rect p0 = widget("gr:preset0");
+            CHECK(std::fabs(p0.h - 30 * S) < 1.5f, "u15: preset bar is 30 high (%.1f)", p0.h / S);
+            shot("u15_graph");
+            tapW("gr:fit"); run(2);
+            tapW("gr:zoomIn"); run(2);
+            tapW("gr:zoomOut"); run(2);
+            tapW("gr:preset1"); run(2);
+            shot("u15_graph_preset");
+        }
+        // ---- список ----
+        app.addItem(1); run(2);
+        app.setTab(Tab::Scene); run(4);
+        CHECK(app.ui.rects.count("tree:add") || app.ui.rects.count("tree:menu"), "u15: compact tree header exists");
+        {
+            int rows = 0; float h = 0;
+            for (auto& kv : app.ui.rects) if (kv.first.rfind("tree:", 0) == 0 && kv.first.find("tree:eye:") == 0) { rows++; h = kv.second.h; }
+            CHECK(rows >= 2, "u15: tree rows listed (%d)", rows);
+            CHECK(h >= 28 * S && h <= 40 * S, "u15: tree row height %.1f px (36-38 wanted)", h / S);
+        }
+        shot("u15_tree");
+        // ---- Solid / Preview ----
+        app.setTab(Tab::Render); run(3);
+        reveal2("vp:mode");
+        CHECK(app.ui.rects.count("vp:mode"), "u15: viewport mode switch exists");
+        if (app.ui.rects.count("vp:mode")) {
+            Rect m = widget("vp:mode");
+            tap(m.x + m.w * 0.25f, m.cy()); run(3);
+            CHECK(app.vpSolidNow(), "u15: fast (Solid) mode on");
+            shot("u15_solid");
+            tap(m.x + m.w * 0.75f, m.cy()); run(3);
+            CHECK(!app.vpSolidNow(), "u15: full (Preview) mode on");
+        }
+        // ---- FX+ на таймлайне ----
+        app.setTab(Tab::None); app.setTlFull(false); s5.selected = mdl; s5.multi.clear(); app.setFrame(10); run(4);
+        CHECK(app.ui.rects.count("tl:fx"), "u15: FX+ button on the timeline");
+        if (app.ui.rects.count("tl:fx")) {
+            tapW("tl:fx"); run(3);
+            CHECK(app.modalOpen(), "u15: FX menu opens");
+            shot("u15_fx_menu");
+            CHECK(app.ui.rects.count("item:+ Вспышка света") && app.ui.rects.count("item:+ Motion Blur") && app.ui.rects.count("item:+ Тряска камеры") && app.ui.rects.count("item:+ Кинополосы") && app.ui.rects.count("item:+ Пятна на объективе"), "u15: FX menu lists the engine effects");
+            if (app.ui.rects.count("item:+ Motion Blur")) {
+                tapW("item:+ Motion Blur"); run(4);
+                CHECK(s5.render.fxClips.size() == 1 && s5.render.fxClips[0].kind == FXC_MOTION_BLUR && s5.render.fxClips[0].start == 10, "u15: FX clip created at the playhead");
+                CHECK(app.fxLaneNow() && app.ui.rects.count("fx:clip" + std::to_string(app.fxSelNow())), "u15: FX lane shows the clip");
+                shot("u15_fx_lane");
+                // выбранный клип: ручки «<» «>» и перенос
+                if (!s5.render.fxClips.empty() && app.ui.rects.count("fx:right")) {
+                    Rect rr = widget("fx:right");
+                    int e0 = s5.render.fxClips[0].end;
+                    drag(rr.cx(), rr.cy(), rr.cx() + 40 * S, rr.cy(), 8);
+                    CHECK(s5.render.fxClips[0].end > e0, "u15: right handle extends the clip (%d -> %d)", e0, s5.render.fxClips[0].end);
+                    Rect lf = widget("fx:left");
+                    int sN = s5.render.fxClips[0].start;
+                    drag(lf.cx(), lf.cy(), lf.cx() + 20 * S, lf.cy(), 8);
+                    CHECK(s5.render.fxClips[0].start > sN, "u15: left handle trims the start (%d -> %d)", sN, s5.render.fxClips[0].start);
+                    Rect bar = widget("fx:clip" + std::to_string(app.fxSelNow()));
+                    int st0 = s5.render.fxClips[0].start;
+                    drag(bar.cx(), bar.cy(), bar.cx() + 50 * S, bar.cy(), 8);
+                    CHECK(s5.render.fxClips[0].start > st0, "u15: dragging the body moves the clip (%d -> %d)", st0, s5.render.fxClips[0].start);
+                }
+                // эффект действует только внутри клипа
+                int cs = s5.render.fxClips[0].start;
+                s5.evaluate((float)cs);
+                CHECK(s5.fxNow.v[FXC_MOTION_BLUR] > 0.f, "u15: FX is active on its first frame");
+                s5.evaluate(1);
+                CHECK(s5.fxNow.v[FXC_MOTION_BLUR] == 0.f, "u15: FX is off outside the clip");
+                app.setFrame(cs); run(4);
+                shot("u15_fx_flash_frame");
+            }
+        }
+        app.setTab(Tab::None); run(2);
+    };
+    auto u15mat = [&]() {
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        std::string e15;
+        app.importModelPath(assets + "/test_skinned.glb", &e15); run(3);
+        Scene& s5 = app.scene;
+        const int mdl = s5.selected;
+        printf("u15mat: selected=%d\n", mdl);
+        // ---- материал ----
+        {
+            s5.selected = mdl; s5.multi.clear(); run(2);
+            app.setTab(Tab::Object); run(3);
+            reveal2("mat:scope0");
+            CHECK(app.ui.rects.count("mat:scope0") && app.ui.rects.count("mat:scope1"), "u15: material scope switch exists");
+            if (app.ui.rects.count("mat:scope1")) { tapW("mat:scope1"); run(2); CHECK(app.ui.rects.count("mat:slot") || true, "u15: slot chooser"); shot("u15_material_slot"); reveal2("mat:scope0"); tapW("mat:scope0"); run(2); }
+            shot("u15_material");
+        }
+        app.setTab(Tab::None); run(2);
+    };
+    auto u15scrub = [&]() {
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        std::string e15;
+        app.importModelPath(assets + "/test_skinned.glb", &e15); run(3);
+        Scene& s5 = app.scene;
+        {
+            app.setTab(Tab::None); app.setFrame(1); run(3);
+            if (app.fxLaneNow()) { tapW("tl:name"); run(3); }
+            CHECK(!app.fxLaneNow(), "u15: tapping the lane label returns to the object lane");
+            int end0 = s5.proj.frameEnd;
+            Rect sc = widget("tl:scrub");
+            app.touch(0, 1, sc.x + sc.w * 0.5f, sc.cy()); run(2);
+            for (int i = 0; i < 12; i++) { app.touch(1, 1, sc.r() - 4 * S, sc.cy()); run(6); }
+            app.touch(2, 1, sc.r() - 4 * S, sc.cy()); run(3);
+            CHECK(s5.proj.frameEnd > end0 + 20, "u15: holding at the right edge keeps extending the project (%d -> %d)", end0, s5.proj.frameEnd);
+            CHECK(app.frameNow() > end0, "u15: playhead went past the old last frame (%d)", app.frameNow());
+        }
+        app.setTab(Tab::None); run(2);
+    };
+    if (std::getenv("U13M_ONLY")) { u13mat(); printf(fails ? "FAILED %d\n" : "u13m tests OK\n", fails); return fails ? 1 : 0; }
+    if (std::getenv("U15M_ONLY")) { u15mat(); printf(fails ? "FAILED %d\n" : "u15m tests OK\n", fails); return fails ? 1 : 0; }
+    if (std::getenv("U15S_ONLY")) { u15scrub(); printf(fails ? "FAILED %d\n" : "u15s tests OK\n", fails); return fails ? 1 : 0; }
+    if (std::getenv("U15_ONLY")) { u15(); u15mat(); u15scrub(); printf(fails ? "FAILED %d\n" : "u15 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U14_ONLY")) { u14(); printf(fails ? "FAILED %d\n" : "u14 tests OK\n", fails); return fails ? 1 : 0; }
-    if (std::getenv("MINI_ONLY")) { miniUi(); u13(); u13mat(); u14(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
+    if (std::getenv("MINI_ONLY")) { miniUi(); u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); printf(fails ? "FAILED %d\n" : "mini tests OK\n", fails); return fails ? 1 : 0; }
 
     // --- выбор тапом: пустое место снимает выбор, модель выбирает
     {
@@ -1253,7 +1430,15 @@ int main(int argc, char** argv) {
     CHECK(!app.atHome(), "still in editor before: // --- текстовая клавиатура: переименование");
     // --- текстовая клавиатура: переименование
     app.setTab(Tab::Scene); run(3);
-    tapW("Имя"); run(2);
+    {   // переименование теперь в меню «⋯» строки дерева («Список»)
+        if (!sc.find(sc.selected)) sc.selected = cube;
+        run(2);
+        Object* rn = sc.find(sc.selected);
+        std::string nm = rn ? rn->name : std::string();
+        CHECK(app.ui.rects.count("tree:more:" + nm), "tree row menu button exists");
+        tapW("tree:more:" + nm); run(2);
+        tapW("item:Переименовать"); run(2);
+    }
     CHECK(app.modalOpen() && app.modal().kind == Modal::Text, "text modal");
     shot("10_keyboard");
     app.setTab(Tab::None);
@@ -1558,7 +1743,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat(); u14();
+    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

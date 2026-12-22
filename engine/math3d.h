@@ -63,6 +63,26 @@ inline Quat quatAxisAngle(const Vec3& axis, float a) {
 inline Quat quatEuler(float rx, float ry, float rz) {
     return quatAxisAngle({0, 0, 1}, rz) * quatAxisAngle({0, 1, 0}, ry) * quatAxisAngle({1, 0, 0}, rx);
 }
+inline Quat quatConj(const Quat& q) { return {-q.x, -q.y, -q.z, q.w}; }
+inline Vec3 quatRotate(const Quat& q, const Vec3& v) {
+    Vec3 u(q.x, q.y, q.z);
+    Vec3 t = cross(u, v) * 2.f;
+    return v + t * q.w + cross(u, t);
+}
+// Кратчайший поворот, переводящий направление a в направление b.
+inline Quat quatFromTo(Vec3 a, Vec3 b) {
+    float la = length(a), lb = length(b);
+    if (la < 1e-9f || lb < 1e-9f) return Quat();
+    a = a * (1.f / la); b = b * (1.f / lb);
+    float d = dot(a, b);
+    if (d > 0.999999f) return Quat();
+    if (d < -0.999999f) {
+        Vec3 ax = std::fabs(a.x) < 0.9f ? cross(a, Vec3(1, 0, 0)) : cross(a, Vec3(0, 1, 0));
+        return quatAxisAngle(ax, 3.14159265f);
+    }
+    Vec3 c = cross(a, b);
+    return normalize(Quat(c.x, c.y, c.z, 1.f + d));
+}
 inline Quat nlerp(const Quat& a, Quat b, float t) {
     if (dot(a, b) < 0) b = {-b.x, -b.y, -b.z, -b.w};
     return normalize(Quat(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t,
@@ -153,6 +173,28 @@ inline Mat4 lookAt(const Vec3& eye, const Vec3& c, const Vec3& up) {
     return r;
 }
 // Общая обратная матрица 4x4 (Гаусс-Жордан с выбором опорного элемента).
+// Поворот из матрицы (масштаб отбрасывается).
+inline Quat quatOfMat(const Mat4& a) {
+    Vec3 c0 = normalize(Vec3(a.m[0], a.m[1], a.m[2])), c1 = normalize(Vec3(a.m[4], a.m[5], a.m[6]));
+    Vec3 c2 = cross(c0, c1);
+    float r00 = c0.x, r10 = c0.y, r20 = c0.z, r01 = c1.x, r11 = c1.y, r21 = c1.z, r02 = c2.x, r12 = c2.y, r22 = c2.z;
+    float tr = r00 + r11 + r22;
+    Quat q;
+    if (tr > 0.f) {
+        float s = std::sqrt(tr + 1.f) * 2.f;
+        q = {(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25f * s};
+    } else if (r00 > r11 && r00 > r22) {
+        float s = std::sqrt(1.f + r00 - r11 - r22) * 2.f;
+        q = {0.25f * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s};
+    } else if (r11 > r22) {
+        float s = std::sqrt(1.f + r11 - r00 - r22) * 2.f;
+        q = {(r01 + r10) / s, 0.25f * s, (r12 + r21) / s, (r02 - r20) / s};
+    } else {
+        float s = std::sqrt(1.f + r22 - r00 - r11) * 2.f;
+        q = {(r02 + r20) / s, (r12 + r21) / s, 0.25f * s, (r10 - r01) / s};
+    }
+    return normalize(q);
+}
 inline Mat4 inverse(const Mat4& a) {
     double M[4][8];
     for (int r = 0; r < 4; r++)

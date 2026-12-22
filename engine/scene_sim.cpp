@@ -1067,6 +1067,113 @@ bool Scene::meshPivot(const Object& o, int mi, Vec3& out) const {
     return true;
 }
 
+std::unique_ptr<Model> Scene::bakeMeshModel(const Object& o, int mi, Vec3& center) const {
+    if (o.type != ObjType::Model || o.model < 0 || o.model >= (int)models.size() || !models[(size_t)o.model].model || !o.anim) return nullptr;
+    const Model& m = *models[(size_t)o.model].model;
+    if (mi < 0 || mi >= (int)m.meshes.size()) return nullptr;
+    const MeshData& md = m.meshes[(size_t)mi];
+    if (md.verts.empty() || md.indices.empty()) return nullptr;
+    const bool skinned = md.skin >= 0 && md.skin < (int)o.anim->jointMat.size();
+    Mat4 M = o.world * o.fit;
+    if (!skinned) {
+        for (size_t ni = 0; ni < m.nodes.size() && ni < o.anim->world.size(); ni++)
+            if (std::find(m.nodes[ni].meshes.begin(), m.nodes[ni].meshes.end(), mi) != m.nodes[ni].meshes.end()) { if (!md.modelSpace) M = M * o.anim->world[ni]; break; }
+    }
+    if ((size_t)mi < o.meshM.size()) M = o.meshM[(size_t)mi] * M;   // смещение меша ключами или физикой
+    Mat4 inv = inverse(M);
+    auto nm = std::make_unique<Model>();
+    nm->name = md.name.empty() ? o.name : md.name;
+    MeshData out;
+    out.indices = md.indices;
+    out.verts = md.verts;
+    out.skin = -1;   // старый скиннинг отключён: меш больше не зависит от костей
+    out.shininess = md.shininess; out.doubleSided = md.doubleSided; out.alphaMode = md.alphaMode; out.alphaCutoff = md.alphaCutoff;
+    out.metallic = md.metallic; out.roughness = md.roughness; out.normalScale = md.normalScale;
+    std::memcpy(out.emissive, md.emissive, sizeof out.emissive);
+    out.name = md.name;
+    Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+    std::vector<Vec3> wp(md.verts.size());
+    for (size_t i = 0; i < md.verts.size(); i++) {
+        const Vertex& v = md.verts[i];
+        Vec3 p(v.p[0], v.p[1], v.p[2]), n(v.n[0], v.n[1], v.n[2]);
+        if (skinned) {
+            const auto& jm = o.anim->jointMat[(size_t)md.skin];
+            p = skinPoint(v, jm);
+            Vec3 acc;
+            float ws = 0.f;
+            for (int k = 0; k < 4; k++) {
+                if (v.w[k] <= 0.f || v.j[k] >= jm.size()) continue;
+                acc = acc + transformDir(jm[v.j[k]], n) * v.w[k];
+                ws += v.w[k];
+            }
+            if (ws > 1e-6f) n = acc * (1.f / ws);
+        }
+        Vec3 q = transformPoint(M, p);
+        wp[i] = q;
+        Vec3 nn(inv.m[0] * n.x + inv.m[1] * n.y + inv.m[2] * n.z, inv.m[4] * n.x + inv.m[5] * n.y + inv.m[6] * n.z, inv.m[8] * n.x + inv.m[9] * n.y + inv.m[10] * n.z);
+        nn = normalize(nn);
+        out.verts[i].n[0] = nn.x; out.verts[i].n[1] = nn.y; out.verts[i].n[2] = nn.z;
+        for (int k = 0; k < 4; k++) { out.verts[i].j[k] = 0; out.verts[i].w[k] = 0.f; }
+        lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+        hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    }
+    center = (lo + hi) * 0.5f;
+    for (size_t i = 0; i < wp.size(); i++) {
+        Vec3 q = wp[i] - center;
+        out.verts[i].p[0] = q.x; out.verts[i].p[1] = q.y; out.verts[i].p[2] = q.z;
+    }
+    // текстуры: берём только те, что нужны мешу
+    std::vector<int> remap(m.textures.size(), -1);
+    auto take = [&](int& idx) {
+        if (idx < 0 || idx >= (int)m.textures.size()) { idx = -1; return; }
+        const Texture& t = m.textures[(size_t)idx];
+        if (t.video || t.rgba.empty()) { idx = -1; return; }
+        if (remap[(size_t)idx] < 0) {
+            Texture c;
+            c.w = t.w; c.h = t.h; c.rgba = t.rgba; c.srgb = t.srgb;
+            nm->textures.push_back(std::move(c));
+            remap[(size_t)idx] = (int)nm->textures.size() - 1;
+        }
+        idx = remap[(size_t)idx];
+    };
+    out.texture = md.texture; out.texMR = md.texMR; out.texNormal = md.texNormal; out.texEmissive = md.texEmissive; out.texOcclusion = md.texOcclusion;
+    take(out.texture); take(out.texMR); take(out.texNormal); take(out.texEmissive); take(out.texOcclusion);
+    nm->meshes.push_back(std::move(out));
+    Node nd;
+    nd.name = nm->name.empty() ? "Mesh" : nm->name;
+    nd.parent = -1;
+    nd.meshes.push_back(0);
+    nm->nodes.push_back(nd);
+    nm->finalize();
+    return nm;
+}
+
+int Scene::separateMesh(int id, int mi, bool keepOriginal, const std::string& source) {
+    Object* o = find(id);
+    if (!o) return -1;
+    Vec3 c;
+    std::unique_ptr<Model> nm = bakeMeshModel(*o, mi, c);
+    if (!nm) return -1;
+    std::string label = nm->name.empty() ? o->name : nm->name;
+    const bool oglass = o->glass, omat = o->matOverride, ocast = o->castShadow;
+    float col[3] = {o->color[0], o->color[1], o->color[2]};
+    float met = o->metallic, rough = o->roughness, emis = o->emission, ga = o->glassAlpha;
+    int nid = addModel(std::move(nm), source, label);
+    Object* n = find(nid);
+    if (!n) return -1;
+    o = find(id);
+    n->fit = Mat4();                       // вершины уже в мировых единицах: без нормализации размера
+    n->t = c; n->r = Vec3(0, 0, 0); n->s = Vec3(1, 1, 1);
+    n->keys.clear(); n->clipKeys.clear();
+    n->glass = oglass; n->matOverride = omat; n->castShadow = ocast;
+    std::memcpy(n->color, col, sizeof col);
+    n->metallic = met; n->roughness = rough; n->emission = emis; n->glassAlpha = ga;
+    if (!keepOriginal && o && std::find(o->hideMesh.begin(), o->hideMesh.end(), mi) == o->hideMesh.end()) o->hideMesh.push_back(mi);
+    selected = nid;
+    evaluate(frame_);
+    return nid;
+}
+
 MeshXf* Scene::meshXfOf(Object& o, int mi, bool create) {
     for (auto& x : o.meshXf) if (x.mesh == mi) return &x;
     if (!create) return nullptr;
@@ -1090,7 +1197,7 @@ static TKey sampleKeys(const std::vector<TKey>& K, float f) {
         if (f >= (float)K[i].frame && f <= (float)K[i + 1].frame) {
             const TKey &a = K[i], &b = K[i + 1];
             float t = (f - (float)a.frame) / std::max(1.f, (float)(b.frame - a.frame));
-            if (a.ease == 2) t = 0.f; else if (a.ease == 1) t = t * t * (3.f - 2.f * t);
+            t = easeCurve(a.ease, a.bz, t);
             TKey r;
             r.frame = (int)f;
             r.t = a.t + (b.t - a.t) * t; r.r = a.r + (b.r - a.r) * t; r.s = a.s + (b.s - a.s) * t;
@@ -1141,7 +1248,7 @@ void Scene::setMeshPose(int objId, int mi, int frame, const TKey& pose) {
     TKey k = pose;
     k.frame = frame;
     bool done = false;
-    for (auto& e : x->keys) if (e.frame == frame) { k.ease = e.ease; e = k; done = true; break; }
+    for (auto& e : x->keys) if (e.frame == frame) { k.ease = e.ease; std::copy(e.bz, e.bz + 4, k.bz); e = k; done = true; break; }
     if (!done) {
         x->keys.push_back(k);
         std::sort(x->keys.begin(), x->keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
@@ -1297,11 +1404,14 @@ int Scene::bakeMeshPhysics(int objId, int mi) {
 bool Scene::letterboxFor(float outAspect, float& barV, float& barH, float& pass) const {
     barV = barH = 0.f; pass = 1.f;
     const Object* c = find(activeCamera);
-    if (!c || c->type != ObjType::Camera || !c->lbOn || c->lbNow <= 0.001f || outAspect <= 0.01f) return false;
-    const float ar = letterboxAspect(c->lbFormat);
-    if (outAspect > ar) barH = (1.f - ar / outAspect) * 0.5f * c->lbNow;    // кадр шире окна: полосы по бокам
-    else barV = (1.f - outAspect / ar) * 0.5f * c->lbNow;                   // кадр уже окна: полосы сверху и снизу
-    pass = clampf(c->lbPass, 0.5f, 1.f);
+    if (!c || c->type != ObjType::Camera || outAspect <= 0.01f) return false;
+    const float own = c->lbOn ? c->lbNow : 0.f, clip = fxNow.v[FXC_BARS];   // FX-клип «Кинополосы» работает и без включённых полос камеры
+    const float deg = std::max(own, clip);
+    if (deg <= 0.001f) return false;
+    const float ar = letterboxAspect(own >= clip ? c->lbFormat : 1);
+    if (outAspect > ar) barH = (1.f - ar / outAspect) * 0.5f * deg;    // кадр шире окна: полосы по бокам
+    else barV = (1.f - outAspect / ar) * 0.5f * deg;                   // кадр уже окна: полосы сверху и снизу
+    pass = own >= clip ? clampf(c->lbPass, 0.5f, 1.f) : 1.f;
     return barV > 1e-4f || barH > 1e-4f;
 }
 

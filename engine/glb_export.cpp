@@ -5,9 +5,13 @@
 #include <cstring>
 #include <algorithm>
 #include <functional>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <set>
 
 #include "json.h"
+#include "image.h"
 #include "png_writer.h"
 
 namespace eng {
@@ -28,6 +32,26 @@ std::string esc(const std::string& s) {
         else o += (char)c;
     }
     return o;
+}
+
+// Имя узла для Godot: без . : / @ % " и управляющих символов (Godot их заменяет сам и ломает привязки), не пустое.
+std::string cleanName(const std::string& n) {
+    std::string o;
+    for (unsigned char c : n) o += (c < 0x20 || c == '.' || c == ':' || c == '/' || c == '@' || c == '%' || c == '"' || c == '\\') ? '_' : (char)c;
+    while (!o.empty() && o.back() == ' ') o.pop_back();
+    return o.empty() ? std::string("node") : o;
+}
+// Чистка ключей: -0 -> 0, шум около 1 у масштаба -> ровно 1, единичный кватернион (без ошибки округления)
+float cleanF(float v) { return (!std::isfinite(v) || std::fabs(v) < 1e-9f) ? 0.f : v; }
+Vec3 cleanT(const Vec3& v) { return {cleanF(v.x), cleanF(v.y), cleanF(v.z)}; }
+Vec3 cleanS(const Vec3& v) {
+    auto f = [](float x) { x = cleanF(x); return std::fabs(x - 1.f) < 1e-5f ? 1.f : x; };
+    return {f(v.x), f(v.y), f(v.z)};
+}
+Quat cleanQ(const Quat& q) {
+    float l = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!(l > 1e-12f) || !std::isfinite(l)) return Quat(0, 0, 0, 1);
+    return Quat(cleanF(q.x / l), cleanF(q.y / l), cleanF(q.z / l), cleanF(q.w / l));
 }
 
 std::string vec3s(const Vec3& v) { return "[" + num(v.x) + "," + num(v.y) + "," + num(v.z) + "]"; }
@@ -154,7 +178,30 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     // ---- геометрия: текстуры, материалы, меши, скины ----
     struct Attach { int node, mesh, skin; };
     int nTex = 0;
-    auto addGeometry = [&](const Model& mm, bool withSkin, std::vector<Attach>& attach) {
+    std::map<std::string, int> embedded;   // путь -> номер текстуры glTF
+    auto embedImage = [&](const std::string& path) -> int {
+        auto it = embedded.find(path);
+        if (it != embedded.end()) return it->second;
+        int idx = -1;
+        std::ifstream f(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        Image im;
+        std::vector<uint8_t> png;
+        if (!data.empty() && decodeImage(data.data(), data.size(), im) && im.w > 0 && im.h > 0) {
+            downscaleToMax(im, 2048);
+            if (encodePNG(im.rgba.data(), im.w, im.h, png, false) && !png.empty()) {
+                int bv = w.view(png.data(), png.size());
+                if (jImages.size()) jImages += ",";
+                jImages += "{\"bufferView\":" + std::to_string(bv) + ",\"mimeType\":\"image/png\"}";
+                if (jTextures.size()) jTextures += ",";
+                jTextures += "{\"sampler\":0,\"source\":" + std::to_string(nTex) + "}";
+                idx = nTex++;
+            }
+        }
+        embedded[path] = idx;
+        return idx;
+    };
+    auto addGeometry = [&](const Model& mm, bool withSkin, std::vector<Attach>& attach, const Object* owner) {
     const int texBase = nTex;
     const int texCount = (int)mm.textures.size();
     if (opt.mesh) {
@@ -187,6 +234,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (mi < 0 || mi >= (int)mm.meshes.size()) continue;
                 const MeshData& md = mm.meshes[(size_t)mi];
                 if (md.verts.empty() || md.indices.empty()) continue;
+                if (owner && owner->meshHidden(mi)) continue;   // скрытый (например, отсоединённый) меш в файл не попадает
                 const size_t V = md.verts.size();
                 std::vector<float> pos(V * 3), nrm(V * 3), uv(V * 2), wt(V * 4);
                 std::vector<uint8_t> col(V * 4), jn(V * 4);
@@ -214,8 +262,20 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
 
                 // материал
                 std::string mat = "{\"name\":\"" + esc(md.name.empty() ? "mat" + std::to_string(mi) : md.name) + "\",\"pbrMetallicRoughness\":{";
-                mat += "\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":" + num(md.metallic) + ",\"roughnessFactor\":" + num(md.roughness);
-                if (texRef(md.texture)) mat += ",\"baseColorTexture\":{\"index\":" + ti(md.texture) + "}";
+                const MeshMat* mmx = owner ? owner->meshMatFor(mi) : nullptr;
+                const bool slotTint = mmx && mmx->tint && !(owner && owner->glass);
+                const bool slotAlpha = slotTint && mmx->transp > 0.5f;
+                const float aF = slotAlpha ? 0.8f * (1.f - mmx->transp / 100.f) : 1.f;
+                mat += "\"baseColorFactor\":[" + (slotTint ? num(mmx->color[0]) + "," + num(mmx->color[1]) + "," + num(mmx->color[2]) : std::string("1,1,1")) + "," + num(aF) +
+                       "],\"metallicFactor\":" + num(slotTint ? mmx->metallic : md.metallic) + ",\"roughnessFactor\":" + num(slotTint ? mmx->roughness : md.roughness);
+                // картинка из галереи вместо текстуры (для слота или для всего объекта) встраивается в файл
+                int overTex = -1;
+                if (owner) {
+                    const std::string& tp = (mmx && !mmx->texPath.empty()) ? mmx->texPath : owner->texOverride;
+                    if (!tp.empty() && opt.mesh) overTex = embedImage(tp);
+                }
+                if (overTex >= 0) mat += ",\"baseColorTexture\":{\"index\":" + std::to_string(overTex) + "}";
+                else if (texRef(md.texture)) mat += ",\"baseColorTexture\":{\"index\":" + ti(md.texture) + "}";
                 if (texRef(md.texMR)) mat += ",\"metallicRoughnessTexture\":{\"index\":" + ti(md.texMR) + "}";
                 mat += "}";
                 if (texRef(md.texNormal)) mat += ",\"normalTexture\":{\"index\":" + ti(md.texNormal) + ",\"scale\":" + num(md.normalScale) + "}";
@@ -224,8 +284,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                     mat += ",\"emissiveFactor\":[" + num(texRef(md.texEmissive) ? 1.0 : md.emissive[0]) + "," + num(texRef(md.texEmissive) ? 1.0 : md.emissive[1]) + "," +
                            num(texRef(md.texEmissive) ? 1.0 : md.emissive[2]) + "]";
                 if (texRef(md.texEmissive)) mat += ",\"emissiveTexture\":{\"index\":" + ti(md.texEmissive) + "}";
-                mat += std::string(",\"alphaMode\":\"") + (md.alphaMode == 1 ? "MASK" : md.alphaMode == 2 ? "BLEND" : "OPAQUE") + "\"";
-                if (md.alphaMode == 1) mat += ",\"alphaCutoff\":" + num(md.alphaCutoff);
+                mat += std::string(",\"alphaMode\":\"") + (slotAlpha || md.alphaMode == 2 ? "BLEND" : md.alphaMode == 1 ? "MASK" : "OPAQUE") + "\"";
+                if (md.alphaMode == 1 && !slotAlpha) mat += ",\"alphaCutoff\":" + num(md.alphaCutoff);
                 if (md.doubleSided) mat += ",\"doubleSided\":true";
                 mat += "}";
                 if (jMaterials.size()) jMaterials += ",";
@@ -253,9 +313,19 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     }
     };
     std::vector<Attach> attach;  // (узел модели, glTF-меш, скин)
-    addGeometry(m, true, attach);
+    addGeometry(m, true, attach, o);
 
     // ---- узлы ----
+    // имена узлов и костей уникальны во всём файле (Godot склеивает одинаковые и теряет привязки костей)
+    std::set<std::string> usedNames;
+    auto uname = [&](const std::string& base) {
+        std::string b = cleanName(base), c = b;
+        for (int n = 1; !usedNames.insert(c).second; n++) c = b + "_" + std::to_string(n);
+        return c;
+    };
+    std::vector<std::string> nodeName((size_t)N);
+    for (int i = 0; i < N; i++) nodeName[(size_t)i] = uname(m.nodes[(size_t)i].name.empty() ? "node" + std::to_string(i) : m.nodes[(size_t)i].name);
+    const std::string rootName = opt.rootMotion ? uname("Root") : std::string();
     const int rootIdx = opt.rootMotion ? N : -1;
     std::vector<std::vector<int>> kids((size_t)N + (opt.rootMotion ? 1 : 0));
     std::vector<int> topNodes;
@@ -276,7 +346,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             nodeSkin[(size_t)a.node] = a.skin;
         } else {
             int idx = nextIdx++;
-            std::string e = "{\"name\":\"" + esc(m.nodes[(size_t)a.node].name + "_m" + std::to_string(a.mesh)) + "\",\"mesh\":" + std::to_string(a.mesh);
+            std::string e = "{\"name\":\"" + esc(uname(nodeName[(size_t)a.node] + "_m" + std::to_string(a.mesh))) + "\",\"mesh\":" + std::to_string(a.mesh);
             if (a.skin >= 0) e += ",\"skin\":" + std::to_string(a.skin);
             e += "}";
             extraNodes.push_back(e);
@@ -294,7 +364,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         const Model& im = *sc.models[it->model].model;
         std::vector<Attach> ia;
         const int meshBefore = nMeshes;
-        addGeometry(im, false, ia);
+        addGeometry(im, false, ia, it);
         if (nMeshes == meshBefore) continue;
         // мировые матрицы узлов предмета в покое
         const int IN = (int)im.nodes.size();
@@ -316,8 +386,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             Vec3 t, sv;
             Quat q;
             decompose(it->fit * rest[(size_t)a.node], t, q, sv);
-            extraNodes.push_back("{\"name\":\"" + esc(it->name + "_m" + std::to_string(a.mesh)) + "\",\"mesh\":" + std::to_string(a.mesh) + ",\"translation\":" + vec3s(t) +
-                                 ",\"rotation\":" + quats(normalize(q)) + ",\"scale\":" + vec3s(sv) + "}");
+            extraNodes.push_back("{\"name\":\"" + esc(uname(it->name + "_m" + std::to_string(a.mesh))) + "\",\"mesh\":" + std::to_string(a.mesh) + ",\"translation\":" + vec3s(cleanT(t)) +
+                                 ",\"rotation\":" + quats(cleanQ(q)) + ",\"scale\":" + vec3s(cleanS(sv)) + "}");
             kidsIdx += (kidsIdx.empty() ? "" : ",") + std::to_string(idx);
         }
         Vec3 bt, bs;
@@ -334,7 +404,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (k == F || a != cur) {
                     if (cur >= 0) {
                         if (!ev.empty()) ev += ",";
-                        ev += "{\"bone\":\"" + esc(m.nodes[(size_t)std::min(cur, N - 1)].name) + "\",\"from\":" + num((double)st / fps) + ",\"to\":" + num((double)k / fps) + "}";
+                        ev += "{\"bone\":\"" + esc(nodeName[(size_t)std::min(cur, N - 1)]) + "\",\"from\":" + num((double)st / fps) + ",\"to\":" + num((double)k / fps) + "}";
                     }
                     cur = a; st = k;
                 }
@@ -342,7 +412,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             extras = ",\"extras\":{\"prismlab_item\":true,\"world_baked\":" + std::string(worldBake ? "true" : "false") + ",\"held\":[" + ev + "]}";
         }
         extraNodes.insert(extraNodes.begin() + (long)(cont - (N + (opt.rootMotion ? 1 : 0))),
-                          "{\"name\":\"" + esc(it->name) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(bt) + ",\"rotation\":" + quats(normalize(bq)) + ",\"scale\":" + vec3s(bs) + extras + "}");
+                          "{\"name\":\"" + esc(uname(it->name)) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(cleanT(bt)) + ",\"rotation\":" + quats(cleanQ(bq)) + ",\"scale\":" + vec3s(cleanS(bs)) + extras + "}");
         if (b.constBone && b.node >= 0 && b.node < N) kids[(size_t)b.node].push_back(cont);
         else if (worldBake) worldItems.push_back(cont);
         else if (opt.rootMotion) kids[(size_t)N].push_back(cont);
@@ -356,18 +426,18 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     };
     for (int i = 0; i < N; i++) {
         const Node& nd = m.nodes[(size_t)i];
-        std::string e = "{\"name\":\"" + esc(nd.name.empty() ? "node" + std::to_string(i) : nd.name) + "\"";
+        std::string e = "{\"name\":\"" + esc(nodeName[(size_t)i]) + "\"";
         if (!kids[(size_t)i].empty()) e += ",\"children\":[" + childList(kids[(size_t)i]) + "]";
         if (nodeMesh[(size_t)i] >= 0) e += ",\"mesh\":" + std::to_string(nodeMesh[(size_t)i]);
         if (nodeSkin[(size_t)i] >= 0) e += ",\"skin\":" + std::to_string(nodeSkin[(size_t)i]);
-        e += ",\"translation\":" + vec3s(nd.t) + ",\"rotation\":" + quats(normalize(nd.r)) + ",\"scale\":" + vec3s(nd.s) + "}";
+        e += ",\"translation\":" + vec3s(cleanT(nd.t)) + ",\"rotation\":" + quats(cleanQ(nd.r)) + ",\"scale\":" + vec3s(cleanS(nd.s)) + "}";
         if (jNodes.size()) jNodes += ",";
         jNodes += e;
     }
     if (opt.rootMotion) {
-        jNodes += ",{\"name\":\"Root\"";
+        jNodes += ",{\"name\":\"" + esc(rootName) + "\"";
         if (!kids[(size_t)N].empty()) jNodes += ",\"children\":[" + childList(kids[(size_t)N]) + "]";
-        jNodes += ",\"translation\":" + vec3s(rT[0]) + ",\"rotation\":" + quats(rR[0]) + ",\"scale\":" + vec3s(rS[0]) + "}";
+        jNodes += ",\"translation\":" + vec3s(cleanT(rT[0])) + ",\"rotation\":" + quats(cleanQ(rR[0])) + ",\"scale\":" + vec3s(cleanS(rS[0])) + "}";
     }
     for (auto& e : extraNodes) jNodes += "," + e;
 
@@ -392,9 +462,18 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (std::fabs(dot(q[(size_t)k], bq)) < 1.f - 1e-7f) vq = true;
                 if (length(s[(size_t)k] - bs) > 1e-5f) vs = true;
             }
-            if (vt) { std::vector<float> d; for (auto& x : t) { d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "translation", d, "VEC3"); }
-            if (vq) { std::vector<float> d; for (auto& x : q) { d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); d.push_back(x.w); } addChan(node, "rotation", d, "VEC4"); }
-            if (vs) { std::vector<float> d; for (auto& x : s) { d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "scale", d, "VEC3"); }
+            if (vt) { std::vector<float> d; for (auto& x0 : t) { Vec3 x = cleanT(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "translation", d, "VEC3"); }
+            if (vq) {   // единичные кватернионы; знак выбирается так, чтобы соседние ключи не «переворачивались»
+                std::vector<float> d; Quat prev(0, 0, 0, 1);
+                for (size_t k = 0; k < q.size(); k++) {
+                    Quat x = cleanQ(q[k]);
+                    if (k > 0 && dot(x, prev) < 0) x = Quat(-x.x, -x.y, -x.z, -x.w);
+                    prev = x;
+                    d.push_back(cleanF(x.x)); d.push_back(cleanF(x.y)); d.push_back(cleanF(x.z)); d.push_back(cleanF(x.w));
+                }
+                addChan(node, "rotation", d, "VEC4");
+            }
+            if (vs) { std::vector<float> d; for (auto& x0 : s) { Vec3 x = cleanS(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "scale", d, "VEC3"); }
         };
         for (int i = 0; i < N; i++) {
             const Node& nd = m.nodes[(size_t)i];
@@ -425,6 +504,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     std::string top;
     if (opt.rootMotion) { top = std::to_string(N); for (int wi : worldItems) top += "," + std::to_string(wi); }
     else top = childList(topNodes);
+    while (w.bin.size() % 4) w.bin.push_back(0);   // длина буфера в JSON совпадает с BIN-блоком и кратна 4
     std::string j = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"PrismLab\"},\"scene\":0,\"scenes\":[{\"name\":\"" + esc(sc.name) + "\",\"nodes\":[" + top + "]}],\"nodes\":[" + jNodes + "]";
     if (!jMeshes.empty()) j += ",\"meshes\":[" + jMeshes + "]";
     if (!jSkins.empty()) j += ",\"skins\":[" + jSkins + "]";

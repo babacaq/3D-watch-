@@ -139,6 +139,15 @@ void App::panelBones(const Rect& r) {
         ui.label(hint, "Тап по точке кости — выбрать. Потяните выбранную кость пальцем — повернуть, поза запишется ключом.", 11, theme::textDim, 0);
         bool valid = selBone_ >= 0 && std::find(bones.begin(), bones.end(), selBone_) != bones.end();
         if (!valid) selBone_ = -1;
+        {   // вид костей во вьюпорте (рисуются поверх модели, X-Ray)
+            Rect bs = row(40);
+            if (ui.record) { ui.rects["bs:row"] = bs; for (int q = 0; q < 4; q++) ui.rects["bs:" + std::to_string(q)] = cell(bs, q, 4); }
+            int k = ui.segmented(bs, {"Пирамидки", "Рамки", "Линии", "Скрыть"}, settings.boneStyle);
+            if (k >= 0 && k != settings.boneStyle) { settings.boneStyle = k; saveSettings(); }
+            Rect bh = row(30);
+            static const char* kHint[4] = {"Пирамидки (Octahedral): кость с шарами-суставами", "Рамки (Custom Shapes): полупрозрачные коробки по размеру руки, ноги, торса, головы", "Линии (Stick): тонкие линии между суставами", "Кости скрыты (IK-цель и полюс остаются видны)"};
+            ui.label(bh, kHint[std::max(0, std::min(3, settings.boneStyle))], 11, theme::textDim, 0);
+        }
         if (selBone_ >= 0) {
             int id = o->id, node = selBone_;
             sectionLabel("Кость: " + boneName(m, node));
@@ -176,6 +185,54 @@ void App::panelBones(const Rect& r) {
                 scene.pushUndo();
                 scene.clearBone(id, node);
                 scene.evaluate((float)frameF_);
+            }
+            // ---- IK / FK ----
+            sectionLabel("IK / FK");
+            Rect kr = row(38);
+            if (ui.record) { ui.rects["ik:kind0"] = cell(kr, 0, 2); ui.rects["ik:kind1"] = cell(kr, 1, 2); }
+            int kk = ui.segmented(kr, {"Нога/рука (2 кости)", "Взгляд (Aim)"}, ikKindUi_);
+            if (kk >= 0) ikKindUi_ = kk;
+            int ci = -1;
+            for (size_t q = 0; q < o->ik.size(); q++) {
+                const IkChain& cq = o->ik[q];
+                if (cq.kind == ikKindUi_ && ((cq.kind == 0 && cq.tip == node) || (cq.kind == 1 && cq.root == node))) ci = (int)q;
+            }
+            bool on = ci >= 0 && o->ik[(size_t)ci].enabled;
+            Rect tr = row(40);
+            const float kb = 32 * S;
+            Rect tg(tr.x, tr.y, tr.w - kb - 8 * S, tr.h);
+            if (ui.record) ui.rects["ik:toggle"] = tg;
+            bool v = on;
+            if (ui.toggle(tg, on ? "IK-контроль: Вкл" : "IK-контроль: Выкл", v)) {
+                scene.pushUndo();
+                if (v) {
+                    if (scene.ikEnable(id, node, ikKindUi_)) toast(ikKindUi_ == 0 ? "IK включён: цель на кисти/стопе, полюс задаёт сгиб" : "Aim включён: кость смотрит на цель");
+                    else toast("Для двухзвенного IK нужна кость с двумя предками-суставами");
+                } else if (ci >= 0) {
+                    scene.ikDisable(id, ci, cf);
+                    toast("IK выключен: позы костей записаны в FK-ключи");
+                }
+                ci = scene.ikIndex(*o, node);
+            }
+            if (on && ci >= 0) {
+                Rect key(tr.r() - kb, tr.cy() - kb * 0.5f, kb, kb);
+                if (ui.record) ui.rects["ik:key"] = key;
+                bool hk = scene.ikKeyAt(*o, ci, cf);
+                if (ui.iconBtn(key, Icon::Key, hk, nullptr, false)) {
+                    scene.pushUndo();
+                    if (hk) scene.ikDeleteKey(id, ci, cf); else scene.ikSetKey(id, ci, cf);
+                }
+                float wv = o->ik[(size_t)ci].weight;
+                Rect wr = row(38);
+                if (slide(wr, "Влияние IK", wv, 0.f, 1.f, "%.2f", 0.005f, [this, id, ci](float nv) {
+                        Object* ob = scene.find(id);
+                        if (!ob || ci >= (int)ob->ik.size()) return;
+                        beginEdit();
+                        ob->ik[(size_t)ci].weight = clampf(nv, 0.f, 1.f);
+                        scene.evaluate((float)frameF_);
+                    })) { Object* ob = scene.find(id); if (ob && ci < (int)ob->ik.size()) { beginEdit(); ob->ik[(size_t)ci].weight = clampf(wv, 0.f, 1.f); scene.evaluate((float)frameF_); } }
+                Rect ih = row(48);
+                ui.label(ih, ikKindUi_ == 0 ? "Тяните кольцо (цель) и фиолетовую сферу (полюс — куда смотрит колено/локоть). Ромб справа — ключ IK на этом кадре." : "Тяните кольцо: кость развернётся на цель. Ромб справа — ключ на этом кадре.", 11, theme::textDim, 0);
             }
         }
         sectionLabel("Все кости (" + std::to_string(bones.size()) + ")");

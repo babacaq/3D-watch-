@@ -1,3 +1,4 @@
+#include <cstring>
 #include "animator.h"
 
 #include <algorithm>
@@ -7,6 +8,7 @@ namespace eng {
 
 void Animator::setModel(const Model* m) {
     model_ = m;
+    sigOk_ = false;
     cur_ = prev_ = State();
     blendT_ = 1.f;
     if (!m) return;
@@ -29,6 +31,7 @@ float Animator::travelSpeed() const {
 }
 
 void Animator::play(int clip, float blend) {
+    sigOk_ = false;
     if (!model_ || clip < 0 || clip >= (int)model_->clips.size()) return;
     if (clip == cur_.clip && blendT_ >= 1.f) return;
     prev_ = cur_;
@@ -93,6 +96,7 @@ void Animator::advance(State& s, float dt) const {
 
 void Animator::update(float dt) {
     if (!model_) return;
+    sigOk_ = false;
     if (!paused) {
         float d = dt * speed;
         advance(cur_, d);
@@ -114,8 +118,43 @@ void Animator::update(float dt) {
     computeMatrices();
 }
 
+static inline void mix64(uint64_t& h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+}
+static inline uint64_t bitsOf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+uint64_t Animator::inputSig(int clipA, float timeA, int clipB, float timeB, float w) const {
+    uint64_t h = 1469598103934665603ull;
+    mix64(h, (uint64_t)(uint32_t)clipA); mix64(h, bitsOf(timeA));
+    mix64(h, (uint64_t)(uint32_t)clipB); mix64(h, bitsOf(timeB)); mix64(h, bitsOf(w));
+    mix64(h, deltas.size());
+    for (const BoneDelta& d : deltas) {
+        mix64(h, (uint64_t)(uint32_t)d.node);
+        mix64(h, bitsOf(d.t.x)); mix64(h, bitsOf(d.t.y)); mix64(h, bitsOf(d.t.z));
+        mix64(h, bitsOf(d.r.x)); mix64(h, bitsOf(d.r.y)); mix64(h, bitsOf(d.r.z)); mix64(h, bitsOf(d.r.w));
+    }
+    if (ovrMat && ovrHas && ovrMat->size() == ovrHas->size()) {   // рэгдолл: учитываем содержимое матриц
+        for (size_t i = 0; i < ovrHas->size(); i++) {
+            if (!(*ovrHas)[i]) continue;
+            mix64(h, i);
+            for (int k = 0; k < 16; k++) mix64(h, bitsOf((*ovrMat)[i].m[k]));
+        }
+    } else {
+        mix64(h, 0xabcdefull);
+    }
+    return h;
+}
+
 void Animator::evaluate(int clipA, float timeA, int clipB, float timeB, float w) {
     if (!model_) return;
+    lastA_ = clipA; lastTA_ = timeA; lastB_ = clipB; lastTB_ = timeB; lastW_ = w;
+    uint64_t sg = inputSig(clipA, timeA, clipB, timeB, w);
+    if (sigOk_ && sg == sig_) { cacheHits++; return; }   // ничего не менялось: орбита камеры не пересчитывает кости
+    sig_ = sg; sigOk_ = true; cacheMisses++;
     int nc = (int)model_->clips.size();
     if (clipA < 0 || clipA >= nc) { restPose(pose_); computeMatrices(); return; }
     sample(model_->clips[clipA], timeA, pose_);

@@ -3,6 +3,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,7 @@ struct Platform {
     std::function<std::string()> takeMediaResult;         // строки "prog|ok|err" от Java (разбор видео идёт в фоне)
 };
 
-enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render };
+enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render, Graph };
 
 void drawPrismLogo(Gfx& g, const Rect& r, float alpha);  // логотип PrismLab (app_home.cpp)
 
@@ -64,6 +65,7 @@ struct Settings {
     bool invertY = false;       // инвертировать наклон вида
     bool doubleTapFocus = true; // двойной тап по сцене: показать выбранный объект
     int wallpaper = 0;          // обои главного экрана и настроек: 0 тема, 1 призмы, 2 звёзды, 3 закат, 4 сетка, 5 однотонный
+    int boneStyle = 2;          // вид костей: 0 пирамидки (Octahedral), 1 рамки (Custom Shapes), 2 линии (Stick), 3 скрыть
     bool boneLines = true;      // линии между костями (белые, X-Ray: видно сквозь меш)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
     int lang = 0;               // язык интерфейса: 0 русский, 1 English
@@ -81,7 +83,8 @@ public:
     void saveSettings() const;
     void openLibrary();
     bool libraryOpen() const { return libOpen_; }
-    bool libraryAdd(const std::string& file, const std::string& name = std::string());
+    // sc/rot: сохранить размер (X,Y,Z) и поворот (радианы) - они применятся к модели один раз при добавлении из библиотеки
+    bool libraryAdd(const std::string& file, const std::string& name = std::string(), const float* sc = nullptr, const float* rot = nullptr);
     int libraryCount() const { return (int)lib_.size(); }
     void openSettings() { settingsOpen_ = true; scrollSettings_.off = 0; fontsDirty_ = true; }
     std::string fontsDir() const { return plat.dataDir + "/fonts"; }
@@ -144,6 +147,9 @@ public:
     bool playing() const { return playing_; }
     void setSelBone(int n) { selBone_ = n; }
     int selBoneNow() const { return selBone_; }
+    bool vpSolidNow() const { return vpSolid_; }
+    bool fxLaneNow() const { return fxLane_; }
+    int fxSelNow() const { return fxSel_; }
     int selMeshNow() const { return selMesh_; }
     void meshKeyNowTest() { meshKeyNow(); }
     void setSelMesh(int n) { selMesh_ = n; selMeshObj_ = scene.selected; if (n >= 0) selBone_ = -1; }
@@ -224,6 +230,25 @@ private:
     void renameProject(const std::string& from, const std::string& to);
     void drawTopBar();
     void drawBoneOverlay();
+    void drawIkHandles(const Object& o);
+    void tlScrubEdge(float x, float inL, float inW);   // курсор у края шкалы: листание, у правого края проект удлиняется
+    float tlExtAcc_ = 0.f;
+    // ---- FX-клипы на таймлайне («FX+»)
+    struct FxLaneGeo { float areaX, areaR, trackY, trackH, inL, inW, vis0, pxPer, handleW; int a, b, cf; bool ignore; };
+    struct FxDrag { int id = -1, mode = 0, s0 = 0, e0 = 0; bool began = false; };
+    bool fxLane_ = false;
+    int fxSel_ = -1;
+    FxDrag fxDrag_;
+    void fxLaneDraw(const FxLaneGeo& q);
+    void fxAddMenu();
+    void fxClipMenu(int id);
+    void fxAddClip(int kind);
+    int separateMeshNow(bool keepOriginal);   // выбранный меш -> самостоятельный объект; возвращает id или -1
+    int sepCounter_ = 0;
+    void panelGraph(const Rect& r);
+    void graphFit();
+    void graphEditKey(int chan, int bone, int frame, int axis, bool setVal, float val, bool setEase, int ease, const float* bz, int newFrame);
+    bool ikHandleAt(float x, float y, int& chain, int& which) const;   // which: 1 цель, 2 полюс
     bool boneAtScreen(float x, float y, int& node) const;
     bool boneScreenPos(const Object& o, int node, float& sx, float& sy) const;
     void boneDrag(float dx, float dy);
@@ -318,6 +343,10 @@ private:
     void audioExportEnd(bool ok);                    // свойства видео у телевизора / экрана
     void poseSection(Object& o);
     void openMaterialPicker(Object& o, const std::string& title, bool withAll, bool openGallery, std::function<void(int)> cb);  // окно выбора материала
+    void materialQuick(Object& o);                   // компактный материал: весь объект / слот, текстура, ползунки с ключами
+    int matScope_ = 0, matSlot_ = 0;
+    std::set<int> treeOpen_;           // раскрытые ветки списка: объект*4 - меши/скелет, объект*4+1 - кости
+    bool texDirect_ = false; int texTargetMesh_ = -1;   // выбор картинки из галереи напрямую в материал
     void materialSection(Object& o);                 // кровь на одежде и смена текстуры по ключам                     // перенос движений с видео на R6
     void pollVideoJobs(double now);                  // результаты фоновой работы Java с видео
     void applyPoseFile(int objId, const std::string& path, const std::string& label);
@@ -366,7 +395,7 @@ private:
     double now_ = 0;
     // настройки и камера
     // библиотека моделей и меню «Выберите модель»
-    struct LibEntry { std::string name, file; };
+    struct LibEntry { std::string name, file; bool hasXf = false; float s[3] = {1, 1, 1}, r[3] = {0, 0, 0}; };
     std::vector<LibEntry> lib_;
     bool libOpen_ = false, libLoaded_ = false;
     std::string libQuery_;
@@ -479,6 +508,7 @@ private:
     float yaw_ = 0.55f, pitch_ = 0.32f, dist_ = 7.5f, fov_ = 45.f;
     bool camView_ = false, showBones_ = false;
     float viewScale_ = 1.f;
+    bool vpSolid_ = false;   // «Быстрый (Solid)»: во вьюпорте без теней, DoF и Motion Blur (экспорт не затрагивает)
     Vec3 eye_;
     View view_;
     Rect viewRect_;  // область, куда реально рисуется 3D (с учётом полос вида из камеры)
@@ -501,7 +531,7 @@ private:
     double lastAutosave_ = 0;
 
     // жесты
-    enum class Gest { None, Armed, Orbit, Pinch, Gizmo, Timeline, Bone, Video } gest_ = Gest::None;
+    enum class Gest { None, Armed, Orbit, Pinch, Gizmo, Timeline, Bone, Video, Ik } gest_ = Gest::None;
     uint32_t vpId_ = 0, tlId_ = 0;
     int gizmoMode_ = 0;
     bool snap_ = false;
@@ -524,6 +554,12 @@ private:
     void drawLetterbox();   // кинополосы камеры поверх 3D, но под интерфейсом; касания не перехватывают
     float vidLastX_ = 0, vidLastY_ = 0, vidPrevD_ = 0, vidPrevAng_ = 0, vidLastMx_ = 0, vidLastMy_ = 0;
     bool vidTwo_ = false, vidLockPress_ = false;
+    // редактор кривых
+    int graphChan_ = 0, graphAxis_ = 0, gSel_ = -1, gDrag_ = 0, gDragFrame_ = -1;
+    float gx0_ = 1.f, gx1_ = 100.f, gy0_ = -1.f, gy1_ = 1.f;
+    bool gFit_ = true;
+    int ikKindUi_ = 0;                // вид IK в панели костей: 0 двухзвенный, 1 aim
+    int ikGrab_ = 0, ikChain_ = -1;   // тянем цель (1) или полюс (2) IK-цепочки
 
     float pinchMx_ = 0, pinchMy_ = 0;
     bool editStarted_ = false;

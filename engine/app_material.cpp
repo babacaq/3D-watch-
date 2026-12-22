@@ -327,4 +327,185 @@ void App::drawMaterialBar(const Rect& view) {
     }
 }
 
+// Компактный материал в панели «Объект»: переключатель область применения, кнопка «Текстура» с живым превью,
+// ползунки «Цвет», «Металличность», «Гладкость», «Прозрачность»; для всего объекта у каждого есть ромб-ключ 32x32.
+void App::materialQuick(Object& o) {
+    if (o.model < 0 || o.model >= (int)scene.models.size() || !scene.models[(size_t)o.model].model) return;
+    const Model& m = *scene.models[(size_t)o.model].model;
+    const int nMesh = (int)m.meshes.size();
+    if (nMesh == 0) return;
+    const float S = ui.S;
+    const int id = o.id, cf = curFrame();
+    Rect sw = row(38);
+    if (ui.record) { ui.rects["mat:scope0"] = cell(sw, 0, 2); ui.rects["mat:scope1"] = cell(sw, 1, 2); }
+    int sk = ui.segmented(sw, {"Весь объект", "Выбранный слот"}, matScope_);
+    if (sk >= 0) matScope_ = sk;
+    const bool slotMode = matScope_ == 1;
+    if (selMesh_ >= 0 && selMeshObj_ == id && selMesh_ < nMesh) matSlot_ = selMesh_;
+    matSlot_ = std::max(0, std::min(nMesh - 1, matSlot_));
+    if (slotMode) {
+        Rect sb = row(36);
+        if (ui.record) ui.rects["mat:slot"] = sb;
+        if (ui.button(sb, "Слот: " + meshLabelOf(o, matSlot_) + "  (" + std::to_string(matSlot_ + 1) + "/" + std::to_string(nMesh) + ") ›", 0, 12.5f)) {
+            matSlot_ = (matSlot_ + 1) % nMesh;
+            setSelMesh(matSlot_);   // слот подсвечивается обводкой во вьюпорте
+        }
+    }
+    const int slot = slotMode ? matSlot_ : -1;
+    const MeshData& md = m.meshes[(size_t)matSlot_];
+    auto slotMat = [&](Object& q, bool create) -> MeshMat* {
+        for (auto& x : q.meshMat) if (x.mesh == matSlot_) return &x;
+        if (!create) return nullptr;
+        q.meshMat.push_back(MeshMat());
+        q.meshMat.back().mesh = matSlot_;
+        return &q.meshMat.back();
+    };
+    auto slotTint = [&](Object& q) -> MeshMat* {   // слот становится «своим»: стартуем от материала меша
+        MeshMat* mm = slotMat(q, true);
+        if (!mm->tint) { mm->tint = true; mm->color[0] = mm->color[1] = mm->color[2] = 1.f; mm->metallic = md.metallic; mm->roughness = md.roughness; mm->transp = 0.f; }
+        return mm;
+    };
+    // ---- текущие значения ----
+    const MeshMat* cm = slotMode ? slotMat(o, false) : nullptr;
+    float col[3], metal, rough, transp;
+    if (slotMode) {
+        if (cm && cm->tint) { std::copy(cm->color, cm->color + 3, col); metal = cm->metallic; rough = cm->roughness; transp = cm->transp; }
+        else { col[0] = col[1] = col[2] = 1.f; metal = md.metallic; rough = md.roughness; transp = 0.f; }
+    } else {
+        std::copy(o.color, o.color + 3, col);
+        metal = o.matOverride ? o.metallic : md.metallic;
+        rough = o.matOverride ? o.roughness : md.roughness;
+        transp = o.glass ? clampf(100.f * (1.f - o.glassAlpha / 0.8f), 0.f, 100.f) : 0.f;
+    }
+    // ---- текстура с превью ----
+    {
+        Rect tr = row(52);
+        Rect th(tr.x, tr.y + 2 * S, 48 * S, 48 * S);
+        if (ui.record) ui.rects["mat:texprev"] = th;
+        ui.g.rect(th, theme::widget, 8 * S);
+        std::string path = slotMode ? (cm ? cm->texPath : std::string()) : o.texOverride;
+        if (path.empty() && !slotMode) for (const auto& q : o.meshMat) (void)q;
+        GLuint tid = 0;
+        if (!path.empty()) tid = renderer.previewTexture(path);
+        else {
+            int ti = slotMode ? md.texture : -1;
+            if (!slotMode) for (const MeshData& mm : m.meshes) if (mm.texture >= 0 && mm.texture < (int)m.textures.size() && !m.textures[(size_t)mm.texture].video) { ti = mm.texture; break; }
+            if (ti >= 0 && ti < (int)m.textures.size() && !m.textures[(size_t)ti].video) tid = m.textures[(size_t)ti].id;
+        }
+        if (tid) ui.g.image(tid, th.inset(2 * S));
+        else ui.g.icon(Icon::Image, th.inset(12 * S), theme::textDim);
+        ui.g.stroke(th, theme::line, 8 * S, 1.2f * S);
+        Rect bt(th.r() + 8 * S, tr.y + 6 * S, tr.r() - th.r() - 8 * S - (path.empty() ? 0.f : 44 * S), 40 * S);
+        if (ui.record) ui.rects["mat:texture"] = bt;
+        if (ui.button(bt, path.empty() ? "Текстура: из галереи…" : "Текстура: сменить…", 1, 12.5f)) {
+            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
+            else { texDirect_ = true; texTargetMesh_ = slot; jobPurpose_ = 4; jobTarget_ = id; plat.pickMedia(4); }
+        }
+        if (!path.empty()) {
+            Rect rs(tr.r() - 40 * S, tr.y + 6 * S, 40 * S, 40 * S);
+            if (ui.record) ui.rects["mat:texreset"] = rs;
+            if (ui.iconBtn(rs, Icon::Trash, false, nullptr, false)) {
+                beginEdit();
+                if (slotMode) { if (MeshMat* mm = slotMat(o, false)) mm->texPath.clear(); } else o.texOverride.clear();
+            }
+        }
+    }
+    // ---- ползунки ----
+    const Col yellow = Col::hex(0xE5B822);
+    const bool keyable = !slotMode;
+    bool hasKey = false;
+    for (const MatKey& k : o.matKeys) if (k.frame == cf) hasKey = true;
+    auto upsertKey = [cf](Object& q) {   // если у материала есть ключи, правка пишется в ключ этого кадра
+        if (q.matKeys.empty()) return;
+        MatKey* mk = nullptr;
+        for (auto& k : q.matKeys) if (k.frame == cf) mk = &k;
+        if (!mk) { q.matKeys.push_back(MatKey()); mk = &q.matKeys.back(); mk->frame = cf; }
+        std::copy(q.color, q.color + 3, mk->color);
+        mk->metallic = q.metallic; mk->roughness = q.roughness;
+        mk->transp = q.glass ? clampf(100.f * (1.f - q.glassAlpha / 0.8f), 0.f, 100.f) : 0.f;
+        std::sort(q.matKeys.begin(), q.matKeys.end(), [](const MatKey& a, const MatKey& b) { return a.frame < b.frame; });
+    };
+    auto setT = [](Object& q, float nt) {
+        nt = clampf(nt, 0.f, 100.f);
+        if (nt <= 0.5f) { if (q.glass) { q.glass = false; q.castShadow = true; } return; }
+        if (!q.glass) { q.glass = true; q.matOverride = true; q.castShadow = false; q.roughness = std::min(q.roughness, 0.05f); }
+        q.glassAlpha = 0.8f * (1.f - nt / 100.f);
+    };
+    // изменение одного параметра: what 0..2 цвет RGB, 3 металличность, 4 шероховатость, 5 прозрачность
+    auto edit = [this, id, slotMode, slotTint, upsertKey, setT, cf](int what, float v) {
+        Object* q = scene.find(id);
+        if (!q) return;
+        beginEdit();
+        if (slotMode) {
+            MeshMat* mm = slotTint(*q);
+            if (what < 3) mm->color[what] = clampf(v, 0.f, 1.f);
+            else if (what == 3) mm->metallic = clampf(v, 0.f, 1.f);
+            else if (what == 4) mm->roughness = clampf(v, 0.f, 1.f);
+            else mm->transp = clampf(v, 0.f, 100.f);
+            return;
+        }
+        if (!q->matOverride && what != 5) { q->matOverride = true; q->metallic = 0.f; q->roughness = 0.6f; q->color[0] = q->color[1] = q->color[2] = 1.f; }
+        if (what < 3) q->color[what] = clampf(v, 0.f, 1.f);
+        else if (what == 3) { q->matOverride = true; q->metallic = clampf(v, 0.f, 1.f); }
+        else if (what == 4) { q->matOverride = true; q->roughness = clampf(v, 0.f, 1.f); }
+        else setT(*q, v);
+        upsertKey(*q);
+        scene.evalMaterialKeys((float)cf);
+    };
+    auto keyBtn = [&](const Rect& line, const char* name) {
+        if (!keyable) return;
+        Rect key(line.r() - 32 * S, line.cy() - 16 * S, 32 * S, 32 * S);
+        if (ui.record) ui.rects[std::string("mat:key:") + name] = key;
+        if (ui.iconBtn(key, Icon::Key, hasKey, hasKey ? &yellow : nullptr, false)) {
+            beginEdit();
+            Object* q = scene.find(id);
+            if (!q) return;
+            if (hasKey) q->matKeys.erase(std::remove_if(q->matKeys.begin(), q->matKeys.end(), [cf](const MatKey& k) { return k.frame == cf; }), q->matKeys.end());
+            else {
+                q->matOverride = true;
+                q->matKeys.push_back(MatKey());
+                q->matKeys.back().frame = cf;
+                std::copy(q->color, q->color + 3, q->matKeys.back().color);
+                q->matKeys.back().metallic = q->metallic; q->matKeys.back().roughness = q->roughness;
+                q->matKeys.back().transp = q->glass ? clampf(100.f * (1.f - q->glassAlpha / 0.8f), 0.f, 100.f) : 0.f;
+                std::sort(q->matKeys.begin(), q->matKeys.end(), [](const MatKey& a, const MatKey& b) { return a.frame < b.frame; });
+                toast("Ключ материала на кадре " + std::to_string(cf));
+            }
+            scene.evalMaterialKeys((float)cf);
+        }
+    };
+    auto line = [&](const char* name) { Rect r = row(34); return r; };
+    {   // цвет: образец + три мини-ползунка R G B
+        Rect ln = line("color");
+        Rect sw2(ln.x, ln.cy() - 14 * S, 28 * S, 28 * S);
+        ui.g.circle(sw2.cx(), sw2.cy(), 14 * S, Col(col[0], col[1], col[2], 1.f));
+        ui.g.stroke(sw2, theme::line, 14 * S, 1.2f * S);
+        if (ui.record) ui.rects["mat:swatch"] = sw2;
+        float x0 = sw2.r() + 6 * S, x1 = ln.r() - (keyable ? 36 * S : 0.f);
+        float cw = (x1 - x0) / 3.f;
+        static const char* nm[3] = {"R", "G", "B"};
+        for (int c = 0; c < 3; c++) {
+            Rect r(x0 + c * cw, ln.cy() - 15 * S, cw - 4 * S, 30 * S);
+            float v = col[c];
+            if (ui.record) ui.rects[std::string("mat:col") + nm[c]] = r;
+            if (slide(r, nm[c], v, 0.f, 1.f, "%.2f", 1.f / std::max(1.f, r.w / S), [edit, c](float nv) { edit(c, nv); })) edit(c, v);
+        }
+        keyBtn(ln, "color");
+    }
+    struct One { const char* label; const char* tag; float v; float lo, hi; const char* fmt; int what; bool inv; };
+    One ones[3] = {{"Металличность", "metal", metal, 0.f, 1.f, "%.2f", 3, false}, {"Гладкость / Блеск", "gloss", 1.f - rough, 0.f, 1.f, "%.2f", 4, true}, {"Прозрачность", "transp", transp, 0.f, 100.f, "%.0f", 5, false}};
+    for (One& on : ones) {
+        Rect ln = line(on.tag);
+        Rect sr(ln.x, ln.cy() - 15 * S, ln.w - (keyable ? 36 * S : 0.f), 30 * S);
+        if (ui.record) ui.rects[std::string("mat:") + on.tag] = sr;
+        float v = on.v;
+        int what = on.what;
+        bool inv = on.inv;
+        auto ap = [edit, what, inv](float nv) { edit(what, inv ? 1.f - nv : nv); };
+        if (slide(sr, on.label, v, on.lo, on.hi, on.fmt, (on.hi - on.lo) / std::max(1.f, sr.w / S), ap)) ap(v);
+        keyBtn(ln, on.tag);
+    }
+    if (!o.matKeys.empty()) { Rect h = row(30); ui.label(h, "Ключи материала: значения плавно меняются между ними (ромб — поставить или убрать ключ на этом кадре).", 11, theme::textDim, 0); }
+}
+
 }  // namespace eng

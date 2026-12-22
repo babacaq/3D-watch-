@@ -32,12 +32,14 @@ void App::loadSettings() {
         else if (k == "doubleTapFocus") s.doubleTapFocus = d != 0;
         else if (k == "wallpaper") s.wallpaper = (int)d;
         else if (k == "boneLines2") s.boneLines = d != 0;
+        else if (k == "boneStyle") s.boneStyle = (int)d;
         else if (k == "shadowCascades") s.shadowCascades = (int)d;
         else if (k == "lang") s.lang = d >= 1 ? 1 : 0;
         else if (k == "font") s.font = v;
     }
     s.theme = std::max(0, std::min(theme::kCount - 1, s.theme));
     s.wallpaper = std::max(0, std::min(5, s.wallpaper));
+    s.boneStyle = std::max(0, std::min(3, s.boneStyle));
     s.shadowCascades = s.shadowCascades <= 1 ? 1 : 3;
     s.uiScale = clampf(s.uiScale, 0.8f, 1.4f);
     s.orbitSens = clampf(s.orbitSens, 0.3f, 3.f);
@@ -54,7 +56,7 @@ void App::saveSettings() const {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "theme=" << settings.theme << "\nuiScale=" << settings.uiScale << "\norbitSens=" << settings.orbitSens << "\ninertia=" << (settings.inertia ? 1 : 0)
-      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nshadowCascades=" << settings.shadowCascades << "\nlang=" << settings.lang << "\nfont=" << settings.font << "\n";
+      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nboneStyle=" << settings.boneStyle << "\nshadowCascades=" << settings.shadowCascades << "\nlang=" << settings.lang << "\nfont=" << settings.font << "\n";
 }
 
 // Полноэкранные настройки поверх главного экрана или редактора.

@@ -53,7 +53,16 @@ void App::loadLibrary() {
         if (t == std::string::npos || t == 0) continue;
         LibEntry e;
         e.name = line.substr(0, t);
-        e.file = line.substr(t + 1);
+        std::string rest = line.substr(t + 1);
+        size_t t2 = rest.find('\t');
+        e.file = rest.substr(0, t2);
+        if (t2 != std::string::npos) {   // необязательный хвост: размер XYZ и поворот XYZ
+            float v[6];
+            if (std::sscanf(rest.c_str() + t2 + 1, "%f\t%f\t%f\t%f\t%f\t%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+                e.hasXf = true;
+                for (int i = 0; i < 3; i++) { e.s[i] = v[i]; e.r[i] = v[3 + i]; }
+            }
+        }
         struct stat st;
         if (stat(e.file.c_str(), &st) != 0) continue;  // файла больше нет
         lib_.push_back(e);
@@ -64,15 +73,27 @@ void App::saveLibrary() const {
     std::string path = libraryPath();
     if (path.empty()) return;
     std::ofstream f(path, std::ios::trunc);
-    for (const LibEntry& e : lib_) f << cleanField(e.name) << '\t' << cleanField(e.file) << '\n';
+    for (const LibEntry& e : lib_) {
+        f << cleanField(e.name) << '\t' << cleanField(e.file);
+        if (e.hasXf) { char b[160]; std::snprintf(b, sizeof b, "\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f", e.s[0], e.s[1], e.s[2], e.r[0], e.r[1], e.r[2]); f << b; }
+        f << '\n';
+    }
 }
 
-bool App::libraryAdd(const std::string& file, const std::string& name) {
+bool App::libraryAdd(const std::string& file, const std::string& name, const float* sc, const float* rot) {
     if (file.empty() || file.compare(0, 5, "prim:") == 0) return false;
     if (!libLoaded_) loadLibrary();
     std::string nm = name.empty() ? stemName(file) : name;
-    for (LibEntry& e : lib_) if (e.file == file) { e.name = nm; saveLibrary(); return true; }
-    lib_.push_back({nm, file});
+    auto setXf = [&](LibEntry& e) {
+        if (!sc && !rot) return;
+        e.hasXf = true;
+        for (int i = 0; i < 3; i++) { e.s[i] = sc ? sc[i] : 1.f; e.r[i] = rot ? rot[i] : 0.f; }
+    };
+    for (LibEntry& e : lib_) if (e.file == file) { if (!name.empty()) e.name = nm; setXf(e); saveLibrary(); return true; }
+    LibEntry ne;
+    ne.name = nm; ne.file = file;
+    setXf(ne);
+    lib_.push_back(ne);
     saveLibrary();
     return true;
 }
@@ -109,7 +130,19 @@ void App::libraryEntryMenu(int idx) {
 void App::addLibraryModel(const std::string& file) {
     scene.pushUndo();
     std::string err;
-    if (importModelPath(file, &err)) { libOpen_ = false; toast("Модель добавлена"); }
+    if (importModelPath(file, &err)) {
+        libOpen_ = false;
+        // размер и поворот, сохранённые вместе с моделью, применяются к новому объекту один раз
+        for (const LibEntry& e : lib_)
+            if (e.file == file && e.hasXf) {
+                if (Object* n = scene.find(scene.selected)) {
+                    n->s = Vec3(e.s[0], e.s[1], e.s[2]); n->r = Vec3(e.r[0], e.r[1], e.r[2]);
+                    scene.evaluate((float)frameF_);
+                    focusSelected();
+                }
+            }
+        toast("Модель добавлена");
+    }
     else toast("Не удалось открыть модель: " + err);
 }
 

@@ -200,6 +200,8 @@ bool packProject(const Scene& scene, std::vector<uint8_t>& zipOut, std::string* 
         }
         addLoose(o.blood.maskPath);
         for (const auto& t : o.texSlots) addLoose(t);
+        addLoose(o.texOverride);
+        for (const auto& mm : o.meshMat) addLoose(mm.texPath);
     }
     for (const auto& s : scene.sounds) addLoose(s.path);
     if (total > kMaxTotal) { if (err) *err = "проект слишком большой (больше 350 МБ)"; return false; }

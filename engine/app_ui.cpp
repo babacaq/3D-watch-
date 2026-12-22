@@ -329,39 +329,117 @@ void App::drawBoneOverlay() {
     std::vector<char> isBone(m.nodes.size(), 0);
     for (int n : bones) isBone[n] = 1;
     int cf = curFrame();
-    // кости: по умолчанию только точки; линии к родителю включаются в настройках, у выбранной кости линия есть всегда
-    for (int n : bones) {
-        if (!settings.boneLines && n != selBone_) continue;
-        float sx, sy;
-        if (!boneScreenPos(*o, n, sx, sy)) continue;
+    const int style = settings.boneStyle;   // 0 пирамидки, 1 рамки, 2 линии, 3 скрыть
+    auto wpos = [&](int n) { return transformPoint(o->world * o->fit * o->anim->world[(size_t)n], {0, 0, 0}); };
+    auto parentBone = [&](int n) {
         int p = m.nodes[n].parent;
         while (p >= 0 && !isBone[p]) p = m.nodes[p].parent;
-        if (p >= 0) {
-            float px, py;
-            if (boneScreenPos(*o, p, px, py)) {
-                float dx = sx - px, dy = sy - py, len = std::hypot(dx, dy);
-                if (len > 1.f) {
-                    bool selB = n == selBone_;
-                    Col c = selB ? theme::orange : Col(1.f, 1.f, 1.f, 1.f);
-                    g.line(px, py, sx, sy, (selB ? 2.4f : 1.6f) * S, Col(0.f, 0.f, 0.f, 0.35f));   // тёмная подложка: белая линия читается на любом фоне
-                    g.line(px, py, sx, sy, (selB ? 1.8f : 1.1f) * S, c.alpha(selB ? 0.95f : 0.9f));
+        return p;
+    };
+    const Col boxLine(0.278f, 0.447f, 0.702f, 1.f);   // #4772B3
+    const Col boxSel(0.910f, 0.490f, 0.051f, 1.f);    // #E87D0D
+    if (style == 2) {
+        // линии: по умолчанию только точки; линии к родителю включаются в настройках, у выбранной кости линия есть всегда
+        for (int n : bones) {
+            if (!settings.boneLines && n != selBone_) continue;
+            float sx, sy;
+            if (!boneScreenPos(*o, n, sx, sy)) continue;
+            int p = parentBone(n);
+            if (p >= 0) {
+                float px, py;
+                if (boneScreenPos(*o, p, px, py)) {
+                    float dx = sx - px, dy = sy - py, len = std::hypot(dx, dy);
+                    if (len > 1.f) {
+                        bool selB = n == selBone_;
+                        Col c = selB ? theme::orange : Col(1.f, 1.f, 1.f, 1.f);
+                        g.line(px, py, sx, sy, (selB ? 2.4f : 1.6f) * S, Col(0.f, 0.f, 0.f, 0.35f));   // тёмная подложка: белая линия читается на любом фоне
+                        g.line(px, py, sx, sy, (selB ? 1.8f : 1.1f) * S, c.alpha(selB ? 0.95f : 0.9f));
+                    }
                 }
             }
         }
+    } else if (style == 0) {
+        // пирамидки (октаэдр): ромб от родителя к кости, половинки разной яркости дают объём
+        for (int n : bones) {
+            int p = parentBone(n);
+            if (p < 0) continue;
+            float sx, sy, px, py;
+            if (!boneScreenPos(*o, n, sx, sy) || !boneScreenPos(*o, p, px, py)) continue;
+            float dx = sx - px, dy = sy - py, len = std::hypot(dx, dy);
+            if (len < 3.f * S) continue;
+            float nx = -dy / len, ny = dx / len;
+            float w = std::max(2.5f * S, std::min(len * 0.16f, 13.f * S));
+            float mx = px + dx * 0.18f, my = py + dy * 0.18f;
+            bool selB = n == selBone_;
+            Col base = selB ? theme::orange : Col(0.62f, 0.72f, 0.88f, 1.f);
+            g.tri(px, py, mx + nx * w, my + ny * w, sx, sy, base.alpha(selB ? 0.78f : 0.5f));
+            g.tri(px, py, mx - nx * w, my - ny * w, sx, sy, Col(base.r * 0.55f, base.g * 0.55f, base.b * 0.55f, selB ? 0.78f : 0.5f));
+            Col ln = selB ? Col(1.f, 0.85f, 0.55f, 0.95f) : Col(0.08f, 0.1f, 0.16f, 0.8f);
+            float lw = (selB ? 1.6f : 1.1f) * S;
+            g.line(px, py, mx + nx * w, my + ny * w, lw, ln); g.line(px, py, mx - nx * w, my - ny * w, lw, ln);
+            g.line(mx + nx * w, my + ny * w, sx, sy, lw, ln); g.line(mx - nx * w, my - ny * w, sx, sy, lw, ln);
+            g.line(mx + nx * w, my + ny * w, mx - nx * w, my - ny * w, lw * 0.8f, ln);
+        }
+    } else if (style == 1) {
+        // рамки (Custom Shapes): полупрозрачные 3D-коробки по размеру руки/ноги/торса/головы
+        auto lower = [](std::string s) { for (char& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; };
+        auto has = [](const std::string& s, const char* k) { return s.find(k) != std::string::npos; };
+        auto kOf = [&](int n) {
+            std::string nm = lower(m.nodes[n].name);
+            if (has(nm, "head") || has(nm, "neck") || has(nm, "\xD0\xB3\xD0\xBE\xD0\xBB\xD0\xBE\xD0\xB2") || has(nm, "\xD1\x88\xD0\xB5\xD1\x8F")) return 0.5f;
+            if (has(nm, "spine") || has(nm, "hip") || has(nm, "pelvis") || has(nm, "chest") || has(nm, "torso") || has(nm, "root") || has(nm, "\xD1\x82\xD0\xBE\xD1\x80\xD1\x81") || has(nm, "\xD1\x81\xD0\xBF\xD0\xB8\xD0\xBD") || has(nm, "\xD1\x82\xD0\xB0\xD0\xB7")) return 0.42f;
+            if (has(nm, "leg") || has(nm, "thigh") || has(nm, "calf") || has(nm, "shin") || has(nm, "foot") || has(nm, "knee") || has(nm, "toe") || has(nm, "\xD0\xBD\xD0\xBE\xD0\xB3") || has(nm, "\xD1\x81\xD1\x82\xD0\xBE\xD0\xBF") || has(nm, "\xD0\xB1\xD0\xB5\xD0\xB4\xD1\x80")) return 0.2f;
+            if (has(nm, "arm") || has(nm, "hand") || has(nm, "elbow") || has(nm, "shoulder") || has(nm, "finger") || has(nm, "\xD1\x80\xD1\x83\xD0\xBA") || has(nm, "\xD0\xBA\xD0\xB8\xD1\x81\xD1\x82") || has(nm, "\xD0\xBF\xD0\xBB\xD0\xB5\xD1\x87") || has(nm, "\xD0\xBB\xD0\xBE\xD0\xBA")) return 0.17f;
+            return 0.15f;
+        };
+        std::vector<char> hasChild(m.nodes.size(), 0);
+        for (int n : bones) { int p = parentBone(n); if (p >= 0) hasChild[(size_t)p] = 1; }
+        for (int n : bones) {
+            int p = parentBone(n);
+            Vec3 P, C;
+            float k;
+            if (p >= 0) { P = wpos(p); C = wpos(n); k = kOf(n); }
+            else if (!hasChild[(size_t)n]) continue;
+            else continue;   // корень без родителя рисуется коробками его детей
+            float len = length(C - P);
+            if (len < 1e-5f) continue;
+            Vec3 dir = (C - P) * (1.f / len);
+            Vec3 ref = std::fabs(dir.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
+            Vec3 u = normalize(cross(dir, ref)), v = cross(dir, u);
+            float hs = std::max(0.004f, len * k);
+            Vec3 cp[8];
+            for (int i = 0; i < 8; i++) cp[i] = ((i & 4) ? C : P) + u * ((i & 1) ? hs : -hs) + v * ((i & 2) ? hs : -hs);
+            float sxy[8][2];
+            bool ok = true;
+            for (int i = 0; i < 8; i++) if (!project(cp[i], sxy[i][0], sxy[i][1])) ok = false;
+            if (!ok) continue;
+            bool selB = n == selBone_;
+            Col col = selB ? boxSel : boxLine;
+            static const int faces[6][4] = {{0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
+            for (auto& f : faces) {
+                g.tri(sxy[f[0]][0], sxy[f[0]][1], sxy[f[1]][0], sxy[f[1]][1], sxy[f[2]][0], sxy[f[2]][1], col.alpha(selB ? 0.2f : 0.1f));
+                g.tri(sxy[f[0]][0], sxy[f[0]][1], sxy[f[2]][0], sxy[f[2]][1], sxy[f[3]][0], sxy[f[3]][1], col.alpha(selB ? 0.2f : 0.1f));
+            }
+            static const int ed[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+            for (auto& e : ed) g.line(sxy[e[0]][0], sxy[e[0]][1], sxy[e[1]][0], sxy[e[1]][1], (selB ? 2.f : 1.4f) * S, col.alpha(0.95f));
+        }
     }
     for (int n : bones) {
+        if (style == 3) break;
         float sx, sy;
         if (!boneScreenPos(*o, n, sx, sy)) continue;
         bool sel = n == selBone_;
         bool keyed = scene.boneHasKey(*o, n, cf);
         bool any = false;
         for (auto& tr : o->boneTracks) if (tr.node == n && !tr.keys.empty()) any = true;
-        float r = (sel ? 8.f : 4.2f) * S;
-        Col fill = sel ? theme::orange : (keyed ? theme::keyCol : (any ? Col(1.f, 0.85f, 0.4f, 0.95f) : Col(1.f, 1.f, 1.f, 0.98f)));
+        float r = (sel ? 8.f : (style == 0 ? 5.2f : 4.2f)) * S;
+        Col fill = sel ? theme::orange : (keyed ? theme::keyCol : (any ? Col(1.f, 0.85f, 0.4f, 0.95f) : (style == 0 ? Col(0.78f, 0.86f, 1.f, 0.98f) : Col(1.f, 1.f, 1.f, 0.98f))));
         g.circle(sx, sy, r + 1.2f * S, Col(0.02f, 0.02f, 0.03f, sel ? 0.85f : 0.55f));
         g.circle(sx, sy, r, sel ? fill : fill.alpha(0.8f));
+        if (style == 0) g.circle(sx - r * 0.3f, sy - r * 0.3f, r * 0.35f, Col(1.f, 1.f, 1.f, 0.55f));   // блик шара сустава
         if (sel) g.ring(sx, sy, r + 6 * S, 1.8f * S, theme::orange.alpha(0.9f));
     }
+    drawIkHandles(*o);
     // подпись выбранной кости
     if (selBone_ >= 0 && selBone_ < (int)m.nodes.size()) {
         float sx, sy;
@@ -374,6 +452,60 @@ void App::drawBoneOverlay() {
         }
     }
     g.popClip();
+}
+
+// Цель и полюс IK: цель - кольцо с крестом (жёлтое, если на кадре есть ключ), полюс - сфера с линией от колена/локтя.
+void App::drawIkHandles(const Object& o) {
+    if (o.ik.empty()) return;
+    Gfx& g = ui.g;
+    float S = ui.S;
+    int cf = curFrame();
+    for (size_t i = 0; i < o.ik.size(); i++) {
+        const IkChain& c = o.ik[i];
+        if (!c.enabled) continue;
+        Vec3 T, P;
+        scene.ikTargetsAt(c, (float)cf, T, P);
+        bool key = scene.ikKeyAt(o, (int)i, cf);
+        float tx, ty;
+        if (project(T, tx, ty)) {
+            Col col = key ? Col(0.898f, 0.722f, 0.133f, 1.f) : Col(0.35f, 0.95f, 0.75f, 1.f);   // ключ - #E5B822
+            g.circle(tx, ty, 12 * S, Col(0.f, 0.f, 0.f, 0.35f));
+            g.ring(tx, ty, 11 * S, 2.2f * S, col);
+            g.line(tx - 16 * S, ty, tx + 16 * S, ty, 1.4f * S, col.alpha(0.9f));
+            g.line(tx, ty - 16 * S, tx, ty + 16 * S, 1.4f * S, col.alpha(0.9f));
+        }
+        if (c.kind == 0) {
+            float px, py, bx, by;
+            if (project(P, px, py)) {
+                int mid = c.mid;
+                if (boneScreenPos(o, mid, bx, by)) {
+                    float dx = px - bx, dy = py - by, len = std::max(1.f, std::hypot(dx, dy));
+                    for (float d = 0; d < len; d += 12 * S) g.line(bx + dx / len * d, by + dy / len * d, bx + dx / len * std::min(len, d + 6 * S), by + dy / len * std::min(len, d + 6 * S), 1.3f * S, Col(0.85f, 0.4f, 0.95f, 0.8f));
+                }
+                g.circle(px, py, 9 * S, Col(0.f, 0.f, 0.f, 0.35f));
+                g.circle(px, py, 7.5f * S, Col(0.85f, 0.4f, 0.95f, 0.95f));
+                g.circle(px - 2.2f * S, py - 2.2f * S, 2.6f * S, Col(1.f, 1.f, 1.f, 0.6f));
+            }
+        }
+    }
+}
+
+bool App::ikHandleAt(float x, float y, int& chain, int& which) const {
+    const Object* o = scene.find(scene.selected);
+    if (!o || o->type != ObjType::Model || camView_) return false;
+    float best = ui.dp(30);
+    bool hit = false;
+    int cf = curFrame();
+    for (size_t i = 0; i < o->ik.size(); i++) {
+        const IkChain& c = o->ik[i];
+        if (!c.enabled) continue;
+        Vec3 T, P;
+        scene.ikTargetsAt(c, (float)cf, T, P);
+        float sx, sy;
+        if (project(T, sx, sy)) { float d = std::hypot(sx - x, sy - y); if (d < best) { best = d; chain = (int)i; which = 1; hit = true; } }
+        if (c.kind == 0 && project(P, sx, sy)) { float d = std::hypot(sx - x, sy - y); if (d < best) { best = d; chain = (int)i; which = 2; hit = true; } }
+    }
+    return hit;
 }
 
 void App::drawViewportOverlay() {
@@ -817,7 +949,7 @@ void App::drawTimeline() {
     uint32_t rulerZ = ui.zone(track);
     if (!ignore && ui.pointerDown() && ui.pressedId(rulerZ) && !ui.blocked) {
         ui.takeOwner(rulerZ);
-        edgePan(ui.px());
+        if (ui.moved()) tlScrubEdge(ui.px(), inL, inW);
         int f = frameAt(ui.px());
         if (f != cf) { playing_ = false; gotoFrame(f); }
     }
@@ -1205,7 +1337,7 @@ struct Category { const char* name; Icon icon; std::vector<SubTab> subs; };
 const std::vector<Category>& categories() {
     static const std::vector<Category> c = {
         {"Модели", Icon::Cube, {{"Список", Tab::Scene, "", Icon::Layers}, {"Объект", Tab::Object, "Положение", Icon::Move}, {"Материал", Tab::Object, "Материал", Icon::Palette},
-                                {"Кости", Tab::Bones, "", Icon::Rig}, {"Физика", Tab::Physics, "", Icon::Ball}, {"Эффекты", Tab::Fx, "", Icon::Flame}, {"Анимация", Tab::Anim, "", Icon::Film}}},
+                                {"Кости", Tab::Bones, "", Icon::Rig}, {"Физика", Tab::Physics, "", Icon::Ball}, {"Эффекты", Tab::Fx, "", Icon::Flame}, {"Анимация", Tab::Anim, "", Icon::Film}, {"Кривые", Tab::Graph, "", Icon::Wire}}},
         {"Небо", Icon::Sun, {{"Небо", Tab::Render, "Небо и время суток", Icon::Sun}, {"Погода", Tab::Render, "Погода", Icon::Drop}, {"Свет и тени", Tab::Render, "Свет и тени", Icon::Bulb},
                              {"Окружение", Tab::Render, "Окружение", Icon::Image}, {"Цвет", Tab::Render, "Цвет и плёнка", Icon::Palette}, {"Экспорт", Tab::Render, "Формат кадра и видео", Icon::Save}}},
         {"Камера", Icon::Camera, {{"Камера", Tab::Object, "Камера", Icon::Camera}, {"Положение", Tab::Object, "Положение", Icon::Move}, {"Анимация", Tab::Anim, "", Icon::Film}, {"Кадр", Tab::Render, "Формат кадра и видео", Icon::Image}}},
@@ -1427,6 +1559,7 @@ static const char* tabTitle(Tab t) {
         case Tab::Anim: return "Анимация";
         case Tab::Audio: return "Звук и музыка";
         case Tab::Render: return "Рендер и экспорт";
+        case Tab::Graph: return "Кривые";
         default: return "";
     }
 }
@@ -1483,6 +1616,7 @@ void App::drawPanel() {
         case Tab::Anim: panelAnim(content); break;
         case Tab::Audio: panelAudio(content); break;
         case Tab::Render: panelRender(content); break;
+        case Tab::Graph: panelGraph(content); break;
         default: break;
     }
     // раздела нет в панели - не переносим на другую; найденный повторяем несколько кадров, пока известна высота содержимого
@@ -1492,53 +1626,180 @@ void App::drawPanel() {
 
 // ============================================================ панель «Сцена»
 void App::panelScene(const Rect& r) {
+    // Компактное дерево сцены: строки 38 px, шевроны для вложенных мешей и костей, глаз и «⋯» с действиями.
     float S = ui.S;
     ScrollState& sc = scrollScene_;
-    form_.x = r.x + 12 * S; form_.w = r.w - 24 * S; form_.y = r.y + 8 * S - sc.off;
+    form_.x = r.x + 12 * S; form_.w = r.w - 24 * S; form_.y = r.y + 6 * S - sc.off;
     float top = r.y - sc.off;
     ui.beginScroll(r, sc, contentScene_);
-    Rect hdr = row(40);
-    Object* sel = scene.find(scene.selected);
-    if (ui.button(cell(hdr, 0, 4), "Добавить", 1, 13)) openAddMenu();
-    if (ui.button(cell(hdr, 1, 4), "Копия", 0, 13) && sel) duplicateSelection();
-    if (ui.button(cell(hdr, 2, 4), "Имя", 0, 13) && sel) {
-        int id = sel->id;
-        editText("Имя объекта", sel->name, [this, id](const std::string& s) { scene.pushUndo(); scene.rename(id, s); });
-    }
-    if (ui.button(cell(hdr, 3, 4), "Удалить", 2, 13) && sel) deleteSelection();
-    {
-        Rect mr = row(40);
-        if (ui.button(cell(mr, 0, 3, 4), multiMode_ ? "Несколько: ВКЛ ✓" : "Выбрать несколько", multiMode_ ? 1 : 0, 12.5f)) setMultiMode(!multiMode_);
-        if (ui.button(cell(mr, 1, 3, 4), "Выбрать все", 0, 12.5f)) selectAllObjects();
-        if (ui.button(cell(mr, 2, 3, 4), "Снять выбор", 0, 12.5f)) { scene.selected = -1; scene.multi.clear(); }
+    const int cf = curFrame();
+    {   // тонкая шапка вместо панелей кнопок: счётчик и две иконки
+        Rect hdr = row(36);
+        ui.g.text("Объекты: " + std::to_string(scene.objects.size()) + (multiMode_ ? "   · выбор нескольких" : ""), hdr.x + 2 * S, hdr.cy() + 5 * S, 13 * S, theme::textDim);
+        Rect more(hdr.r() - 36 * S, hdr.y, 36 * S, 36 * S), add(more.x - 40 * S, hdr.y, 36 * S, 36 * S);
+        if (ui.record) { ui.rects["tree:add"] = add; ui.rects["tree:menu"] = more; }
+        if (ui.iconBtn(add, Icon::Plus, false, nullptr, false)) openAddMenu();
+        if (ui.iconBtn(more, Icon::Dots3, false, nullptr, false)) {
+            pickList("Выбор объектов", {multiMode_ ? "Несколько: выключить" : "Выбрать несколько", "Выбрать все", "Снять выбор"}, [this](int i) {
+                if (i == 0) setMultiMode(!multiMode_);
+                else if (i == 1) selectAllObjects();
+                else { scene.selected = -1; scene.multi.clear(); }
+            });
+        }
         if (scene.selection().size() > 1) {
-            Rect ir = row(24);
-            ui.label(ir, "Выбрано: " + std::to_string(scene.selection().size()) + ". Гизмо двигает и вращает всех вместе; копия и удаление применяются ко всем.", 11, theme::textDim, 0);
+            Rect ir = row(22);
+            ui.label(ir, "Выбрано: " + std::to_string(scene.selection().size()) + ". Копия и удаление применяются ко всем.", 11, theme::textDim, 0);
         }
     }
-    int cf = curFrame();
-    for (auto& op : scene.objects) {
-        Object& o = *op;
-        Rect rr = row(46);
+    auto parentOf = [&](Object* o) -> int {
+        const ParentKey* pk = scene.activeParent(*o, (float)cf);
+        return pk && scene.find(pk->parent) ? pk->parent : -1;
+    };
+    std::vector<std::pair<Object*, int>> order;   // объект и глубина вложенности (прицеплен к другому объекту)
+    {
+        std::vector<Object*> all;
+        for (auto& op : scene.objects) all.push_back(op.get());
+        std::vector<char> used(all.size(), 0);
+        std::function<void(int, int, int)> walk = [&](int pid, int depth, int guard) {
+            if (guard > 12) return;
+            for (size_t i = 0; i < all.size(); i++) {
+                if (used[i] || parentOf(all[i]) != pid) continue;
+                used[i] = 1;
+                order.push_back({all[i], depth});
+                walk(all[i]->id, depth + 1, guard + 1);
+            }
+        };
+        walk(-1, 0, 0);
+        for (size_t i = 0; i < all.size(); i++) if (!used[i]) order.push_back({all[i], 0});
+    }
+    const float rowH = 38 * S, fs = 13.5f * S, btn = 34 * S;
+    auto chev = [&](const Rect& cr, bool open, const std::string& tag) {
+        if (ui.record) ui.rects["tree:chev:" + tag] = cr;
+        return ui.iconBtn(cr, open ? Icon::ChevDown : Icon::ChevRight, false, nullptr, false);
+    };
+    for (auto& po : order) {
+        Object& o = *po.first;
+        const int oid = o.id;
+        const float ind = std::min(po.second, 4) * 14 * S;
+        const bool isModel = o.type == ObjType::Model && o.model >= 0 && o.model < (int)scene.models.size() && scene.models[(size_t)o.model].model;
+        const Model* mdl = isModel ? scene.models[(size_t)o.model].model.get() : nullptr;
+        std::vector<int> bones = isModel ? scene.boneNodes(o) : std::vector<int>();
+        int visMeshes = 0;
+        if (mdl) visMeshes = (int)mdl->meshes.size();
+        const bool expandable = isModel && (visMeshes > 1 || !bones.empty());
+        const bool open = expandable && treeOpen_.count(oid * 4);
+        Rect rr = row(38);
         bool tap = false;
-        ui.listRow(rr, scene.isSel(o.id), &tap);
-        if (tap) { if (multiMode_) toggleSelect(o.id); else { scene.selected = o.id; scene.multi.clear(); } }
+        const bool selected = scene.isSel(oid);
+        Rect body(rr.x, rr.y, rr.w - 2 * btn - 2 * S, rr.h);
+        ui.listRow(body, selected, &tap);
+        if (ui.record) ui.rects["tree:" + o.name] = rr;
+        float x = rr.x + 2 * S + ind;
+        if (expandable) { if (chev(Rect(x, rr.cy() - 14 * S, 28 * S, 28 * S), open, o.name)) { if (open) treeOpen_.erase(oid * 4); else treeOpen_.insert(oid * 4); } }
+        x += 30 * S;
         Col ic = o.visible ? theme::text : theme::textDim;
-        ui.g.icon(typeIcon(o), Rect(rr.x + 8 * S, rr.y + 10 * S, 26 * S, 26 * S), scene.isSel(o.id) ? theme::accent2 : ic);
-        float tx = rr.x + 44 * S, fs = 14 * S;
+        ui.g.icon(typeIcon(o), Rect(x, rr.cy() - 10 * S, 20 * S, 20 * S), selected ? theme::accent2 : ic);
+        x += 28 * S;
         std::string sub;
-        if (const ParentKey* pk = scene.activeParent(o, (float)cf)) {
-            const Object* p = scene.find(pk->parent);
-            sub = "→ " + (p ? p->name : std::string("?"));
-        }
-        if (o.id == scene.activeCamera) sub += (sub.empty() ? "" : "  ") + std::string("активная камера");
+        if (const ParentKey* pk = scene.activeParent(o, (float)cf)) { const Object* p = scene.find(pk->parent); sub = "→ " + (p ? p->name : std::string("?")); }
+        if (oid == scene.activeCamera) sub += (sub.empty() ? "" : "  ") + std::string("активная камера");
+        float tw = body.r() - x - 4 * S;
         if (!sub.empty()) {
-            ui.g.text(ui.g.fit(o.name, fs, rr.w - 110 * S), tx, rr.y + 19 * S, fs, ic);
-            ui.g.text(ui.g.fit(sub, 11 * S, rr.w - 110 * S), tx, rr.y + 36 * S, 11 * S, theme::textDim);
-        } else ui.g.text(ui.g.fit(o.name, fs, rr.w - 110 * S), tx, rr.cy() + fs * 0.36f, fs, ic);
-        Rect eye(rr.r() - 44 * S, rr.y + 5 * S, 36 * S, 36 * S);
+            ui.g.text(ui.g.fit(o.name, fs, tw), x, rr.y + 16 * S, fs, ic);
+            ui.g.text(ui.g.fit(sub, 10.5f * S, tw), x, rr.y + 30 * S, 10.5f * S, theme::textDim);
+        } else ui.g.text(ui.g.fit(o.name, fs, tw), x, rr.cy() + fs * 0.36f, fs, ic);
+        if (tap) { if (multiMode_) toggleSelect(oid); else { scene.selected = oid; scene.multi.clear(); selMesh_ = -1; selBone_ = -1; } }
+        Rect eye(rr.r() - 2 * btn - 2 * S, rr.cy() - btn * 0.5f, btn, btn), mb(rr.r() - btn, rr.cy() - btn * 0.5f, btn, btn);
         Col dimc = theme::textDim;
+        if (ui.record) { ui.rects["tree:eye:" + o.name] = eye; ui.rects["tree:more:" + o.name] = mb; }
         if (ui.iconBtn(eye, o.visible ? Icon::Eye : Icon::EyeOff, false, o.visible ? nullptr : &dimc, false)) { scene.pushUndo(); o.visible = !o.visible; scene.evaluate(frameF_); }
+        if (ui.iconBtn(mb, Icon::Dots3, false, nullptr, false)) {
+            if (!scene.isSel(oid)) { scene.selected = oid; scene.multi.clear(); }
+            pickList("«" + o.name + "»", {"Копировать", "Переименовать", "Удалить"}, [this, oid](int i) {
+                Object* ob = scene.find(oid);
+                if (!ob) return;
+                if (i == 0) { scene.selected = oid; duplicateSelection(); }
+                else if (i == 1) editText("Имя объекта", ob->name, [this, oid](const std::string& s) { scene.pushUndo(); scene.rename(oid, s); });
+                else { scene.selected = oid; deleteSelection(); }
+            });
+        }
+        if (!open) continue;
+        // ---- вложенные меши ----
+        const float ind2 = ind + 24 * S;
+        if (visMeshes > 1) {
+            std::vector<char> seen((size_t)visMeshes, 0);
+            for (size_t ni = 0; ni < mdl->nodes.size(); ni++)
+                for (int mi : mdl->nodes[ni].meshes) {
+                    if (mi < 0 || mi >= visMeshes || seen[(size_t)mi]) continue;
+                    seen[(size_t)mi] = 1;
+                    Rect mr = row(36);
+                    bool mtap = false;
+                    Rect mbody(mr.x, mr.y, mr.w - 2 * btn - 2 * S, mr.h);
+                    bool msel = selected && selMesh_ == mi && selMeshObj_ == oid;
+                    ui.listRow(mbody, msel, &mtap);
+                    std::string lab = meshLabelOf(o, mi);
+                    bool hidden = o.meshHidden(mi);
+                    Col mc = hidden ? theme::textDim : theme::text;
+                    if (ui.record) ui.rects["tree:mesh:" + o.name + ":" + lab] = mr;
+                    ui.g.line(mr.x + ind + 14 * S, mr.y, mr.x + ind + 14 * S, mr.cy(), 1.f * S, theme::line);
+                    ui.g.line(mr.x + ind + 14 * S, mr.cy(), mr.x + ind2 + 6 * S, mr.cy(), 1.f * S, theme::line);
+                    float tx = mr.x + ind2 + 12 * S;
+                    float ax = tx, ay = mr.cy() - 7 * S;   // значок меша: контур треугольника
+                    ui.g.line(ax + 7 * S, ay, ax + 14 * S, ay + 14 * S, 1.5f * S, mc); ui.g.line(ax + 14 * S, ay + 14 * S, ax, ay + 14 * S, 1.5f * S, mc); ui.g.line(ax, ay + 14 * S, ax + 7 * S, ay, 1.5f * S, mc);
+                    tx += 22 * S;
+                    ui.g.text(ui.g.fit(lab, 12.5f * S, mbody.r() - tx - 4 * S), tx, mr.cy() + 12.5f * S * 0.36f, 12.5f * S, mc);
+                    if (mtap) { scene.selected = oid; scene.multi.clear(); selBone_ = -1; setSelMesh(mi); }
+                    Rect me(mr.r() - 2 * btn - 2 * S, mr.cy() - btn * 0.5f, btn, btn), mm(mr.r() - btn, mr.cy() - btn * 0.5f, btn, btn);
+                    if (ui.record) { ui.rects["tree:meshEye:" + o.name + ":" + lab] = me; ui.rects["tree:meshMore:" + o.name + ":" + lab] = mm; }
+                    if (ui.iconBtn(me, hidden ? Icon::EyeOff : Icon::Eye, false, hidden ? &dimc : nullptr, false)) {
+                        scene.pushUndo();
+                        auto& hm = o.hideMesh;
+                        if (hidden) hm.erase(std::remove(hm.begin(), hm.end(), mi), hm.end()); else hm.push_back(mi);
+                    }
+                    if (ui.iconBtn(mm, Icon::Dots3, false, nullptr, false)) {
+                        scene.selected = oid; scene.multi.clear(); selBone_ = -1; setSelMesh(mi);
+                        pickList("Меш: " + lab, {"Отсоединить меш", "Копировать меш", hidden ? "Показать" : "Скрыть"}, [this, oid, mi](int i) {
+                            Object* ob = scene.find(oid);
+                            if (!ob) return;
+                            scene.selected = oid; selBone_ = -1; setSelMesh(mi);
+                            if (i == 0) { if (separateMeshNow(false) >= 0) toast("Меш стал отдельным объектом"); }
+                            else if (i == 1) { if (separateMeshNow(true) >= 0) toast("Скопирован только этот меш"); }
+                            else {
+                                scene.pushUndo();
+                                auto& hm = ob->hideMesh;
+                                if (ob->meshHidden(mi)) hm.erase(std::remove(hm.begin(), hm.end(), mi), hm.end()); else hm.push_back(mi);
+                            }
+                        });
+                    }
+                }
+        }
+        // ---- скелет: ветка костей ----
+        if (!bones.empty()) {
+            Rect kr = row(36);
+            bool ktap = false;
+            ui.listRow(kr, false, &ktap);
+            const bool kopen = treeOpen_.count(oid * 4 + 1) > 0;
+            if (ui.record) ui.rects["tree:skel:" + o.name] = kr;
+            if (chev(Rect(kr.x + ind2 - 10 * S, kr.cy() - 14 * S, 28 * S, 28 * S), kopen, o.name + ":skel") || ktap) { if (kopen) treeOpen_.erase(oid * 4 + 1); else treeOpen_.insert(oid * 4 + 1); }
+            ui.g.icon(Icon::Bone, Rect(kr.x + ind2 + 20 * S, kr.cy() - 9 * S, 18 * S, 18 * S), theme::accent2);
+            ui.g.text("Скелет: " + std::to_string(bones.size()), kr.x + ind2 + 44 * S, kr.cy() + 12.5f * S * 0.36f, 12.5f * S, theme::text);
+            if (kopen) {
+                auto depthOf = [&](int n) { int d = 0; for (int p = mdl->nodes[(size_t)n].parent; p >= 0 && d < 12; p = mdl->nodes[(size_t)p].parent) if (std::find(bones.begin(), bones.end(), p) != bones.end()) d++; return d; };
+                for (int n : bones) {
+                    Rect br = row(32);
+                    bool btap = false;
+                    bool bsel = selected && selBone_ == n;
+                    ui.listRow(br, bsel, &btap);
+                    std::string bn = mdl->nodes[(size_t)n].name.empty() ? "кость " + std::to_string(n) : mdl->nodes[(size_t)n].name;
+                    if (ui.record) ui.rects["tree:bone:" + o.name + ":" + bn] = br;
+                    float bx = br.x + ind2 + 20 * S + std::min(depthOf(n), 8) * 10 * S;
+                    bool keyed = scene.boneHasKey(o, n, cf);
+                    ui.g.circle(bx + 4 * S, br.cy(), 3.5f * S, bsel ? theme::orange : (keyed ? theme::keyCol : theme::textDim));
+                    ui.g.text(ui.g.fit(bn, 12.f * S, br.r() - bx - 20 * S), bx + 14 * S, br.cy() + 12.f * S * 0.36f, 12.f * S, bsel ? theme::accent2 : theme::text);
+                    if (btap) { scene.selected = oid; scene.multi.clear(); selMesh_ = -1; selBone_ = n; }
+                }
+            }
+        }
     }
     contentScene_ = form_.y - top + 16 * S;
     ui.endScroll();
@@ -1640,20 +1901,32 @@ void App::panelObject(const Rect& r) {
             Rect hint = row(34);
             ui.label(hint, "Надпись — плоскость с текстом: её можно двигать, вращать, масштабировать, прицеплять к костям и анимировать ключами.", 11, theme::textDim, 0);
         }
+        if (o->type == ObjType::Model && selMesh_ >= 0 && selMeshObj_ == o->id && selMesh_ < scene.modelMeshCount(*o)) {
+            sectionLabel("Часть модели: " + meshLabelOf(*o, selMesh_));
+            Rect pb = row(42);
+            Rect b0 = cell(pb, 0, 2), b1 = cell(pb, 1, 2);
+            if (ui.record) { ui.rects["mesh:separate"] = b0; ui.rects["mesh:copy"] = b1; }
+            if (ui.button(b0, "Отсоединить меш", 1, 13)) { if (separateMeshNow(false) >= 0) toast("Меш стал отдельным объектом: его можно двигать, анимировать, цеплять к кости и включать физику"); }
+            if (ui.button(b1, "Копия меша", 0, 13)) { if (separateMeshNow(true) >= 0) toast("Скопирован только этот меш: новый объект на том же месте"); }
+            Rect ph = row(44);
+            ui.label(ph, "Меш запекается в текущей позе без костей, начало координат — в центре его габаритов.", 11, theme::textDim, 0);
+        }
         transformRows(*o);
 
         if (o->type == ObjType::Model && o->model >= 0 && o->model < (int)scene.models.size() && scene.models[o->model].source.compare(0, 5, "prim:") != 0) {
             Rect sv = row(40);
             if (ui.button(sv, "Сохранить модель в библиотеку…", 0, 13)) {
                 std::string src = scene.models[o->model].source;
-                editText("Имя модели в библиотеке", o->name, [this, src](const std::string& nm) {
-                    if (libraryAdd(src, nm)) toast("Модель сохранена в библиотеку: «Добавить» → «Пользовательский»");
+                float sv3[3] = {o->s.x, o->s.y, o->s.z}, rv3[3] = {o->r.x, o->r.y, o->r.z};   // изменённые размер и поворот сохраняются вместе с моделью
+                editText("Имя модели в библиотеке", o->name, [this, src, sv3, rv3](const std::string& nm) {
+                    if (libraryAdd(src, nm, sv3, rv3)) toast("Модель сохранена в библиотеку вместе с размером и поворотом: «Добавить» → «Пользовательский»");
                     else toast("Эту модель нельзя сохранить");
                 });
             }
         }
         if (o->type == ObjType::Model) {
             sectionLabel("Материал");
+            materialQuick(*o);
             Rect tg = row(38);
             bool gl = o->glass;
             if (ui.toggle(tg, "Стекло (прозрачный материал)", gl)) {
@@ -1989,7 +2262,7 @@ void App::panelAnim(const Rect& r) {
         Rect line = row(38);
         float a = (float)scene.proj.frameStart, b = (float)scene.proj.frameEnd;
         auto applyA = [this](float nv) { beginEdit(); scene.proj.frameStart = std::max(0, std::min((int)std::lround(nv), scene.proj.frameEnd - 1)); };
-        auto applyB = [this](float nv) { beginEdit(); scene.proj.frameEnd = std::max(scene.proj.frameStart + 1, std::min((int)std::lround(nv), 6000)); };
+        auto applyB = [this](float nv) { beginEdit(); scene.proj.frameEnd = std::max(scene.proj.frameStart + 1, std::min((int)std::lround(nv), 20000)); };
         if (slide(cell(line, 0, 2), "Первый кадр", a, 0, 0, "%.0f", 0.15f, applyA)) applyA(a);
         if (slide(cell(line, 1, 2), "Последний кадр", b, 0, 0, "%.0f", 0.3f, applyB)) applyB(b);
     }
@@ -2469,8 +2742,12 @@ void App::panelRender(const Rect& r) {
         int cur = viewScale_ >= 0.99f ? 2 : (viewScale_ >= 0.7f ? 1 : 0);
         int k = ui.segmented(q, {"Вьюпорт 50%", "75%", "100%"}, cur);
         if (k >= 0) viewScale_ = k == 0 ? 0.5f : (k == 1 ? 0.75f : 1.f);
-        Rect hint = row(34);
-        ui.label(hint, "Снижайте качество вьюпорта, если телефон греется. Экспорт всегда в полном качестве.", 11, theme::textDim, 0);
+        Rect qm = row(38);
+        if (ui.record) ui.rects["vp:mode"] = qm;
+        int km = ui.segmented(qm, {"Быстрый (Solid)", "Полный (Preview)"}, vpSolid_ ? 0 : 1);
+        if (km >= 0) vpSolid_ = km == 0;
+        Rect hint = row(46);
+        ui.label(hint, "Быстрый режим отключает тени, DoF и Motion Blur только во вьюпорте. Экспорт PNG/MP4 всегда 100% со всеми тенями и эффектами.", 11, theme::textDim, 0);
     }
     contentRender_ = form_.y - top + 24 * S;
     ui.endScroll();
@@ -3015,6 +3292,19 @@ void App::pollVideoJobs(double now) {
             } else if (purpose == 3) {
                 if (Object* o = scene.find(jobTarget_)) { beginEdit(); o->blood.maskPath = f[2]; toast("PNG-маска крови: " + f[3]); }
             } else if (purpose == 4) {
+                if (texDirect_) {   // «Текстура» в материале: картинка сразу ложится на слот или на весь объект
+                    texDirect_ = false;
+                    if (Object* o = scene.find(jobTarget_)) {
+                        beginEdit();
+                        if (texTargetMesh_ >= 0) {
+                            MeshMat* mm = nullptr;
+                            for (auto& q : o->meshMat) if (q.mesh == texTargetMesh_) mm = &q;
+                            if (!mm) { o->meshMat.push_back(MeshMat()); mm = &o->meshMat.back(); mm->mesh = texTargetMesh_; }
+                            mm->texPath = f[2];
+                        } else o->texOverride = f[2];
+                        toast("Текстура заменена: " + f[3]);
+                    }
+                } else
                 if (Object* o = scene.find(jobTarget_)) {
                     beginEdit();
                     o->texSlots.push_back(f[2]);

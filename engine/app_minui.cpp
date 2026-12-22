@@ -1,5 +1,6 @@
 // Минималистичный интерфейс (Update10): пилюля объекта со списком сцены и сеткой «+», компактный таймлайн с блоком анимации.
 // Старые панели и полный таймлайн остаются: их открывают кнопки нижней полосы, «Ещё» и стрелка у таймлайна.
+#include <cstdlib>
 #include "app.h"
 
 #include <algorithm>
@@ -387,6 +388,34 @@ void moveKeyFrame(Object& o, int from, int to, int bone = -1, int mesh = -1) {
 }
 }  // namespace
 
+// Палец ведёт курсор к краю шкалы: она листается сама; у правого края конец проекта отодвигается (предел - 20000 кадров).
+void App::tlScrubEdge(float x, float inL, float inW) {
+    const float S = ui.S, e = 36 * S;
+    float v = 0.f;
+    if (x < inL + e) v = -(inL + e - x) / e; else if (x > inL + inW - e) v = (x - (inL + inW - e)) / e;
+    v = clampf(v, -1.f, 1.f);
+    if (v == 0.f) return;
+    const int a = scene.proj.frameStart, b = scene.proj.frameEnd;
+    const float span = (float)std::max(1, b - a);
+    const float vs = span / std::max(1.f, tlZoom_);
+    const float step = v * 120.f * std::min(dt_, 0.05f);   // до 120 кадров в секунду у самого края
+    if (v < 0.f) { tlPan_ = std::max(0.f, tlPan_ + step); return; }
+    float room = (span - vs) - tlPan_;
+    if (step <= room) { tlPan_ += step; return; }
+    tlExtAcc_ += step - room;
+    tlPan_ = span - vs;
+    int add = (int)tlExtAcc_;
+    if (add <= 0) return;
+    tlExtAcc_ -= (float)add;
+    int nb = std::min(20000, b + add);
+    if (nb <= b) return;
+    scene.proj.frameEnd = nb;
+    if (tlZoom_ <= 1.001f) { tlZoom_ = 1.f; tlPan_ = 0.f; return; }   // шкала не увеличена: просто вмещает больше кадров (иначе включился бы режим прокрутки)
+    float ns = (float)(nb - a);
+    tlZoom_ = ns / vs;   // окно того же размера, сдвинуто к новому концу
+    tlPan_ = ns - vs;
+}
+
 void App::drawMiniTimeline() {
     Gfx& g = ui.g;
     float S = ui.S;
@@ -422,6 +451,13 @@ void App::drawMiniTimeline() {
     }
     Rect ex(card.r() - pad - sh, y0, sh, sh), ak(ex.x - 4 * S - sh, y0, sh, sh);
     if (ui.record) { ui.rects.emplace("tl:expand", ex); ui.rects.emplace("tl:addkey", ak); }
+    {   // «FX+»: меню всех эффектов движка; клип создаётся на месте курсора
+        Rect fb(ak.x - 4 * S - sh * 1.35f, y0, sh * 1.35f, sh);
+        if (fb.x > pl.r() + 4 * S) {
+            if (ui.record) ui.rects.emplace("tl:fx", fb);
+            if (ui.button(fb, fxLane_ ? "FX ON" : "FX +", fxLane_ ? 1 : 0, 12)) fxAddMenu();
+        }
+    }
     if (ui.iconBtn(ex, Icon::ChevUp, false, nullptr, false)) { tlFull_ = true; return; }
     if (ui.iconBtn(ak, Icon::KeyAdd, false, nullptr, false) && sel) {
         beginEdit();
@@ -476,6 +512,7 @@ void App::drawMiniTimeline() {
         if (cf < vis0 || cf > vis0 + vs) tlPan_ = clampf(cf - a - vs * 0.2f, 0.f, span - vs);
     }
 
+    if (fxLane_) sel = nullptr;   // дорожка FX-клипов занимает место блока выбранного объекта
     // ---- левая колонка: время, имя объекта ----
     {
         int t = cf - a;
@@ -497,6 +534,14 @@ void App::drawMiniTimeline() {
         g.text(g.fit(partNm, fs, nameR.w - 34 * S), nameR.x + 28 * S, nameR.cy() + fs * 0.36f, fs, Col::hex(0xE0E0E0));
         if (ui.record) ui.rects.emplace("tl:name", nameR);
         if (ui.button(nameR, "", 3, 12)) goTo(Tab::Anim);
+    }
+
+    if (fxLane_) {
+        float fs = 12.f * S;
+        g.text("FX-клипы", nameR.x + 8 * S, nameR.cy() - 2 * S, fs, Col::hex(0xE0E0E0));
+        g.text("к объекту", nameR.x + 8 * S, nameR.cy() + 12 * S, 10.f * S, Col::hex(0x9E9E9E));
+        if (ui.record) ui.rects.emplace("tl:name", nameR);
+        if (ui.button(nameR, "", 3, 12)) fxLane_ = false;
     }
 
     // ---- линейка ----
@@ -539,6 +584,7 @@ void App::drawMiniTimeline() {
             }
         } else {
             ui.takeOwner(scrubZ);
+            if (ui.moved()) tlScrubEdge(ui.px(), inL, inW);
             int f = frameAt(ui.px());
             if (f != cf) { playing_ = false; gotoFrame(f); }
         }
@@ -547,6 +593,8 @@ void App::drawMiniTimeline() {
         int f = frameAt(ui.px());
         if (f != cf) { playing_ = false; gotoFrame(f); }
     }
+
+    if (fxLane_) fxLaneDraw(FxLaneGeo{areaX, areaR, trackY, trackH, inL, inW, vis0, pxPer, handleW, a, b, cf, ignore});
 
     // ---- блок анимации ----
     int ks = 0, ke = 0;

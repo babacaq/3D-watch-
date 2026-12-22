@@ -55,6 +55,16 @@ struct MeshData {
     bool dynamic = false;  // вершины меняются каждый кадр (ткань): буфер GL_DYNAMIC_DRAW
     bool stale = false;    // вершины на CPU новее, чем в GL-буфере
     bool modelSpace = false;  // вершины уже в пространстве модели (ткань на скелетном меше): узел меша не применяется
+    // габариты вершин для отсечения по пирамиде видимости (считаются один раз по запросу)
+    mutable bool bbValid = false;
+    mutable float bbMin[3] = {0, 0, 0}, bbMax[3] = {0, 0, 0};
+    void bounds() const {
+        if (bbValid) return;
+        bbValid = true;
+        if (verts.empty()) return;
+        for (int k = 0; k < 3; k++) bbMin[k] = bbMax[k] = verts[0].p[k];
+        for (const auto& v : verts) for (int k = 0; k < 3; k++) { bbMin[k] = std::min(bbMin[k], v.p[k]); bbMax[k] = std::max(bbMax[k], v.p[k]); }
+    }
 
     void upload();
     void updateVerts();    // залить вершины в GL-буфер, если они изменились
