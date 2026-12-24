@@ -142,10 +142,10 @@ void App::panelBones(const Rect& r) {
         {   // вид костей во вьюпорте (рисуются поверх модели, X-Ray)
             Rect bs = row(40);
             if (ui.record) { ui.rects["bs:row"] = bs; for (int q = 0; q < 4; q++) ui.rects["bs:" + std::to_string(q)] = cell(bs, q, 4); }
-            int k = ui.segmented(bs, {"Пирамидки", "Рамки", "Линии", "Скрыть"}, settings.boneStyle);
+            int k = ui.segmented(bs, {"Пирамидки", "Контроллеры", "Линии", "Скрыть"}, settings.boneStyle);
             if (k >= 0 && k != settings.boneStyle) { settings.boneStyle = k; saveSettings(); }
             Rect bh = row(30);
-            static const char* kHint[4] = {"Пирамидки (Octahedral): кость с шарами-суставами", "Рамки (Custom Shapes): полупрозрачные коробки по размеру руки, ноги, торса, головы", "Линии (Stick): тонкие линии между суставами", "Кости скрыты (IK-цель и полюс остаются видны)"};
+            static const char* kHint[4] = {"Пирамидки (Octahedral): кость внутри своей части тела", "Контроллеры: ленты на конечностях и торсе, нимб над головой. Красный - правая, синий - левая", "Линии (Stick): тонкие линии между суставами", "Кости скрыты (IK-цель и полюс остаются видны)"};
             ui.label(bh, kHint[std::max(0, std::min(3, settings.boneStyle))], 11, theme::textDim, 0);
         }
         if (selBone_ >= 0) {
@@ -207,7 +207,7 @@ void App::panelBones(const Rect& r) {
                 scene.pushUndo();
                 if (v) {
                     if (scene.ikEnable(id, node, ikKindUi_)) toast(ikKindUi_ == 0 ? "IK включён: цель на кисти/стопе, полюс задаёт сгиб" : "Aim включён: кость смотрит на цель");
-                    else toast("Для двухзвенного IK нужна кость с двумя предками-суставами");
+                    else toast("IK ставится на кости рук и ног: корень, таз и торс не двигаются");
                 } else if (ci >= 0) {
                     scene.ikDisable(id, ci, cf);
                     toast("IK выключен: позы костей записаны в FK-ключи");
@@ -232,7 +232,7 @@ void App::panelBones(const Rect& r) {
                         scene.evaluate((float)frameF_);
                     })) { Object* ob = scene.find(id); if (ob && ci < (int)ob->ik.size()) { beginEdit(); ob->ik[(size_t)ci].weight = clampf(wv, 0.f, 1.f); scene.evaluate((float)frameF_); } }
                 Rect ih = row(48);
-                ui.label(ih, ikKindUi_ == 0 ? "Тяните кольцо (цель) и фиолетовую сферу (полюс — куда смотрит колено/локоть). Ромб справа — ключ IK на этом кадре." : "Тяните кольцо: кость развернётся на цель. Ромб справа — ключ на этом кадре.", 11, theme::textDim, 0);
+                ui.label(ih, ikKindUi_ == 0 ? "Тяните кольцо (цель). Фиолетовая сфера (полюс колена/локтя) есть у конечности из двух костей. Ромб — ключ IK." : "Тяните кольцо: кость развернётся на цель. Ромб справа — ключ на этом кадре.", 11, theme::textDim, 0);
             }
         }
         sectionLabel("Все кости (" + std::to_string(bones.size()) + ")");

@@ -468,7 +468,7 @@ void App::rayFromScreen(float x, float y, Vec3& ro, Vec3& rd) const {
 void App::frame(double now) {
     if (!gl_) return;
     now_ = now;
-    dt_ = lastTime_ < 0 ? 1.f / 60 : (float)std::min(0.1, std::max(0.0, now - lastTime_));
+    dt_ = lastTime_ < 0 ? 1.f / 60 : (float)std::min(0.05, std::max(0.0, now - lastTime_));   // защита от «спирали смерти»: кадр дольше 50 мс не догоняем
     lastTime_ = now;
     if (toastT_ > 0) toastT_ -= dt_;
     {   // подсветка материала держится 0.5 с и плавно гаснет
@@ -527,6 +527,7 @@ void App::frame(double now) {
         drawModal();
         drawToast();
         ui.end();
+        if (batchAt_ >= 0 && exp_.kind == Export::None) batchNext();   // очередь запускается с главного экрана
         return;
     }
     advancePlayback(dt_);
@@ -557,6 +558,8 @@ void App::frame(double now) {
     if (rel) editStarted_ = false;
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo_);
     stepExport();
+    if (nextShotPending_) makeNextShot();
+    if (batchAt_ >= 0 && exp_.kind == Export::None) batchNext();
 
     // автосохранение
     if (now - lastAutosave_ > 30.0) { lastAutosave_ = now; if (!plat.dataDir.empty()) onPause(); }
@@ -705,7 +708,7 @@ int App::separateMeshNow(bool keepOriginal) {
         mkdir(plat.dataDir.c_str(), 0755);
         mkdir((plat.dataDir + "/models").c_str(), 0755);
         GlbOptions op;
-        op.f0 = op.f1 = curFrame(); op.mesh = true; op.rootMotion = false;
+        op.f0 = op.f1 = curFrame(); op.mesh = true; op.rootMotion = false; op.gameClips = false;
         std::vector<uint8_t> bytes;
         std::string err;
         bool ok = exportSkeletalGlb(scene, nid, op, bytes, err);
@@ -1572,21 +1575,26 @@ void App::startStillExport() {
     modal_.msg = std::to_string(scene.render.exportW) + "×" + std::to_string(scene.render.exportH) + ", проходов: " + std::to_string(scene.render.stillSamples);
 }
 
-void App::startVideoExport() {
-    if (exp_.kind != Export::None) return;
-    if (!scene.find(scene.activeCamera)) { toast("Нет камеры: добавьте камеру"); return; }
-    if (!plat.videoBegin) { toast("Экспорт видео недоступен на этом устройстве"); return; }
+void App::startVideoExport() { startVideoRange(scene.proj.frameStart, scene.proj.frameEnd, ""); }
+
+// name пустой - «PrismLab_<время>.mp4»
+bool App::startVideoRange(int first, int last, const std::string& name) {
+    if (exp_.kind != Export::None) return false;
+    if (!scene.find(scene.activeCamera)) { toast("Нет камеры: добавьте камеру"); return false; }
+    if (!plat.videoBegin) { toast("Экспорт видео недоступен на этом устройстве"); return false; }
     exp_ = Export();
     exp_.kind = Export::Video;
     exp_.savedFrame = (int)std::lround(frameF_);
-    exp_.first = scene.proj.frameStart;
-    exp_.last = scene.proj.frameEnd;
+    exp_.first = first;
+    exp_.last = std::max(first, last);
     exp_.frame = exp_.first;
-    exp_.name = "PrismLab_" + stamp() + ".mp4";
+    exp_.name = name.empty() ? "PrismLab_" + stamp() + ".mp4" : name;
     playing_ = false;
     modal_ = Modal();
     modal_.kind = Modal::Progress;
     modal_.title = "Рендер видео…";
+    if (plat.keepScreenOn) plat.keepScreenOn(true);
+    return true;
 }
 
 void App::finishExport(bool ok, const std::string& msg) {
@@ -1594,12 +1602,17 @@ void App::finishExport(bool ok, const std::string& msg) {
     gotoFrame(exp_.savedFrame);
     scene.resetEffects();
     scene.simulateTo(exp_.savedFrame);
+    const bool video = exp_.kind == Export::Video;
     exp_ = Export();
     modal_ = Modal();
     renderer.freeStillTargets();
     lastExportInfo = msg;
     toast(msg);
-    (void)ok;
+    if (video && batchAt_ >= 0 && batchAt_ < (int)batch_.size()) {   // очередь: следующий проект откроется в конце кадра
+        if (ok) batchOk_++;
+        else batchFailed_.push_back(batch_[(size_t)batchAt_] + ": " + msg);
+        batchAt_++;
+    } else if (video && plat.keepScreenOn) plat.keepScreenOn(false);
 }
 
 void App::stepExport() {

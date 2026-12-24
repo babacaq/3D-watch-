@@ -15,6 +15,9 @@ struct GlbOptions {
     bool mesh = true;         // сетка, кожа, материалы и текстуры (иначе только скелет и анимация)
     bool rootMotion = true;   // узел Root с движением объекта по сцене; иначе модель в исходном масштабе на месте
     std::string animName = "PrismLab";
+    bool gameClips = true;    // именованные клипы персонажа - отдельными анимациями, каждая с 0 с (диапазон f0..f1 тогда не нужен)
+    std::string clipPrefix;   // приставка к именам анимаций (несколько персонажей в одном файле)
+    const std::vector<GameClip>* clipsFrom = nullptr;  // клипы владельца: предмет со своим скелетом режется так же, как персонаж
     const std::vector<int>* onlyItems = nullptr;  // если задано: из предметов берутся только эти (при экспорте нескольких персонажей у предмета один владелец)
 };
 
@@ -32,6 +35,7 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
 std::vector<int> rigItemsOf(Scene& sc, int charId, int f0, int f1);
 
 // Склейка нескольких GLB в один (индексы узлов, мешей, материалов, текстур, скинов и анимаций сдвигаются).
-bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err);
+bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err,
+               const std::vector<bool>* keepClipNames = nullptr);   // true: имена анимаций этой части оставить как есть
 
 }  // namespace eng

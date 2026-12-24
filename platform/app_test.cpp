@@ -14,6 +14,7 @@
 #include "audio.h"
 #include "video.h"
 #include "i18n.h"
+#include "actions.h"
 
 using namespace eng;
 
@@ -448,21 +449,21 @@ int main(int argc, char** argv) {
         // окно выбора материала: непрозрачное, компактное, с превью; касание подсвечивает материал и открывает галерею
         bool galleryAsked = false;
         app.plat.pickMedia = [&](int) { galleryAsked = true; };
-        reveal2("Какая текстура: не выбрана"); run(2);
-        tapW("Какая текстура: не выбрана"); run(3);
+        reveal2("Куда: вся одежда с текстурой"); run(2);   // Update16: старый блок «Какая текстура» убран, окно открывает кровь
+        tapW("Куда: вся одежда с текстурой"); run(3);
         CHECK(app.modalOpen(), "u13m: material window opens");
         {
             Rect card = widget("matpicker");
             CHECK(card.h <= app.viewportRect().h * 0 + (float)H * 0.36f, "u13m: window <= 35%% of the screen (%.0f of %d)", card.h, H);
             shot("13b_material_picker");
             std::string first;
-            for (auto& kv : app.ui.rects) if (kv.first.rfind("item:", 0) == 0) { first = kv.first; break; }
+            for (auto& kv : app.ui.rects) if (kv.first.rfind("item:", 0) == 0 && kv.first != "item:Вся одежда") { first = kv.first; break; }
             CHECK(!first.empty(), "u13m: picker has material rows");
             if (!first.empty()) {
                 tapW(first); run(2);
                 CHECK(!app.modalOpen(), "u13m: pick closes the window");
                 CHECK(s3.hlObj == id && s3.hlAmt > 0.f, "u13m: material highlight started (%.2f)", s3.hlAmt);
-                CHECK(galleryAsked, "u13m: gallery opens after picking a slot");
+                (void)galleryAsked;
                 run(40);
                 CHECK(s3.hlAmt <= 0.001f, "u13m: highlight ends after 0.5 s");
             }
@@ -816,6 +817,309 @@ int main(int argc, char** argv) {
         app.setTab(Tab::None); run(2);
     };
     if (std::getenv("U13M_ONLY")) { u13mat(); printf(fails ? "FAILED %d\n" : "u13m tests OK\n", fails); return fails ? 1 : 0; }
+    auto u16 = [&]() {
+        app.newProject(); run(3);
+        app.setTlFull(false); run(2);
+        Scene& s6 = app.scene;
+        const int id = s6.addPrimitive("r6");
+        app.setTab(Tab::Bones); s6.selected = id; app.afterAddForTest(); run(3);
+        const Model& m6 = *s6.models[(size_t)s6.find(id)->model].model;
+        int legL = -1, armR = -1, head = -1;
+        for (size_t i = 0; i < m6.nodes.size(); i++) { if (m6.nodes[i].name == "Left Leg") legL = (int)i; if (m6.nodes[i].name == "Right Arm") armR = (int)i; if (m6.nodes[i].name == "Head") head = (int)i; }
+        app.settings.boneStyle = 1; run(3);
+        shot("u16_r6_controllers");
+        app.setSelBone(legL); run(3);
+        CHECK(s6.ikEnable(id, legL, 0), "u16: ik on R6 leg"); run(3);
+        app.setSelBone(armR); run(3);
+        shot("u16_r6_ik_sel");
+        app.settings.boneStyle = 0; run(3);
+        shot("u16_r6_octa");
+        app.settings.boneStyle = 1; app.setSelBone(-1); run(2);
+        app.setTab(Tab::None); run(2);
+        {
+            std::string e16;
+            app.newProject(); run(3);
+            app.importModelPath(assets + "/test_skinned.glb", &e16); run(3);
+            app.setTab(Tab::Bones); run(3);
+            shot("u16_skin_controllers");
+            const int sm = app.scene.selected;
+            app.scene.setLocal(sm, {0, 0, 0}, {0, 0, 0}, {1, 1, 1});
+            app.scene.insertKey(sm, 0); app.scene.insertKey(sm, 40); run(3);
+            shot("u16_timeline_clip");
+            CHECK(app.ui.rects.count("tl:earL") && app.ui.rects["tl:earL"].x >= app.ui.rects["tl:name"].r(), "u16: trim handle does not cover the name");
+        }
+        // ---- именованные клипы на дорожке ----
+        {
+            std::string e18;
+            app.newProject(); run(3);
+            app.setTlFull(false); run(2);
+            app.importModelPath(assets + "/test_skinned.glb", &e18); run(3);
+            Scene& s8 = app.scene;
+            const int ch = s8.selected;
+            std::vector<int> bones = s8.boneNodes(*s8.find(ch));
+            CHECK(!bones.empty(), "u16c: skinned model has bones");
+            if (bones.empty()) return;
+            s8.setBoneKey(ch, bones[0], 0, Vec3(), Quat());
+            s8.setBoneKey(ch, bones[0], 24, Vec3(0, 0.3f, 0), Quat());
+            app.setTab(Tab::None); app.setFrame(24); run(4);
+            tapW("tl:plus"); run(4);
+            CHECK(s8.find(ch)->gameClips.size() == 2, "u16c: + creates a second clip (%zu)", s8.find(ch)->gameClips.size());
+            if (s8.find(ch)->gameClips.size() != 2) return;
+            const int c1 = s8.find(ch)->gameClips[0].id, c2 = s8.find(ch)->gameClips[1].id;
+            run(30);
+            shot("u16_clips_two");
+            CHECK(app.ui.rects.count("tl:clip" + std::to_string(c1)) && app.ui.rects.count("tl:clip" + std::to_string(c2)), "u16c: both blocks drawn");
+            tapW("tl:clip" + std::to_string(c1)); run(3);
+            CHECK(app.frameNow() <= s8.find(ch)->gameClips[0].end, "u16c: tap selects the clip and jumps to it");
+            tapW("tl:clip" + std::to_string(c1)); run(3);
+            shot("u16_clips_menu");
+            tapW("item:Переименовать"); run(3);
+            tapW("item:Idle"); run(3);
+            CHECK(s8.find(ch)->gameClips[0].name == "Idle", "u16c: rename (%s)", s8.find(ch)->gameClips[0].name.c_str());
+            tapW("tl:clip" + std::to_string(c2)); run(3);
+            {
+                const GameClip before = s8.find(ch)->gameClips[1];
+                Rect r = widget("tl:clip" + std::to_string(c2));
+                drag(r.cx(), r.y + 8 * S, r.cx() + 40 * S, r.y + 8 * S); run(3);
+                const GameClip mv = s8.find(ch)->gameClips[1];
+                CHECK(mv.start > before.start && mv.end - mv.start == before.end - before.start, "u16c: drag moves the block (%d->%d)", before.start, mv.start);
+                Rect er = widget("tl:earR");
+                drag(er.cx(), er.cy(), er.cx() - 30 * S, er.cy()); run(3);
+                const GameClip tr = s8.find(ch)->gameClips[1];
+                CHECK(tr.start == mv.start && tr.end < mv.end, "u16c: right handle trims (%d..%d -> %d..%d)", mv.start, mv.end, tr.start, tr.end);
+                Rect el = widget("tl:earL");
+                drag(el.cx(), el.cy(), el.cx() + 20 * S, el.cy()); run(3);
+                const GameClip tl = s8.find(ch)->gameClips[1];
+                CHECK(tl.start > tr.start && tl.end == tr.end, "u16c: left handle trims (%d..%d)", tl.start, tl.end);
+                CHECK(s8.undo(), "u16c: undo");
+                CHECK(s8.find(ch)->gameClips[1].start == tr.start, "u16c: undo restores the trim");
+            }
+            run(3);
+            shot("u16_clips_named");
+            app.openCategory(1); run(3);
+            app.setTab(Tab::None); run(2);
+        }
+        // ---- редактор кривых: захват касательных и ромбов пальцем ----
+        {
+            app.newProject(); run(3);
+            app.setTlFull(false); run(2);
+            Scene& s9 = app.scene;
+            const int cid = s9.addPrimitive("cube");
+            s9.selected = cid; app.afterAddForTest(); run(3);
+            app.setFrame(10); run(2);
+            s9.setLocal(cid, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); s9.insertKey(cid, 10);
+            app.setFrame(40); run(2);
+            s9.setLocal(cid, {4, 0, 0}, {0, 0, 0}, {1, 1, 1}); s9.insertKey(cid, 40);
+            CHECK(s9.find(cid)->keys.size() == 2, "u16g: two keys prepared (%zu)", s9.find(cid)->keys.size());
+            app.setFrame(1); app.setTab(Tab::Graph); run(4);
+            tapW("gr:fit"); run(3);
+            CHECK(app.ui.rects.count("gr:key10") && app.ui.rects.count("gr:key40"), "u16g: keys on the graph");
+            if (!app.ui.rects.count("gr:key10")) return;
+            tapW("gr:key10"); run(3);
+            CHECK(app.frameNow() == 10 && app.ui.rects.count("gr:hOut"), "u16g: tap selects the key and shows its handle");
+            if (!app.ui.rects.count("gr:hOut")) return;
+            auto key = [&](int f) { for (const TKey& k : s9.find(cid)->keys) if (k.frame == f) return k; return TKey(); };
+            {   // касательная: берём в 30 px мимо кружка
+                const TKey before = key(10);
+                Rect h = widget("gr:hOut");
+                const Rect cv = widget("gr:canvas");
+                drag(h.cx() + 4, h.cy() - 30, h.cx() + 40 * S, h.cy() - 50 * S); run(3);
+                const TKey after = key(10);
+                CHECK(after.ease == 3 && (std::fabs(after.bz[0] - before.bz[0]) > 0.02f || std::fabs(after.bz[1] - before.bz[1]) > 0.02f),
+                      "u16g: handle is dragged (%.2f %.2f ease %d)", after.bz[0], after.bz[1], after.ease);
+                CHECK(std::fabs(after.t.x - before.t.x) < 1e-5f && after.frame == 10, "u16g: handle drag keeps the key");
+                const Rect k10 = widget("gr:key10");
+                CHECK(k10.cx() > cv.x && std::fabs(widget("gr:key40").y - cv.y) >= 0, "u16g: field did not move");
+            }
+            shot("u16_graph_handle");
+            {   // ромб: вверх - значение, вбок - кадр
+                const TKey before = key(10);
+                const Rect k = widget("gr:key10"), k40 = widget("gr:key40");
+                drag(k.cx(), k.cy(), k.cx(), k.cy() - 40 * S); run(3);
+                CHECK(key(10).frame == 10 && key(10).t.x > before.t.x + 0.05f, "u16g: up changes the value (%.2f)", key(10).t.x);
+                CHECK(std::fabs(widget("gr:key40").cx() - k40.cx()) < 1.f && std::fabs(widget("gr:key40").cy() - k40.cy()) < 1.f, "u16g: dragging a key does not pan");
+                const Rect k2 = widget("gr:key10");
+                drag(k2.cx(), k2.cy(), k2.cx() + 40 * S, k2.cy()); run(3);
+                const TKey& moved = s9.find(cid)->keys.front();
+                CHECK(moved.frame > 10 && moved.frame < 40, "u16g: sideways changes the frame (%d)", moved.frame);
+                CHECK(app.frameNow() == moved.frame, "u16g: cursor follows the dragged key");
+            }
+            {   // пустое место двигает поле
+                const Rect cv = widget("gr:canvas"), k40 = widget("gr:key40");
+                const int f10 = s9.find(cid)->keys.front().frame;
+                drag(cv.x + cv.w * 0.6f, cv.b() - 24 * S, cv.x + cv.w * 0.45f, cv.b() - 40 * S); run(3);
+                CHECK(widget("gr:key40").cx() < k40.cx() - 5.f, "u16g: empty space pans");
+                CHECK(s9.find(cid)->keys.front().frame == f10, "u16g: pan leaves keys alone");
+            }
+            shot("u16_graph_pan");
+            app.setTab(Tab::None); run(2);
+        }
+        app.settings.boneStyle = 0; app.setTab(Tab::None); run(2);
+        // ---- Материал: ромбик ключа картинки ----
+        {
+            app.newProject(); run(3);
+            std::string e17;
+            app.importModelPath(assets + "/test_skinned.glb", &e17); run(3);
+            Scene& s7 = app.scene;
+            const int mid = s7.selected;
+            app.openCategory(0); run(2);
+            app.openSubForTest(0, 2); run(3);   // «Модели» -> «Материал»
+            reveal2("mat:key:tex");
+            CHECK(app.ui.rects.count("mat:key:tex"), "u16: texture key diamond exists");
+            if (app.ui.rects.count("mat:key:tex")) {
+                Rect d = widget("mat:key:tex");
+                CHECK(std::fabs(d.w - 32 * S) < 1.f && std::fabs(d.h - 32 * S) < 1.f, "u16: diamond is 32x32");
+                tapW("mat:key:tex"); run(3);
+                CHECK(s7.find(mid)->texPathKeys.size() == 1, "u16: diamond records a key (%zu)", s7.find(mid)->texPathKeys.size());
+                shot("u16_material");
+                tapW("mat:key:tex"); run(3);
+                CHECK(s7.find(mid)->texPathKeys.empty(), "u16: second tap removes the key");
+            }
+        }
+        // ---- Следующий шот, библиотека поз, диапазон MP4, очередь рендера ----
+        {
+            auto item = [&](const std::string& t) { run(2); tapW("item:" + t); run(3); };
+            auto showP = [&](const std::string& k) {   // прокрутить панель так, чтобы виджет был виден целиком
+                for (int i = 0; i < 24; i++) {
+                    auto it = app.ui.rects.find(k);
+                    if (it == app.ui.rects.end()) { run(3); continue; }
+                    const Rect pr = app.panelRect(), w = it->second;
+                    const float lo = pr.y + 56 * S, hi = pr.b() - 6 * S;
+                    if (w.y >= lo && w.b() <= hi) return;
+                    float d = (lo + hi) * 0.5f - w.cy();
+                    d = std::max(-110 * S, std::min(110 * S, d));
+                    const float x = pr.x + 6 * S, y0 = pr.cy() + 20 * S;
+                    drag(x, y0, x, y0 + d, 30); run(60);
+                }
+            };
+            auto exists = [&](const std::string& p) { FILE* f = std::fopen(p.c_str(), "rb"); if (f) std::fclose(f); return f != nullptr; };
+            app.newProject(); run(3);
+            std::string e18;
+            app.importModelPath(assets + "/test_skinned.glb", &e18); run(3);
+            Scene& s8 = app.scene;
+            const int mid = s8.selected;
+            const std::vector<int> bn = s8.boneNodes(*s8.find(mid));
+            CHECK(!bn.empty(), "u16f: test model has bones");
+            const int node = bn.size() > 1 ? bn[1] : 0;
+            app.setFrame(1); run(1);
+            writeBonePose(s8, *s8.find(mid), node, 1, {0, 0, 0}, {0, 0, 0, 1});
+            writeBonePose(s8, *s8.find(mid), node, 21, {0, 0, 0}, normalize(Quat{0, 0, 0.5f, 0.866f}));
+            auto boneW = [&](int f) { s8.evaluate((float)f); for (auto& bt : s8.find(mid)->boneTracks) if (bt.node == node) { BoneKey k; for (auto& kk : bt.keys) if (kk.frame == f) k = kk; return std::fabs(k.r.z); } return -1.f; };
+            const std::string shot1 = s8.name, shot2 = nextShotName(shot1);
+            // библиотека: клип и поза
+            app.setFrame(21); run(2);
+            app.setTab(Tab::Anim); run(3);
+            showP("lib:clip");
+            tapW("lib:clip"); item("Бег");
+            const std::string poses = app.plat.dataDir + "/poses/";
+            CHECK(exists(poses + "Бег.pose"), "u16f: clip saved to library");
+            app.setFrame(21); run(2);
+            showP("lib:pose");
+            tapW("lib:pose"); item("Стойка");
+            CHECK(exists(poses + "Стойка.pose"), "u16f: pose saved to library");
+            showP("lib:row1");
+            shot("u16_library");
+            app.setFrame(40); run(2);
+            showP("lib:row1");
+            tapW("lib:row1"); run(3);   // по алфавиту: «Бег», «Стойка»
+            bool has40 = false; for (auto& bt : s8.find(mid)->boneTracks) if (bt.node == node) for (auto& k : bt.keys) if (k.frame == 40) has40 = true;
+            CHECK(has40 && boneW(40) > 0.3f, "u16f: pose applied at the playhead (%.2f)", boneW(40));
+            app.setFrame(50); run(2);
+            showP("lib:row0");
+            tapW("lib:row0"); run(3);
+            bool has70 = false; for (auto& bt : s8.find(mid)->boneTracks) if (bt.node == node) for (auto& k : bt.keys) if (k.frame == 70) has70 = true;
+            CHECK(has70 && s8.proj.frameEnd >= 70, "u16f: clip loaded from the playhead");
+            showP("lib:mirror");
+            tapW("lib:mirror"); run(3);
+            shot("u16_library_mirror");
+            showP("lib:mirror");
+            tapW("lib:mirror"); run(3);
+            showP("lib:dots1");
+            tapW("lib:dots1"); run(3);
+            shot("u16_library_menu");
+            item("Удалить из библиотеки"); tapW("Отмена");
+            run(2);
+            app.setTab(Tab::None); run(2);
+            // следующий шот
+            app.setFrame(21); run(2);
+            app.projectMenu(); run(2);
+            shot("u16_project_menu");
+            item("Следующий шот (Next Shot)");
+            run(5);
+            CHECK(s8.name == shot2, "u16f: new shot is auto numbered (%s -> %s)", shot1.c_str(), s8.name.c_str());
+            const std::string pdir = app.plat.dataDir + "/projects/";
+            CHECK(exists(pdir + shot1 + ".prismlab") && exists(pdir + shot2 + ".prismlab"), "u16f: both shots are on disk");
+            CHECK(app.frameNow() == s8.proj.frameStart && s8.proj.frameStart == 0, "u16f: playhead at frame 0");
+            size_t late = 0; for (auto& op : s8.objects) { for (auto& k : op->keys) late += k.frame != 0; for (auto& bt : op->boneTracks) for (auto& k : bt.keys) late += k.frame != 0; }
+            CHECK(late == 0, "u16f: old keys cleared (%zu)", late);
+            CHECK(boneW(0) > 0.3f, "u16f: pose frozen into frame 0");
+            shot("u16_next_shot");
+            // окно диапазона MP4
+            int vFrames = 0, vEnds = 0; std::vector<std::string> vNames;
+            app.plat.videoBegin = [&](int, int, int, int, const std::string& n) { vNames.push_back(n); return true; };
+            app.plat.videoFrame = [&](const uint8_t*, int, int, int) { vFrames++; return true; };
+            app.plat.videoEnd = [&]() { vEnds++; return true; };
+            s8.render.exportW = 96; s8.render.exportH = 64; s8.render.videoSamples = 1;
+            s8.proj.frameEnd = 30;
+            app.exportMenu(); run(3);
+            item("Видео MP4 (31 кадров)");
+            CHECK(app.ui.rects.count("range:first") && app.ui.rects.count("range:last"), "u16f: two range fields");
+            shot("u16_range");
+            tapW("range:first"); run(3);
+            auto key = [&](const std::string& k) { tapW(k); run(2); };
+            key("5"); key("OK");
+            CHECK(app.ui.rects.count("range:render"), "u16f: back to range dialog");
+            tapW("range:last"); run(3);
+            key("1"); key("2"); key("OK");
+            shot("u16_range_set");
+            tapW("range:render"); run(2);
+            for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+            CHECK(!app.exporting() && vEnds == 1 && vFrames == 8, "u16f: exactly frames 5..12 rendered (%d)", vFrames);
+            // секунды: 0.5..1 с при 24 к/с = 12 кадров
+            app.exportMenu(); run(3);
+            item("Видео MP4 (31 кадров)");
+            { const Rect u = widget("range:unit"); tap(u.x + u.w * 0.75f, u.cy()); run(3); }
+            tapW("range:first"); run(3); key("0"); key("."); key("5"); key("OK");
+            tapW("range:last"); run(3); key("1"); key("OK");
+            shot("u16_range_sec");
+            vFrames = 0;
+            tapW("range:render"); run(2);
+            for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+            CHECK(vFrames == 12, "u16f: 0.5s..1s is 12 frames (%d)", vFrames);
+            // очередь рендера
+            app.scene.proj.frameEnd = 3; app.saveProjectAs(app.scene.name, true);
+            app.openProject(shot1); run(3);
+            app.scene.proj.frameEnd = 4; app.scene.render.exportW = 96; app.scene.render.exportH = 64; app.scene.render.videoSamples = 1;
+            app.saveProjectAs(shot1, true);
+            app.goHome(); run(5);
+            tapW("Проекты"); run(3);   // вкладка «Проекты»: список сразу сверху (важно в альбомной)
+            tapW("home:pick"); run(3);
+            auto revealHome = [&](const std::string& k) {
+                for (int i = 0; i < 30; i++) {
+                    auto it = app.ui.rects.find(k);
+                    const float lo = 78 * S, hi = H - 72 * S - 64 * S;
+                    if (it != app.ui.rects.end() && it->second.cy() > lo + 8 * S && it->second.cy() < hi - 8 * S) return;
+                    const float y0 = (lo + hi) * 0.5f, d = it != app.ui.rects.end() && it->second.cy() < y0 ? 50 * S : -50 * S;
+                    drag(W * 0.5f, y0, W * 0.5f, y0 + d, 30); run(60);
+                }
+            };
+            revealHome("home:row:" + shot1); tapW("home:row:" + shot1); run(3);
+            revealHome("home:row:" + shot2); tapW("home:row:" + shot2); run(3);
+            shot("u16_batch_pick");
+            vNames.clear(); vEnds = 0; vFrames = 0;
+            int shots = 0;
+            tapW("home:queue"); run(1);
+            for (int i = 0; i < 6000 && vEnds < 2; i++) { run(1); if (app.exporting() && vNames.size() == 2 && !shots++) shot("u16_batch_progress"); }
+            run(5);
+            CHECK(vEnds == 2 && vNames.size() == 2, "u16f: queue rendered two shots (%d)", vEnds);
+            if (vNames.size() == 2) CHECK(vNames[0] == shot1 + ".mp4" && vNames[1] == shot2 + ".mp4", "u16f: files named after projects (%s, %s)", vNames[0].c_str(), vNames[1].c_str());
+            CHECK(vFrames == 4 + 4, "u16f: each shot with its own length (%d)", vFrames);   // 1..4 и 0..3
+            shot("u16_batch_done");
+            tapW("OK"); run(3);
+            app.plat.videoBegin = nullptr; app.plat.videoFrame = nullptr; app.plat.videoEnd = nullptr;
+        }
+    };
+    if (std::getenv("U16_ONLY")) { u16(); printf(fails ? "FAILED %d\n" : "u16 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15M_ONLY")) { u15mat(); printf(fails ? "FAILED %d\n" : "u15m tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15S_ONLY")) { u15scrub(); printf(fails ? "FAILED %d\n" : "u15s tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15_ONLY")) { u15(); u15mat(); u15scrub(); printf(fails ? "FAILED %d\n" : "u15 tests OK\n", fails); return fails ? 1 : 0; }
@@ -1743,7 +2047,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub();
+    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

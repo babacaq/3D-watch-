@@ -3,6 +3,7 @@
 #include <android/keycodes.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <android/window.h>
 #include <dlfcn.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
@@ -171,6 +172,9 @@ void setupPlatform(Host& a) {
         jboolean ok = h->env->CallBooleanMethod(h->app->activity->clazz, h->midVFrame, bb, w, hh, index);
         h->env->DeleteLocalRef(bb);
         return !clearExc(h->env) && ok;
+    };
+    p.keepScreenOn = [h](bool on) {   // не гасить экран, пока идёт рендер
+        ANativeActivity_setWindowFlags(h->app->activity, on ? AWINDOW_FLAG_KEEP_SCREEN_ON : 0, on ? 0 : AWINDOW_FLAG_KEEP_SCREEN_ON);
     };
     p.videoEnd = [h]() {
         if (!h->env || !h->midVEnd) return false;

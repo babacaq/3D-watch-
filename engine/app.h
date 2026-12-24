@@ -25,6 +25,7 @@ struct Platform {
     std::function<bool()> videoEnd;
     std::function<void(const std::string& wavPath)> videoAudio;  // звук сцены (WAV) для вклейки в видео; вызывается перед videoEnd
     std::function<void()> videoCancel;
+    std::function<void(bool on)> keepScreenOn;   // не гасить экран, пока идёт рендер (необязательно)
     std::function<void(const std::string&)> toast;
     std::string appVersion;                               // версия сборки (из Android)
     std::function<void()> pickExportDir;                  // выбрать папку для экспорта (необязательно)
@@ -39,7 +40,7 @@ enum class Tab { None, Scene, Object, Bones, Physics, Fx, Anim, Audio, Render, G
 void drawPrismLogo(Gfx& g, const Rect& r, float alpha);  // логотип PrismLab (app_home.cpp)
 
 struct Modal {
-    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress, NewProject, Material } kind = None;
+    enum Kind { None, Keypad, Text, List, Confirm, Info, Progress, NewProject, Material, VideoRange } kind = None;
     std::string title, buf, msg;
     std::vector<std::string> items;
     std::vector<Icon> icons;
@@ -49,6 +50,7 @@ struct Modal {
     std::function<void(const std::string&)> onText;
     std::function<void(int)> onPick;
     std::function<void()> onYes;
+    std::function<void()> onCancel;   // ввод числа отменён: вернуться в окно, из которого он открыт
     ScrollState scroll;
     bool shift = false, ru = true, first = true;
     std::vector<int> hits;             // индексы найденных строк (поиск)
@@ -77,6 +79,9 @@ std::string sanitizeName(const std::string& name);
 
 class App {
 public:
+    // точки входа новых функций (меню и автотесты)
+    void projectMenu();                               // меню проекта: сохранить, переименовать, в файл, из файла
+    void exportMenu();           // «Экспорт»: тот же список, что и у кнопки «Поделиться»
     Platform plat;
     Settings settings;
     void loadSettings();
@@ -146,6 +151,8 @@ public:
     void setPlaying(bool p) { playing_ = p; }
     bool playing() const { return playing_; }
     void setSelBone(int n) { selBone_ = n; }
+    void afterAddForTest() { uploadPending(); }
+    void openSubForTest(int c, int i) { openSub(c, i); }
     int selBoneNow() const { return selBone_; }
     bool vpSolidNow() const { return vpSolid_; }
     bool fxLaneNow() const { return fxLane_; }
@@ -230,6 +237,7 @@ private:
     void renameProject(const std::string& from, const std::string& to);
     void drawTopBar();
     void drawBoneOverlay();
+    Col controllerColor(const Object& o, int node) const;
     void drawIkHandles(const Object& o);
     void tlScrubEdge(float x, float inL, float inW);   // курсор у края шкалы: листание, у правого края проект удлиняется
     float tlExtAcc_ = 0.f;
@@ -240,6 +248,13 @@ private:
     int fxSel_ = -1;
     FxDrag fxDrag_;
     void fxLaneDraw(const FxLaneGeo& q);
+    void clipsLaneDraw(const FxLaneGeo& q, Object& sel, int kb, int km);   // именованные игровые клипы (app_clips.cpp)
+    void newGameClip(int objId);
+    void gameClipMenu(int objId, int clipId);
+    void gameClipRename(int objId, int clipId);
+    int clipPick_ = -1;                  // выбранный клип (id внутри объекта)
+    int clipDragId_ = -1;                // какой клип тянут
+    ObjKeys clipSnap_;                   // ключи на момент касания
     void fxAddMenu();
     void fxClipMenu(int id);
     void fxAddClip(int kind);
@@ -259,7 +274,6 @@ private:
     void copyKeyAtCursor();      // «Копиров.»: копирует ключи на текущем кадре (или выбранные)
     void gotoNextKey();          // «Next»: к следующему ключу выбранного объекта
     void renameSelected();       // «Переим.»: имя объекта
-    void exportMenu();           // «Экспорт»: тот же список, что и у кнопки «Поделиться»
     void panelBones(const Rect& r);
     void panelPhysics(const Rect& r);
     void panelFx(const Rect& r);
@@ -329,7 +343,6 @@ private:
     void propF(Object& o, const std::string& label, std::function<float&(Object&)> ref, float lo, float hi, const char* fmt, float perDp);
     void transformRows(Object& o);
     void videoSection(Object& o);
-    void projectMenu();                               // меню проекта: сохранить, переименовать, в файл, из файла
     void exportProjectPack();
     bool importProjectPack(const std::string& path);
     void openProjectFilePicker();
@@ -358,6 +371,34 @@ private:
     void pickList(const std::string& title, const std::vector<std::string>& items, std::function<void(int)> cb, const std::vector<Icon>& icons = {});
     void confirm(const std::string& title, const std::string& msg, std::function<void()> yes, const std::string& yesLabel = "Да");
     void beginEdit();
+
+    // ---- шоты, библиотека поз, диапазон и очередь рендера (app_shot.cpp) ----
+    void nextShot();           // выполняется в конце кадра: миниатюра рисуется вне интерфейса
+    void makeNextShot();
+    bool nextShotPending_ = false;
+    struct PresetInfo { std::string name; bool clip = false; float seconds = 0.f; };
+    std::string posesDir() const { return plat.dataDir + "/poses"; }
+    void refreshPresets();
+    void librarySave(int objId, bool clip, int frame);
+    bool libraryApply(int objId, const std::string& name, bool mirror);
+    void libraryMenu(int objId, const std::string& name);
+    void libraryPanel();
+    void videoRangeDialog();
+    void showRangeDialog();
+    void editRangeField(bool first);
+    void drawRangeDialog(bool dimTap);
+    bool startVideoRange(int first, int last, const std::string& name);
+    void batchStart();
+    void batchNext();
+    void batchEnd(bool cancelled);
+    std::vector<PresetInfo> presets_;
+    bool presetsDirty_ = true, libMirror_ = false;
+    int rangeFirst_ = 1, rangeLast_ = 1;
+    bool rangeSec_ = false;
+    bool batchPick_ = false;            // главный экран: режим отметки проектов
+    std::set<std::string> batchSel_;
+    std::vector<std::string> batch_, batchFailed_;
+    int batchAt_ = -1, batchOk_ = 0;    // -1: очередь не идёт
 
     // ---- жесты и гизмо ----
     void viewportGestures();
@@ -556,6 +597,7 @@ private:
     bool vidTwo_ = false, vidLockPress_ = false;
     // редактор кривых
     int graphChan_ = 0, graphAxis_ = 0, gSel_ = -1, gDrag_ = 0, gDragFrame_ = -1;
+    float gGrabX_ = 0, gGrabY_ = 0;   // смещение захвата от точки касания
     float gx0_ = 1.f, gx1_ = 100.f, gy0_ = -1.f, gy1_ = 1.f;
     bool gFit_ = true;
     int ikKindUi_ = 0;                // вид IK в панели костей: 0 двухзвенный, 1 aim

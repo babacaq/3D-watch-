@@ -125,6 +125,17 @@ struct IkChain {
     std::vector<IkKey> keys;
 };
 
+// Именованный клип на дорожке персонажа (кадры включительно)
+struct GameClip { int id = 0; std::string name; int start = 1, end = 1; };
+
+// Эффективная IK-цепочка: только кости самой конечности (не корень, таз и торс).
+struct IkLimb {
+    bool ok = false;
+    int root = -1, mid = -1;   // mid < 0 - конечность из одной кости
+    int endNode = -1;          // кость, несущая конец цепочки
+    Vec3 endLocal;             // конец цепочки в пространстве endNode
+};
+
 // Физика твёрдого тела: включается с выбранного кадра, до него объект идёт по ключам.
 // Движение отдельного меша модели: ключи позиции/поворота/масштаба (TKey: t - смещение в мировых осях, r - Эйлер, s - масштаб) и упрощённая физика.
 struct MeshPhys {
@@ -237,6 +248,8 @@ struct BloodSettings {
 };
 struct ScalarKey { int frame = 1; float v = 0.f; int ease = 1; };  // ease: 0 линейно, 1 плавно, 2 ступенькой
 struct TexKey { int frame = 1; int slot = 0; };                    // slot 0 - исходная текстура, 1.. - из texSlots
+// Ключ картинки из галереи (кнопка «Текстура»): ступенчатый. mesh -1 - весь объект; пустой path - исходная текстура модели.
+struct TexPathKey { int frame = 1; int mesh = -1; std::string path; };
 
 // Окно действия физики по ключам «вкл» / «выкл»: в кадре f система работает, если f >= start и (end == 0 или f < end).
 inline bool physWindow(bool enabled, int start, int end, float f) { return enabled && f >= (float)start && (end <= 0 || f < (float)end); }
@@ -328,6 +341,32 @@ struct Object {
     std::vector<MeshMat> meshMat;      // материалы отдельных слотов
     std::string texOverride;           // картинка вместо текстур всех мешей (напрямую из галереи)
     const MeshMat* meshMatFor(int mi) const { for (const auto& m : meshMat) if (m.mesh == mi) return &m; return nullptr; }
+    std::vector<TexPathKey> texPathKeys;                     // ключи картинки по кадрам
+    std::vector<GameClip> gameClips;                         // именованные клипы (пусто - один общий блок)
+    int gameClipNext = 1;
+    const GameClip* clipAt(float f) const {
+        for (const auto& c : gameClips) if (f >= (float)c.start - 0.001f && f <= (float)c.end + 0.001f) return &c;
+        return nullptr;
+    }
+    // часть дорожки, принадлежащая клипу кадра f; false - внутри клипа у дорожки нет ключей
+    template <class K> bool keyWindow(const std::vector<K>& k, float f, size_t& lo, size_t& hi) const {
+        lo = 0; hi = k.size();
+        const GameClip* c = clipAt(f);
+        if (!c) return true;
+        size_t a = 0;
+        while (a < k.size() && k[a].frame < c->start) a++;
+        size_t b = a;
+        while (b < k.size() && k[b].frame <= c->end) b++;
+        if (a == b) return false;
+        lo = a; hi = b;
+        return true;
+    }
+    std::vector<std::pair<int, std::string>> texNowPath;     // что показывают ключи на текущем кадре (mesh, path)
+    int texPendMesh = -2, texPendFrame = 0;                  // картинка загружена при ключах, но ромбиком ещё не записана
+    std::string texPendPath;
+    bool hasTexPathKeys(int target) const { for (const auto& k : texPathKeys) if (k.mesh == target) return true; return false; }
+    std::string texTargetPath(int target) const;             // картинка цели (слот или весь объект) сейчас
+    std::string texPathFor(int mi) const { std::string p = texTargetPath(mi); return p.empty() ? texTargetPath(-1) : p; }
 
     // ---- вычисляется при evaluate() ----
     Mat4 world;
@@ -461,6 +500,15 @@ struct ProjectSettings {
     bool loop = true;  // воспроизведение по кругу (кнопка «Цикл»); выключено - останавливается на последнем кадре
 };
 
+// Копия всех ключей объекта (для перетаскивания клипа: каждый шаг считается от исходного состояния)
+struct ObjKeys {
+    bool valid = false;
+    int frameEnd = 0;
+    std::vector<TKey> keys; std::vector<BoneTrack> boneTracks; std::vector<IkChain> ik; std::vector<MeshXf> meshXf; std::vector<MatKey> matKeys;
+    std::vector<TexPathKey> texPathKeys; std::vector<TexKey> texKeys; std::vector<ClipKey> clipKeys; std::vector<ScalarKey> bloodKeys, fovKeys, lbKeys;
+    std::vector<ParentKey> parents; std::vector<VisKey> visKeys; std::vector<GameClip> gameClips;
+};
+
 class Scene {
 public:
     Scene();
@@ -588,6 +636,37 @@ public:
     // ---- IK / FK ----
     // Цепочка находится по кончику (two-bone: стопа/кисть) или по кости (aim). -1, если нет.
     int ikIndex(const Object& o, int node) const;
+    // именованные клипы (scene_clips.cpp)
+    bool isCharacter(const Object& o) const;
+    bool keySpan(const Object& o, int& s, int& e) const;
+    std::string uniqueClipName(const Object& o, const std::string& want, int skipId = -1) const;
+    void sealClip(Object& o, const GameClip& c);
+    int addGameClip(int id, int cursor, const std::string& name = std::string());   // id клипа или -1
+    int nameSingleClip(int id, const std::string& name);                            // даёт имя единственному блоку
+    bool renameGameClip(int id, int clip, const std::string& name);
+    bool moveGameClip(int id, int clip, int newStart);
+    bool retimeGameClip(int id, int clip, int ns, int ne);
+    bool removeGameClip(int id, int clip);
+    int duplicateGameClip(int id, int clip);
+    void freezeForNextShot(int frame);                 // поза кадра становится стартовой, шкала очищается (scene_shot.cpp)
+    Quat localPoseQ(const Object& o, float f, Vec3& t, Vec3& s) const { return evalLocalQ(o, f, t, s); }   // положение объекта по ключам
+    TKey meshOffsetAt(const Object& o, const MeshXf& x, float f) const;   // смещение отдельного меша на кадре
+    ObjKeys snapshotKeys(int id) const;
+    void restoreKeys(int id, const ObjKeys& k);
+    // картинка из галереи и её ключи (target: -1 весь объект, иначе номер меша)
+    void setTexture(int id, int target, const std::string& path, int frame);
+    void clearTexture(int id, int target);
+    bool toggleTexKey(int id, int target, int frame);            // true - ключ записан, false - снят
+    bool texKeyAt(const Object& o, int target, int frame) const;
+    // разбор рига (scene_bones.cpp)
+    bool isTrunkBone(const Object& o, int node) const;
+    bool boneHasVerts(const Object& o, int node) const;
+    IkLimb ikLimb(const Object& o, int node) const;
+    bool ikHasPole(const Object& o, const IkChain& c) const;
+    int boneSide(const Object& o, int node) const;                                   // 0 центр, 1 правая, 2 левая
+    bool boneSegment(const Object& o, int node, Vec3& headW, Vec3& tailW) const;     // пирамидка: голова - хвост
+    bool boneController(const Object& o, int node, std::vector<Vec3>& a, std::vector<Vec3>& b) const;   // две петли ленты
+    bool footPlate(const Object& o, const IkChain& c, const Vec3& target, Vec3 corners[4]) const;
     // Включить IK на кости: поза не прыгает (цель и полюс берутся из текущего FK). kind: 0 двухзвенный, 1 aim.
     bool ikEnable(int id, int node, int kind);
     // Выключить IK: текущие повороты костей цепочки записываются в FK-ключи на кадре frame, поза остаётся прежней.
@@ -657,6 +736,7 @@ public:
     std::string saveProject() const;                                      // + список моделей
     bool loadProject(const std::string& text, std::string* err = nullptr);
     void pushUndo();
+    void dropUndo() { if (!undo_.empty()) undo_.pop_back(); }   // действие не удалось: лишний шаг отмены не нужен
     bool undo();
     bool redo();
     bool canUndo() const { return !undo_.empty(); }

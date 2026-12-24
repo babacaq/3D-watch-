@@ -290,7 +290,7 @@ void App::exportMenu() {
              {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
              [this](int i) {
                  if (i == 0) startStillExport();
-                 else if (i == 1) startVideoExport();
+                 else if (i == 1) videoRangeDialog();
                  else if (i == 2) skeletalExportMenu();
                  else tab_ = Tab::Render;
              },
@@ -305,15 +305,41 @@ bool App::boneScreenPos(const Object& o, int node, float& sx, float& sy) const {
 bool App::boneAtScreen(float x, float y, int& node) const {
     const Object* o = scene.find(scene.selected);
     if (!o || o->type != ObjType::Model || !o->anim) return false;
+    const bool ctl = settings.boneStyle == 1;
     float best = ui.dp(30);
     node = -1;
     for (int n : scene.boneNodes(*o)) {
+        if (ctl && n != selBone_ && scene.isTrunkBone(*o, n) && !scene.boneHasVerts(*o, n)) continue;   // технический узел не рисуется
         float sx, sy;
         if (!boneScreenPos(*o, n, sx, sy)) continue;
         float d = std::hypot(sx - x, sy - y);
         if (d < best) { best = d; node = n; }
     }
+    if (ctl) {   // ленты-контроллеры: касание контура тоже выбирает кость
+        float bestR = best < ui.dp(16) ? best : ui.dp(16);
+        std::vector<Vec3> la, lb;
+        for (int n : scene.boneNodes(*o)) {
+            if (!scene.boneController(*o, n, la, lb)) continue;
+            for (const std::vector<Vec3>* loop : {&la, &lb})
+                for (size_t i = 0; i < loop->size(); i++) {
+                    float ax, ay, bx, by;
+                    if (!project((*loop)[i], ax, ay) || !project((*loop)[(i + 1) % loop->size()], bx, by)) continue;
+                    const float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+                    const float t = l2 > 1e-6f ? std::max(0.f, std::min(1.f, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0.f;
+                    const float d = std::hypot(ax + dx * t - x, ay + dy * t - y);
+                    if (d < bestR) { bestR = d; node = n; }
+                }
+        }
+    }
     return node >= 0;
+}
+
+Col App::controllerColor(const Object& o, int node) const {
+    if (node == selBone_) return Col(1.f, 0.596f, 0.f, 1.f);                    // #FF9800
+    const int side = scene.boneSide(o, node);
+    if (side == 1) return Col(0.878f, 0.235f, 0.235f, 1.f);                     // правая #E03C3C
+    if (side == 2) return Col(0.176f, 0.478f, 0.898f, 1.f);                     // левая #2D7AE5
+    return Col(0.910f, 0.910f, 0.910f, 1.f);                                    // центр #E8E8E8
 }
 
 void App::drawBoneOverlay() {
@@ -359,12 +385,12 @@ void App::drawBoneOverlay() {
             }
         }
     } else if (style == 0) {
-        // пирамидки (октаэдр): ромб от родителя к кости, половинки разной яркости дают объём
+        // пирамидки (октаэдр): от сустава кости к дочерней кости, внутри своей части тела; половинки разной яркости дают объём
         for (int n : bones) {
-            int p = parentBone(n);
-            if (p < 0) continue;
+            Vec3 hw, tw;
+            if (!scene.boneSegment(*o, n, hw, tw)) continue;   // корень и технические узлы без вершин пирамидок не имеют
             float sx, sy, px, py;
-            if (!boneScreenPos(*o, n, sx, sy) || !boneScreenPos(*o, p, px, py)) continue;
+            if (!project(tw, sx, sy) || !project(hw, px, py)) continue;
             float dx = sx - px, dy = sy - py, len = std::hypot(dx, dy);
             if (len < 3.f * S) continue;
             float nx = -dy / len, ny = dx / len;
@@ -381,47 +407,43 @@ void App::drawBoneOverlay() {
             g.line(mx + nx * w, my + ny * w, mx - nx * w, my - ny * w, lw * 0.8f, ln);
         }
     } else if (style == 1) {
-        // рамки (Custom Shapes): полупрозрачные 3D-коробки по размеру руки/ноги/торса/головы
-        auto lower = [](std::string s) { for (char& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; };
-        auto has = [](const std::string& s, const char* k) { return s.find(k) != std::string::npos; };
-        auto kOf = [&](int n) {
-            std::string nm = lower(m.nodes[n].name);
-            if (has(nm, "head") || has(nm, "neck") || has(nm, "\xD0\xB3\xD0\xBE\xD0\xBB\xD0\xBE\xD0\xB2") || has(nm, "\xD1\x88\xD0\xB5\xD1\x8F")) return 0.5f;
-            if (has(nm, "spine") || has(nm, "hip") || has(nm, "pelvis") || has(nm, "chest") || has(nm, "torso") || has(nm, "root") || has(nm, "\xD1\x82\xD0\xBE\xD1\x80\xD1\x81") || has(nm, "\xD1\x81\xD0\xBF\xD0\xB8\xD0\xBD") || has(nm, "\xD1\x82\xD0\xB0\xD0\xB7")) return 0.42f;
-            if (has(nm, "leg") || has(nm, "thigh") || has(nm, "calf") || has(nm, "shin") || has(nm, "foot") || has(nm, "knee") || has(nm, "toe") || has(nm, "\xD0\xBD\xD0\xBE\xD0\xB3") || has(nm, "\xD1\x81\xD1\x82\xD0\xBE\xD0\xBF") || has(nm, "\xD0\xB1\xD0\xB5\xD0\xB4\xD1\x80")) return 0.2f;
-            if (has(nm, "arm") || has(nm, "hand") || has(nm, "elbow") || has(nm, "shoulder") || has(nm, "finger") || has(nm, "\xD1\x80\xD1\x83\xD0\xBA") || has(nm, "\xD0\xBA\xD0\xB8\xD1\x81\xD1\x82") || has(nm, "\xD0\xBF\xD0\xBB\xD0\xB5\xD1\x87") || has(nm, "\xD0\xBB\xD0\xBE\xD0\xBA")) return 0.17f;
-            return 0.15f;
-        };
-        std::vector<char> hasChild(m.nodes.size(), 0);
-        for (int n : bones) { int p = parentBone(n); if (p >= 0) hasChild[(size_t)p] = 1; }
-        for (int n : bones) {
-            int p = parentBone(n);
-            Vec3 P, C;
-            float k;
-            if (p >= 0) { P = wpos(p); C = wpos(n); k = kOf(n); }
-            else if (!hasChild[(size_t)n]) continue;
-            else continue;   // корень без родителя рисуется коробками его детей
-            float len = length(C - P);
-            if (len < 1e-5f) continue;
-            Vec3 dir = (C - P) * (1.f / len);
-            Vec3 ref = std::fabs(dir.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
-            Vec3 u = normalize(cross(dir, ref)), v = cross(dir, u);
-            float hs = std::max(0.004f, len * k);
-            Vec3 cp[8];
-            for (int i = 0; i < 8; i++) cp[i] = ((i & 4) ? C : P) + u * ((i & 1) ? hs : -hs) + v * ((i & 2) ? hs : -hs);
-            float sxy[8][2];
-            bool ok = true;
-            for (int i = 0; i < 8; i++) if (!project(cp[i], sxy[i][0], sxy[i][1])) ok = false;
-            if (!ok) continue;
-            bool selB = n == selBone_;
-            Col col = selB ? boxSel : boxLine;
-            static const int faces[6][4] = {{0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
-            for (auto& f : faces) {
-                g.tri(sxy[f[0]][0], sxy[f[0]][1], sxy[f[1]][0], sxy[f[1]][1], sxy[f[2]][0], sxy[f[2]][1], col.alpha(selB ? 0.2f : 0.1f));
-                g.tri(sxy[f[0]][0], sxy[f[0]][1], sxy[f[2]][0], sxy[f[2]][1], sxy[f[3]][0], sxy[f[3]][1], col.alpha(selB ? 0.2f : 0.1f));
+        // контроллеры: горизонтальные ленты вокруг конечностей и торса, нимб над головой, плашки под стопами
+        std::vector<Vec3> la, lb;
+        for (int pass = 0; pass < 2; pass++)   // выбранная рисуется поверх остальных
+            for (int n : bones) {
+                if ((n == selBone_) != (pass == 1) || !scene.boneController(*o, n, la, lb)) continue;
+                const Col col = controllerColor(*o, n);
+                const bool selB = n == selBone_;
+                const size_t cnt = la.size();
+                std::vector<float> ax(cnt), ay(cnt), bx(cnt), by(cnt);
+                bool ok = true;
+                for (size_t i = 0; i < cnt; i++) ok = ok && project(la[i], ax[i], ay[i]) && project(lb[i], bx[i], by[i]);
+                if (!ok) continue;
+                for (size_t i = 0; i < cnt; i++) {
+                    const size_t j = (i + 1) % cnt;
+                    g.tri(ax[i], ay[i], ax[j], ay[j], bx[j], by[j], col.alpha(selB ? 0.55f : 0.34f));
+                    g.tri(ax[i], ay[i], bx[j], by[j], bx[i], by[i], col.alpha(selB ? 0.55f : 0.34f));
+                }
+                const float lw = (selB ? 2.2f : 1.4f) * S;
+                for (size_t i = 0; i < cnt; i++) {
+                    const size_t j = (i + 1) % cnt;
+                    g.line(ax[i], ay[i], ax[j], ay[j], lw, col.alpha(0.97f));
+                    g.line(bx[i], by[i], bx[j], by[j], lw, col.alpha(0.97f));
+                }
             }
-            static const int ed[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-            for (auto& e : ed) g.line(sxy[e[0]][0], sxy[e[0]][1], sxy[e[1]][0], sxy[e[1]][1], (selB ? 2.f : 1.4f) * S, col.alpha(0.95f));
+        for (const IkChain& c : o->ik) {   // IK стопы: плоская прямоугольная пластина на уровне подошвы
+            if (!c.enabled || c.kind != 0) continue;
+            Vec3 T, P, q[4];
+            scene.ikTargetsAt(c, (float)cf, T, P);
+            if (!scene.footPlate(*o, c, T, q)) continue;
+            const Col col = c.tip == selBone_ ? Col(1.f, 0.596f, 0.f, 1.f) : controllerColor(*o, c.tip);
+            float x[4], y[4];
+            bool ok = true;
+            for (int i = 0; i < 4; i++) ok = ok && project(q[i], x[i], y[i]);
+            if (!ok) continue;
+            g.tri(x[0], y[0], x[1], y[1], x[2], y[2], col.alpha(0.3f));
+            g.tri(x[0], y[0], x[2], y[2], x[3], y[3], col.alpha(0.3f));
+            for (int i = 0; i < 4; i++) g.line(x[i], y[i], x[(i + 1) % 4], y[(i + 1) % 4], 2.f * S, col.alpha(0.97f));
         }
     }
     for (int n : bones) {
@@ -429,6 +451,7 @@ void App::drawBoneOverlay() {
         float sx, sy;
         if (!boneScreenPos(*o, n, sx, sy)) continue;
         bool sel = n == selBone_;
+        if (style == 1 && !sel && scene.isTrunkBone(*o, n) && !scene.boneHasVerts(*o, n)) continue;   // у корня/нулевых узлов контроллеров нет
         bool keyed = scene.boneHasKey(*o, n, cf);
         bool any = false;
         for (auto& tr : o->boneTracks) if (tr.node == n && !tr.keys.empty()) any = true;
@@ -474,10 +497,10 @@ void App::drawIkHandles(const Object& o) {
             g.line(tx - 16 * S, ty, tx + 16 * S, ty, 1.4f * S, col.alpha(0.9f));
             g.line(tx, ty - 16 * S, tx, ty + 16 * S, 1.4f * S, col.alpha(0.9f));
         }
-        if (c.kind == 0) {
+        if (scene.ikHasPole(o, c)) {
             float px, py, bx, by;
             if (project(P, px, py)) {
-                int mid = c.mid;
+                int mid = scene.ikLimb(o, c.tip).mid;
                 if (boneScreenPos(o, mid, bx, by)) {
                     float dx = px - bx, dy = py - by, len = std::max(1.f, std::hypot(dx, dy));
                     for (float d = 0; d < len; d += 12 * S) g.line(bx + dx / len * d, by + dy / len * d, bx + dx / len * std::min(len, d + 6 * S), by + dy / len * std::min(len, d + 6 * S), 1.3f * S, Col(0.85f, 0.4f, 0.95f, 0.8f));
@@ -503,7 +526,7 @@ bool App::ikHandleAt(float x, float y, int& chain, int& which) const {
         scene.ikTargetsAt(c, (float)cf, T, P);
         float sx, sy;
         if (project(T, sx, sy)) { float d = std::hypot(sx - x, sy - y); if (d < best) { best = d; chain = (int)i; which = 1; hit = true; } }
-        if (c.kind == 0 && project(P, sx, sy)) { float d = std::hypot(sx - x, sy - y); if (d < best) { best = d; chain = (int)i; which = 2; hit = true; } }
+        if (scene.ikHasPole(*o, c) && project(P, sx, sy)) { float d = std::hypot(sx - x, sy - y); if (d < best) { best = d; chain = (int)i; which = 2; hit = true; } }
     }
     return hit;
 }
@@ -1021,6 +1044,11 @@ void App::drawTimeline() {
         for (auto& k : sel->texKeys) xr.fr.push_back(k.frame);
         rows.push_back(xr);
     }
+    if (sel && sel->type == ObjType::Model && !sel->texPathKeys.empty()) {
+        TLRow xr; xr.kind = 12; xr.name = "Картинка";
+        for (auto& k : sel->texPathKeys) xr.fr.push_back(k.frame);
+        rows.push_back(xr);
+    }
     if (scene.render.todOn && !scene.render.todKeys.empty()) {
         TLRow tr; tr.kind = 5; tr.name = "Время суток";
         for (auto& k : scene.render.todKeys) tr.fr.push_back(k.frame);
@@ -1135,7 +1163,7 @@ void App::drawTimeline() {
                 float xa = fxp((float)s[q]), xb = fxp((float)s[q + 1]);
                 g.rect(Rect(xa, cy - 2 * S, std::max(0.f, xb - xa), 4 * S), (r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : theme::keyCol).alpha(r.dim ? 0.1f : 0.22f), 2 * S);
             }
-            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : (r.kind == 5 ? Col(0.55f, 0.75f, 1.f, 1.f) : (r.kind == 6 ? Col(0.5f, 0.9f, 0.7f, 1.f) : (r.kind == 7 ? Col(0.95f, 0.25f, 0.25f, 1.f) : (r.kind == 8 ? Col(0.95f, 0.7f, 0.3f, 1.f) : theme::keyCol)))));
+            Col base = r.kind == 2 ? Col(0.3f, 0.9f, 1.f, 1.f) : (r.kind == 1 ? Col(0.55f, 0.6f, 0.7f, 0.9f) : (r.kind == 5 ? Col(0.55f, 0.75f, 1.f, 1.f) : (r.kind == 6 ? Col(0.5f, 0.9f, 0.7f, 1.f) : (r.kind == 7 ? Col(0.95f, 0.25f, 0.25f, 1.f) : (r.kind == 8 || r.kind == 12 ? Col(0.95f, 0.7f, 0.3f, 1.f) : theme::keyCol)))));
             if (r.dim) base = base.alpha(0.45f);
             for (int f : r.fr) {
                 float xx = fxp((float)f);
@@ -1585,7 +1613,7 @@ void App::drawPanel() {
         for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_ && (int)i == sub_) act = (int)i;
         if (act < 0) for (size_t i = 0; i < cat.subs.size(); i++) if (cat.subs[i].tab == tab_) { act = (int)i; break; }
         if (ui.iconBtn(Rect(rPanel_.r() - 88 * S, rPanel_.y + 2 * S, 40 * S, 40 * S), Icon::Search, false, nullptr, false)) { openSearch(); return; }
-        Rect strip(rPanel_.x, rPanel_.y + 3 * S, rPanel_.w - 92 * S, hh - 6 * S);
+        Rect strip(rPanel_.x, rPanel_.y + 3 * S, rPanel_.w - 94 * S, hh - 6 * S);   // до лупы остаётся 6px
         float x = 0, gap = 6 * S;
         std::vector<float> wd;
         float total = 8 * S;
@@ -2268,6 +2296,27 @@ void App::panelAnim(const Rect& r) {
     }
     Object* o = scene.find(scene.selected);
     int cf = curFrame();
+    if (o && scene.isCharacter(*o)) {   // именованные клипы: каждый уйдёт в GLB отдельной анимацией
+        sectionLabel("Игровые клипы (Godot)");
+        for (const auto& c : o->gameClips) {
+            Rect rr = row(40);
+            const bool on = cf >= c.start && cf <= c.end;
+            if (ui.record) ui.rects["clip:row" + std::to_string(c.id)] = rr;
+            if (ui.listRow(rr, on)) {
+                if (on) gameClipMenu(o->id, c.id);
+                else { clipPick_ = c.id; clipSel_ = o->id; playing_ = false; gotoFrame(c.start); }
+            }
+            char d[48];
+            std::snprintf(d, sizeof d, "%.1f с  |  %d-%d", (double)(c.end - c.start) / std::max(1, scene.proj.fps), c.start, c.end);
+            ui.g.text(ui.g.fit(c.name, 14 * S, rr.w - 140 * S), rr.x + 12 * S, rr.cy() + 5 * S, 14 * S, theme::text);
+            ui.g.textIn(Rect(rr.r() - 130 * S, rr.y, 120 * S, rr.h), d, 12 * S, theme::textDim, 2);
+        }
+        Rect nr = row(40);
+        if (ui.record) ui.rects["clip:new"] = nr;
+        if (ui.button(nr, "Новый клип анимации", 1, 14)) newGameClip(o->id);
+    }
+    libraryPanel();
+    o = scene.find(scene.selected);
     if (o && o->type == ObjType::Model && o->model >= 0 && o->model < (int)scene.models.size() && scene.models[o->model].model) {
         const Model& m = *scene.models[o->model].model;
         sectionLabel("Анимация модели «" + o->name + "»");
@@ -2795,7 +2844,7 @@ void App::drawKeypad(const Rect& card) {
                 std::string v = modal_.buf;
                 modal_ = Modal();
                 if (cb) cb(v);
-            } else if (k == "Отмена") modal_ = Modal();
+            } else if (k == "Отмена") { auto back = modal_.onCancel; modal_ = Modal(); if (back) back(); }
             else if (k == "←") { popUtf8(modal_.buf); modal_.first = false; }
             else if (k == "С") { modal_.buf.clear(); modal_.first = false; }
             else if (k == "−") {
@@ -2959,13 +3008,14 @@ void App::drawModal() {
         if (dimTap) modal_ = Modal();
         return;
     }
+    if (modal_.kind == Modal::VideoRange) { drawRangeDialog(dimTap); return; }
     if (modal_.kind == Modal::Keypad) {
         Rect card((W_ - cw) * 0.5f, H_ * 0.5f - 190 * S, cw, 352 * S);
         g.rect(card, theme::panel, 16 * S);
         g.stroke(card, theme::line, 16 * S, 1.5f * S);
         ui.zone(card);
         drawKeypad(card);
-        if (dimTap && closable) modal_ = Modal();
+        if (dimTap && closable) { auto back = modal_.onCancel; modal_ = Modal(); if (back) back(); }
         return;
     }
     if (compactList) {
@@ -2973,7 +3023,7 @@ void App::drawModal() {
         float rowH = 44 * S, gap = 2 * S;
         float w2 = std::min(W_ - 24 * S, 340.f * S);
         float baseY = home_ ? H_ - 24 * S : rTab_.y - 8 * S;
-        float ch = std::min(std::min(H_ * 0.5f, baseY - 12 * S), 34 * S + n * (rowH + gap) + 10 * S);
+        float ch = std::min(std::min(H_ * (land_ ? 0.82f : 0.5f), baseY - 12 * S), 34 * S + n * (rowH + gap) + 10 * S);   // в альбомной половины экрана не хватало на 5 пунктов
         Rect card((W_ - w2) * 0.5f, baseY - ch, w2, ch);
         g.rect(card, theme::popup.alpha(0.96f), 18 * S);
         g.stroke(card, theme::line, 18 * S, 1.f * S);
@@ -3133,14 +3183,18 @@ void App::drawModal() {
         g.rect(card, theme::panel, 16 * S);
         g.stroke(card, theme::accent, 16 * S, 1.5f * S);
         ui.zone(card);
-        ui.label(Rect(card.x + 16 * S, card.y + 12 * S, card.w - 32 * S, 36 * S), modal_.title, 17, theme::text, 0);
-        std::string m = modal_.msg;
+        std::string m = modal_.msg, head = modal_.title;
         float frac = 0.f;
         if (exp_.kind == Export::Video) {
             int total = exp_.last - exp_.first + 1;
             frac = total > 0 ? clampf((float)exp_.index / total, 0.f, 1.f) : 0.f;
             m = "Кадр " + std::to_string(std::min(exp_.index + 1, total)) + " из " + std::to_string(total);
+            if (batchAt_ >= 0 && batchAt_ < (int)batch_.size()) {
+                head = "Шот " + std::to_string(batchAt_ + 1) + " из " + std::to_string(batch_.size()) + ": " + std::to_string((int)(frac * 100.f)) + "%";
+                m = batch_[(size_t)batchAt_] + "  |  " + m;
+            }
         } else frac = jobPurpose_ >= 0 ? jobFrac_ : 0.5f;
+        ui.label(Rect(card.x + 16 * S, card.y + 12 * S, card.w - 32 * S, 36 * S), head, 17, theme::text, 0);
         ui.label(Rect(card.x + 16 * S, card.y + 54 * S, card.w - 32 * S, 24 * S), m, 13, theme::textDim, 0);
         Rect bar(card.x + 16 * S, card.y + 88 * S, card.w - 32 * S, 12 * S);
         g.rect(bar, theme::widget, 6 * S);
@@ -3148,7 +3202,11 @@ void App::drawModal() {
         if (exp_.kind == Export::Video) {
             if (ui.button(Rect(card.x + 16 * S, card.b() - 56 * S, card.w - 32 * S, 44 * S), "Отмена", 2, 14)) {
                 if (plat.videoCancel) plat.videoCancel();
+                const bool queue = batchAt_ >= 0;
+                const int done = batchAt_;
+                batchAt_ = -1;   // отмена останавливает всю очередь
                 finishExport(false, "Экспорт отменён");
+                if (queue) { batchAt_ = done; batchEnd(true); }
             }
         }
     }
@@ -3296,13 +3354,10 @@ void App::pollVideoJobs(double now) {
                     texDirect_ = false;
                     if (Object* o = scene.find(jobTarget_)) {
                         beginEdit();
-                        if (texTargetMesh_ >= 0) {
-                            MeshMat* mm = nullptr;
-                            for (auto& q : o->meshMat) if (q.mesh == texTargetMesh_) mm = &q;
-                            if (!mm) { o->meshMat.push_back(MeshMat()); mm = &o->meshMat.back(); mm->mesh = texTargetMesh_; }
-                            mm->texPath = f[2];
-                        } else o->texOverride = f[2];
-                        toast("Текстура заменена: " + f[3]);
+                        const bool keyed = o->hasTexPathKeys(texTargetMesh_ >= 0 ? texTargetMesh_ : -1);
+                        scene.setTexture(o->id, texTargetMesh_ >= 0 ? texTargetMesh_ : -1, f[2], curFrame());
+                        if (keyed) toast("Картинка загружена. Нажмите ромбик, чтобы записать её на кадр " + std::to_string(curFrame()));
+                        else toast("Текстура заменена: " + f[3]);
                     }
                 } else
                 if (Object* o = scene.find(jobTarget_)) {
@@ -3606,28 +3661,17 @@ void App::materialSection(Object& o) {
         pair("Подсыхание", &BloodSettings::dry, 0.f, 1.f, "%.2f", "Блеск", &BloodSettings::gloss, 0.f, 1.f, "%.2f");
     }
 
-    sectionLabel("Смена текстуры по ключам");
-    {
-        Rect tr = row(40);
-        if (ui.button(tr, "Какая текстура: " + (o.swapTex < 0 ? std::string("не выбрана") : tname(o.swapTex)), 0, 12.5f)) {
-            openMaterialPicker(o, "Какая текстура меняется", false, true, [this, id](int tex) {
-                if (Object* ob = scene.find(id)) { beginEdit(); ob->swapTex = tex; }
-            });
-        }
-        Rect ad = row(40);
-        if (ui.button(ad, "Добавить картинку (PNG/JPG)…", 1, 12.5f)) {
-            if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
-            else { jobPurpose_ = 4; jobTarget_ = id; plat.pickMedia(4); }
-        }
-        if (o.swapTex < 0 && !o.texSlots.empty()) { Rect w = row(30); ui.label(w, "Выберите, какая текстура меняется.", 11, theme::textDim, 0); }
+    if (!o.texSlots.empty()) {   // только старые проекты с добавленными картинками: новые ключи ставит ромбик у кнопки «Текстура»
+        sectionLabel("Смена текстуры по ключам");
         int curSlot = o.texNow;
         auto slotBtn = [&](int slot, const std::string& label) {
             Rect r = row(38);
             bool onKey = false;
             for (auto& k : o.texKeys) if (k.frame == cf && k.slot == slot) onKey = true;
             if (ui.button(r, std::string(curSlot == slot ? "● " : "○ ") + label + (onKey ? "  (ключ здесь)" : "  → ключ на кадр " + std::to_string(cf)), curSlot == slot ? 1 : 0, 12.f)) {
-                if (o.swapTex < 0) { toast("Сначала выберите, какая текстура меняется"); return; }
                 beginEdit();
+                if (o.swapTex < 0 && o.model >= 0 && o.model < (int)scene.models.size() && scene.models[(size_t)o.model].model)
+                    for (const MeshData& md : scene.models[(size_t)o.model].model->meshes) if (md.texture >= 0) { o.swapTex = md.texture; break; }
                 o.texKeys.erase(std::remove_if(o.texKeys.begin(), o.texKeys.end(), [cf](const TexKey& k) { return k.frame == cf; }), o.texKeys.end());
                 TexKey k; k.frame = cf; k.slot = slot;
                 o.texKeys.push_back(k);

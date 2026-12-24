@@ -1,6 +1,7 @@
 // Данные модели: узлы, меши, скины, анимационные клипы.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -116,6 +117,7 @@ struct Model {
     std::vector<Texture> textures;
     Vec3 bmin{0, 0, 0}, bmax{0, 1, 0};
     bool uploaded = false;
+    mutable std::shared_ptr<void> rigCache;   // разбор рига (scene_bones.cpp), строится по запросу
 
     void finalize();  // порядок обхода + границы в bind-позе
     void upload();

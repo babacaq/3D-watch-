@@ -49,8 +49,8 @@ void App::drawObjectPill() {
         std::string nm = sel ? sel->name : (scene.objects.empty() ? "Сцена пуста" : "Объект не выбран");
         if (sel && sel->type == ObjType::Model && sel->model >= 0 && sel->model < (int)scene.models.size() && scene.models[sel->model].model) {   // выбрана часть тела: её имя в пилюле
             const Model& pm = *scene.models[sel->model].model;
-            if (selBone_ >= 0 && selBone_ < (int)pm.nodes.size()) nm = sel->name + " › " + (pm.nodes[(size_t)selBone_].name.empty() ? "кость " + std::to_string(selBone_) : pm.nodes[(size_t)selBone_].name);
-            else if (selMesh_ >= 0 && selMesh_ < (int)pm.meshes.size()) nm = sel->name + " › " + meshLabelOf(*sel, selMesh_);
+            if (selBone_ >= 0 && selBone_ < (int)pm.nodes.size()) nm = sel->name + " > " + (pm.nodes[(size_t)selBone_].name.empty() ? "кость " + std::to_string(selBone_) : pm.nodes[(size_t)selBone_].name);
+            else if (selMesh_ >= 0 && selMesh_ < (int)pm.meshes.size()) nm = sel->name + " > " + meshLabelOf(*sel, selMesh_);
         }
         float tx = body.x + 12 * S;
         if (sel) { g.icon(typeIcon(*sel), Rect(body.x + 8 * S, body.cy() - 11 * S, 22 * S, 22 * S), theme::text); tx = body.x + 38 * S; }
@@ -365,7 +365,7 @@ void remapObject(Object& o, const std::vector<TKey>& keys0, const std::vector<Bo
         if (bone < 0 || o.boneTracks[i].node == bone) remapKeys(o.boneTracks[i].keys, tr0[i].keys, m);
 }
 
-void moveKeyFrame(Object& o, int from, int to, int bone = -1, int mesh = -1) {
+void moveKeyFrameImpl(Object& o, int from, int to, int bone = -1, int mesh = -1) {
     if (from == to) return;
     auto mv = [&](auto& v) {
         bool has = false;
@@ -387,6 +387,9 @@ void moveKeyFrame(Object& o, int from, int to, int bone = -1, int mesh = -1) {
     return b;
 }
 }  // namespace
+
+std::vector<int> tlKeyFrames(const Object& o, int bone, int mesh) { return keyFrames(o, bone, mesh); }
+void tlMoveKeyFrame(Object& o, int from, int to, int bone, int mesh) { moveKeyFrameImpl(o, from, to, bone, mesh); }
 
 // Палец ведёт курсор к краю шкалы: она листается сама; у правого края конец проекта отодвигается (предел - 20000 кадров).
 void App::tlScrubEdge(float x, float inL, float inW) {
@@ -475,6 +478,10 @@ void App::drawMiniTimeline() {
     float areaX = card.x + pad + labW + 4 * S, areaR = card.r() - pad;
     const float handleW = 20 * S;                       // белые ручки обрезки выступают за края клипа
     float inL = areaX + handleW + 6 * S, inW = std::max(1.f, areaR - areaX - 2 * (handleW + 6 * S));
+    {   // именованные клипы: справа остаётся место под «+»
+        const Object* so = fxLane_ ? nullptr : scene.find(scene.selected);
+        if (so && so->type != ObjType::Effect && !so->gameClips.empty()) inW = std::max(1.f, inW - 30 * S);
+    }
     const float maxZoom = std::max(1.f, span / 8.f);
     tlZoom_ = clampf(tlZoom_, 1.f, maxZoom);
     {
@@ -597,6 +604,7 @@ void App::drawMiniTimeline() {
     if (fxLane_) fxLaneDraw(FxLaneGeo{areaX, areaR, trackY, trackH, inL, inW, vis0, pxPer, handleW, a, b, cf, ignore});
 
     // ---- блок анимации ----
+    const bool clipsMode = !fxLane_ && sel && sel->type != ObjType::Effect && !sel->gameClips.empty();
     int ks = 0, ke = 0;
     const int kb = boneMode ? selBone_ : -1;   // выбрана одна кость: только её ключи
     const int km = meshMode ? selMesh_ : -1;   // выбран один меш: только его ключи
@@ -605,9 +613,12 @@ void App::drawMiniTimeline() {
     bool has = sel && clipSpan(*sel, ks, ke, -1);
     float by0 = trackY + 6 * S, bh = trackH - 12 * S;
     bool selected = sel && clipSel_ == sel->id;
-    if (sel && has) {
+    if (clipsMode) {
+        clipsLaneDraw(FxLaneGeo{areaX, areaR, trackY, trackH, inL, inW, vis0, pxPer, handleW, a, b, cf, ignore}, *sel, kb, km);
+    } else if (sel && has) {
         bool fxObj = sel->type == ObjType::Effect;
         float x0 = fx((float)ks), x1 = fx((float)ke);
+        if (tlZoom_ <= 1.001f) x0 = std::max(x0, areaX + handleW + 2 * S);   // клип у 0с не подпирает левую колонку
         float minW = 12 * S;
         if (x1 - x0 < minW) x1 = x0 + minW;
         Rect blk(x0, by0, x1 - x0, bh);
@@ -629,6 +640,13 @@ void App::drawMiniTimeline() {
         const bool moving = clipDrag_.state == 1 && clipDrag_.objId == sel->id;
         if (moving) g.stroke(blk.inset(-1.5f * S, -1.5f * S), Col::hex(0xE87D0D), 7 * S, 3.f * S);
         else g.stroke(blk, Col(1, 1, 1, 1), 6 * S, 1.5f * S);
+        if (scene.isCharacter(*sel)) {   // имя и длительность единственного клипа персонажа
+            char nb[48];
+            std::snprintf(nb, sizeof nb, "Clip_1 %.1fс", (double)(ke - ks) / fps);
+            g.pushClip(blk.inset(3 * S, 0));
+            g.text(nb, blk.x + 5 * S, blk.y + 13 * S, 11.f * S, Col(1, 1, 1, 0.9f));
+            g.popClip();
+        }
         // ключи: полупрозрачные ромбы внутри клипа
         auto diamond = [&](float cx, float cy, float h, const Col& c) {
             g.tri(cx, cy - h, cx + h, cy, cx, cy + h, c);
@@ -660,7 +678,11 @@ void App::drawMiniTimeline() {
             if (left) { g.line(cx + d * 0.5f, cy - d, cx - d * 0.5f, cy, 2.f * S, dk); g.line(cx - d * 0.5f, cy, cx + d * 0.5f, cy + d, 2.f * S, dk); }
             else { g.line(cx - d * 0.5f, cy - d, cx + d * 0.5f, cy, 2.f * S, dk); g.line(cx + d * 0.5f, cy, cx - d * 0.5f, cy + d, 2.f * S, dk); }
         };
-        ear(earL, true); ear(earR, false);
+        {   // ручки рисуются только в пределах дорожки и не наезжают на имя объекта в левой колонке
+            g.pushClip(Rect(areaX, trackY, areaR - areaX, trackH));
+            ear(earL, true); ear(earR, false);
+            g.popClip();
+        }
         // при переносе всего клипа над ним показывается время начала
         if (moving) {
             char tb[32];
@@ -674,6 +696,8 @@ void App::drawMiniTimeline() {
         }
         earL = Rect(earL.x - 6 * S, earL.y, earL.w + 6 * S, earL.h);   // зона касания шире рисунка
         earR = Rect(earR.x, earR.y, earR.w + 6 * S, earR.h);
+        earL = earL.intersect(Rect(areaX, trackY, areaR - areaX, trackH));
+        earR = earR.intersect(Rect(areaX, trackY, areaR - areaX, trackH));
         if (ui.record) { ui.rects.emplace("tl:block", blk); ui.rects.emplace("tl:earL", earL); ui.rects.emplace("tl:earR", earR); }
         // «+» сразу после блока: продолжить анимацию на секунду
         float ps = std::min(bh, 40 * S);
@@ -763,7 +787,7 @@ void App::drawMiniTimeline() {
             int len0 = std::max(1, cd.b0 - cd.a0);
             if (cd.state == 4) {   // перенос одного ключа
                 int to = frameAt(ui.px());
-                if (to != cd.fe0) { moveKeyFrame(*sel, cd.fe0, to, kb, km); cd.fe0 = to; scene.evaluate(frameF_); }
+                if (to != cd.fe0) { moveKeyFrameImpl(*sel, cd.fe0, to, kb, km); cd.fe0 = to; scene.evaluate(frameF_); }
             } else if (sel->type == ObjType::Effect) {
                 int ns = sel->fxStart, ne = sel->fxEnd;
                 if (cd.state == 1) {
@@ -800,10 +824,14 @@ void App::drawMiniTimeline() {
             }
         }
         // касания (без перетаскивания)
-        if (!ignore && ui.tapOn(zM, blk)) { clipSel_ = clipSel_ == sel->id ? -1 : sel->id; }
+        if (!ignore && ui.tapOn(zM, blk)) {
+            if (clipSel_ == sel->id && scene.isCharacter(*sel)) gameClipMenu(sel->id, -1);   // повторное касание: имя и новые клипы
+            else clipSel_ = clipSel_ == sel->id ? -1 : sel->id;
+        }
         if (!ignore && zP && ui.tapOn(zP, plusR)) {
             beginEdit();
             if (fxObj) { sel->fxEnd += fps; scene.resetEffects(); scene.simulateTo(curFrame()); }
+            else if (scene.isCharacter(*sel)) { editStarted_ = false; newGameClip(sel->id); }   // у персонажа «+» - новый клип
             else {
                 int nf = std::min(b, ke + fps);
                 if (nf <= ke) toast("Это конец проекта: продлите диапазон кадров в «Рендер»");

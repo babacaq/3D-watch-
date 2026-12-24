@@ -208,7 +208,9 @@ void App::drawHome() {
         if (ui.iconBtn(gear.inset(4 * S), Icon::Gear, false, nullptr, true)) openSettings();
     }
 
-    Rect list(0, topPad + 64 * S, (float)W_, H_ - (topPad + 64 * S) - navH);
+    const bool pickBar = batchPick_ && homeTab_ <= 1;   // панель очереди рендера над нижней навигацией
+    const float barH = pickBar ? 64 * S : 0.f;
+    Rect list(0, topPad + 64 * S, (float)W_, H_ - (topPad + 64 * S) - navH - barH);
     ui.zone(list);
     float y = list.y - scrollHome_.off;
     const float top = y;
@@ -243,6 +245,11 @@ void App::drawHome() {
         ui.listRow(ob, false, &oTap);
         drawSearchIcon(g, sb, homeQuery_.empty() ? theme::text : theme::accent2, S);
         drawSortIcon(g, ob, theme::text, S);
+        if (!homeList_.empty()) {   // отметить несколько проектов и отрендерить очередью
+            Rect pk(sb.x - 98 * S, y + 1 * S, 92 * S, 38 * S);
+            if (ui.record) ui.rects["home:pick"] = pk;
+            if (ui.button(pk, batchPick_ ? "Готово" : "Выбрать", batchPick_ ? 1 : 0, 13)) { batchPick_ = !batchPick_; batchSel_.clear(); }
+        }
         if (qTap) editText("Поиск проекта", homeQuery_, [this](const std::string& q) { homeQuery_ = q; scrollHome_.off = 0; });
         if (oTap) {
             pickList("Сортировка проектов", {"Сначала новые", "По имени", "По размеру"}, [this](int k) { if (k >= 0) homeSort_ = k; }, {Icon::Film, Icon::Menu, Icon::Save});
@@ -305,7 +312,14 @@ void App::drawHome() {
             if (comma != std::string::npos) dt = dt.substr(0, comma);
             g.text(g.fit(dt + "  •  " + sizeText(p.size), 13 * S, maxW), tx, r.y + 58 * S, 13 * S, theme::textDim);
             Rect dots(r.r() - 52 * S, r.cy() - 24 * S, 48 * S, 48 * S);
-            if (ui.iconBtn(dots, Icon::Dots3, false, nullptr, false)) { actName = p.name; actKind = "menu"; }
+            if (ui.record) ui.rects["home:row:" + p.name] = r;
+            if (batchPick_) {   // галочка вместо меню; тап по всей строке переключает
+                const bool on = batchSel_.count(p.name) > 0;
+                Rect box(dots.cx() - 13 * S, dots.cy() - 13 * S, 26 * S, 26 * S);
+                if (on) { g.rect(box, theme::accent, 7 * S); g.icon(Icon::Check, box.inset(4 * S), theme::onAccent); }
+                else g.stroke(box, theme::textDim, 7 * S, 2.f * S);
+                if (tap) { if (on) batchSel_.erase(p.name); else batchSel_.insert(p.name); }
+            } else if (ui.iconBtn(dots, Icon::Dots3, false, nullptr, false)) { actName = p.name; actKind = "menu"; }
             else if (tap) { actName = p.name; actKind = "open"; }
         }
     };
@@ -461,6 +475,21 @@ void App::drawHome() {
     contentHome_ = y - top + 40 * S;
     ui.endScroll();
 
+    bool startQueue = false;
+    if (pickBar) {
+        Rect bar(0, H_ - navH - barH, (float)W_, barH);
+        g.rect(bar, theme::panel, 0);
+        g.rect(Rect(0, bar.y, (float)W_, 1.f * S), theme::line, 0);
+        ui.zone(bar);
+        Rect all(x0, bar.y + 10 * S, 92 * S, 44 * S), go(x0 + 100 * S, bar.y + 10 * S, cw - 100 * S, 44 * S);
+        if (ui.record) { ui.rects["home:all"] = all; ui.rects["home:queue"] = go; }
+        if (ui.button(all, "Все", 0, 14)) {
+            if (batchSel_.size() >= homeList_.size()) batchSel_.clear();
+            else for (const ProjInfo& p : homeList_) batchSel_.insert(p.name);
+        }
+        if (ui.button(go, "Рендер очереди (MP4): " + std::to_string(batchSel_.size()), batchSel_.empty() ? 0 : 1, 14)) startQueue = true;
+    }
+
     // ---- нижняя навигация
     {
         Rect nav(0, H_ - navH, (float)W_, navH);
@@ -478,6 +507,7 @@ void App::drawHome() {
         }
     }
 
+    if (startQueue) { batchStart(); return; }
     if (actKind == "open") {
         if (openProject(actName)) home_ = false;
     } else if (actKind == "menu") {

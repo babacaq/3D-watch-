@@ -15,7 +15,7 @@ void App::projectMenu() {
     if (home_) return;
     std::string nm = (scene.name.empty() || scene.name == "Untitled") ? "Проект 1" : scene.name;
     pickList("Проект «" + nm + "»",
-             {"Сохранить сейчас", "Переименовать…", "Сохранить копию в файл (Загрузки/PrismLab)", "Открыть проект из файла…"},
+             {"Сохранить сейчас", "Переименовать…", "Сохранить копию в файл (Загрузки/PrismLab)", "Открыть проект из файла…", "Следующий шот (Next Shot)"},
              [this, nm](int i) {
                  if (i == 0) {
                      saveProjectAs(nm);
@@ -31,11 +31,13 @@ void App::projectMenu() {
                      });
                  } else if (i == 2) {
                      exportProjectPack();
-                 } else {
+                 } else if (i == 3) {
                      openProjectFilePicker();
+                 } else {
+                     nextShot();
                  }
              },
-             {Icon::Save, Icon::Copy, Icon::Folder, Icon::Model});
+             {Icon::Save, Icon::Copy, Icon::Folder, Icon::Model, Icon::Next});
 }
 
 void App::openProjectFilePicker() {

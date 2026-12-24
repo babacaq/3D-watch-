@@ -346,7 +346,7 @@ void App::materialQuick(Object& o) {
     if (slotMode) {
         Rect sb = row(36);
         if (ui.record) ui.rects["mat:slot"] = sb;
-        if (ui.button(sb, "Слот: " + meshLabelOf(o, matSlot_) + "  (" + std::to_string(matSlot_ + 1) + "/" + std::to_string(nMesh) + ") ›", 0, 12.5f)) {
+        if (ui.button(sb, "Слот: " + meshLabelOf(o, matSlot_) + "  (" + std::to_string(matSlot_ + 1) + "/" + std::to_string(nMesh) + ") >", 0, 12.5f)) {
             matSlot_ = (matSlot_ + 1) % nMesh;
             setSelMesh(matSlot_);   // слот подсвечивается обводкой во вьюпорте
         }
@@ -383,8 +383,9 @@ void App::materialQuick(Object& o) {
         Rect th(tr.x, tr.y + 2 * S, 48 * S, 48 * S);
         if (ui.record) ui.rects["mat:texprev"] = th;
         ui.g.rect(th, theme::widget, 8 * S);
-        std::string path = slotMode ? (cm ? cm->texPath : std::string()) : o.texOverride;
-        if (path.empty() && !slotMode) for (const auto& q : o.meshMat) (void)q;
+        const int target = slotMode ? slot : -1;
+        const std::string path = o.texTargetPath(target);
+        const bool keyed = o.hasTexPathKeys(target);
         GLuint tid = 0;
         if (!path.empty()) tid = renderer.previewTexture(path);
         else {
@@ -395,18 +396,30 @@ void App::materialQuick(Object& o) {
         if (tid) ui.g.image(tid, th.inset(2 * S));
         else ui.g.icon(Icon::Image, th.inset(12 * S), theme::textDim);
         ui.g.stroke(th, theme::line, 8 * S, 1.2f * S);
-        Rect bt(th.r() + 8 * S, tr.y + 6 * S, tr.r() - th.r() - 8 * S - (path.empty() ? 0.f : 44 * S), 40 * S);
+        const bool trash = !path.empty() || keyed;
+        Rect bt(th.r() + 8 * S, tr.y + 6 * S, tr.r() - th.r() - 8 * S - 38 * S - (trash ? 44 * S : 0.f), 40 * S);
+        Rect dm(bt.r() + 6 * S, tr.y + 10 * S, 32 * S, 32 * S);   // ромбик ключа картинки, как у R/G/B
+        if (ui.record) ui.rects["mat:key:tex"] = dm;
         if (ui.record) ui.rects["mat:texture"] = bt;
         if (ui.button(bt, path.empty() ? "Текстура: из галереи…" : "Текстура: сменить…", 1, 12.5f)) {
             if (!plat.pickMedia) toast("Выбор файла недоступен на этом устройстве");
             else { texDirect_ = true; texTargetMesh_ = slot; jobPurpose_ = 4; jobTarget_ = id; plat.pickMedia(4); }
         }
-        if (!path.empty()) {
+        const int cfT = curFrame();
+        const bool hk = scene.texKeyAt(o, target, cfT) && !(o.texPendMesh == target && o.texPendFrame == cfT);
+        const Col texYellow = Col::hex(0xE5B822);
+        if (ui.iconBtn(dm, Icon::Key, hk, hk ? &texYellow : nullptr, false)) {
+            beginEdit();
+            if (scene.toggleTexKey(id, target, cfT)) toast("Ключ текстуры на кадре " + std::to_string(cfT));
+            else toast("Ключ текстуры снят");
+        }
+        if (trash) {
             Rect rs(tr.r() - 40 * S, tr.y + 6 * S, 40 * S, 40 * S);
             if (ui.record) ui.rects["mat:texreset"] = rs;
             if (ui.iconBtn(rs, Icon::Trash, false, nullptr, false)) {
                 beginEdit();
-                if (slotMode) { if (MeshMat* mm = slotMat(o, false)) mm->texPath.clear(); } else o.texOverride.clear();
+                scene.clearTexture(id, target);
+                if (keyed) toast("Картинка и её ключи убраны");
             }
         }
     }

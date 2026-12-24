@@ -42,7 +42,7 @@ static Mat4 rotationOnly(const Mat4& w, Vec3* scaleOut) {
     return r;
 }
 
-static void decomposeTRS(const Mat4& w, Vec3& t, Vec3& r, Vec3& s) {
+void decomposeTRS(const Mat4& w, Vec3& t, Vec3& r, Vec3& s) {
     t = {w.m[12], w.m[13], w.m[14]};
     Mat4 R = rotationOnly(w, &s);
     r = Scene::eulerFromMat(R);
@@ -50,7 +50,7 @@ static void decomposeTRS(const Mat4& w, Vec3& t, Vec3& r, Vec3& s) {
 
 // Смещение предмета относительно точки прицепления в кадре f: между двумя ключами прицепления
 // к одному и тому же родителю смещение плавно переходит от первого ко второму (анимация предмета в руке).
-static Mat4 offsetAt(const Object& o, const ParentKey* pk, float f) {
+Mat4 offsetAt(const Object& o, const ParentKey* pk, float f) {
     const ParentKey* nx = nullptr;
     for (auto& k : o.parents) if (k.frame > pk->frame && (!nx || k.frame < nx->frame)) nx = &k;
     if (!nx || nx->parent != pk->parent || nx->node != pk->node || f <= (float)pk->frame) return pk->offset;
@@ -447,9 +447,83 @@ void Scene::evalCameras(float f) {
     }
 }
 
+std::string Object::texTargetPath(int target) const {
+    if (texPendMesh == target) return texPendPath;
+    if (hasTexPathKeys(target)) {
+        for (const auto& p : texNowPath) if (p.first == target) return p.second;
+        return std::string();
+    }
+    if (target < 0) return texOverride;
+    const MeshMat* mm = meshMatFor(target);
+    return mm ? mm->texPath : std::string();
+}
+
+namespace {
+std::string& staticTexPath(Object& o, int target) {
+    if (target < 0) return o.texOverride;
+    for (auto& m : o.meshMat) if (m.mesh == target) return m.texPath;
+    o.meshMat.push_back(MeshMat());
+    o.meshMat.back().mesh = target;
+    return o.meshMat.back().texPath;
+}
+void upsertTexKey(Object& o, int target, int frame, const std::string& path) {
+    for (auto& k : o.texPathKeys) if (k.mesh == target && k.frame == frame) { k.path = path; return; }
+    TexPathKey k; k.frame = frame; k.mesh = target; k.path = path;
+    o.texPathKeys.push_back(k);
+    std::stable_sort(o.texPathKeys.begin(), o.texPathKeys.end(), [](const TexPathKey& a, const TexPathKey& b) { return a.frame < b.frame; });
+}
+}  // namespace
+
+void Scene::setTexture(int id, int target, const std::string& path, int frame) {
+    Object* o = find(id);
+    if (!o) return;
+    if (o->hasTexPathKeys(target)) {   // ключи уже есть: показываем новую картинку, в ключ её запишет ромбик
+        o->texPendMesh = target; o->texPendPath = path; o->texPendFrame = frame;
+    } else staticTexPath(*o, target) = path;
+}
+
+void Scene::clearTexture(int id, int target) {
+    Object* o = find(id);
+    if (!o) return;
+    o->texPathKeys.erase(std::remove_if(o->texPathKeys.begin(), o->texPathKeys.end(), [target](const TexPathKey& k) { return k.mesh == target; }), o->texPathKeys.end());
+    o->texPendMesh = -2;
+    staticTexPath(*o, target).clear();
+    evalMaterialKeys(frame_);
+}
+
+bool Scene::texKeyAt(const Object& o, int target, int frame) const {
+    for (const auto& k : o.texPathKeys) if (k.mesh == target && k.frame == frame) return true;
+    return false;
+}
+
+bool Scene::toggleTexKey(int id, int target, int frame) {
+    Object* o = find(id);
+    if (!o) return false;
+    const bool pending = o->texPendMesh == target && o->texPendFrame == frame;
+    bool written = true;
+    if (!pending && texKeyAt(*o, target, frame)) {
+        const std::string shown = o->texTargetPath(target);
+        o->texPathKeys.erase(std::remove_if(o->texPathKeys.begin(), o->texPathKeys.end(), [&](const TexPathKey& k) { return k.mesh == target && k.frame == frame; }), o->texPathKeys.end());
+        if (!o->hasTexPathKeys(target)) staticTexPath(*o, target) = shown;   // ключей не осталось: картинка становится постоянной
+        written = false;
+    } else {
+        upsertTexKey(*o, target, frame, o->texTargetPath(target));
+    }
+    o->texPendMesh = -2;
+    evalMaterialKeys((float)frame);
+    return written;
+}
+
 void Scene::evalMaterialKeys(float f) {
     for (auto& op : objects) {
         Object& o = *op;
+        if (o.texPendMesh > -2 && !baking_ && (int)std::lround(f) != o.texPendFrame) o.texPendMesh = -2;
+        o.texNowPath.clear();
+        for (const TexPathKey& k : o.texPathKeys) {   // ступенчато: последний ключ не позже кадра; до первого - первый
+            auto it = std::find_if(o.texNowPath.begin(), o.texNowPath.end(), [&](const std::pair<int, std::string>& p) { return p.first == k.mesh; });
+            if (it == o.texNowPath.end()) o.texNowPath.push_back({k.mesh, k.path});
+            else if ((float)k.frame <= f + 1e-3f) it->second = k.path;
+        }
         if (o.bloodKeys.empty()) o.bloodNow = o.blood.progress;
         else {
             const auto& k = o.bloodKeys;
@@ -645,7 +719,7 @@ int Scene::duplicate(int id) {
     o->metallic = s->metallic; o->roughness = s->roughness; o->emission = s->emission; o->castShadow = s->castShadow; o->glass = s->glass; o->glassAlpha = s->glassAlpha; o->fxTarget = s->fxTarget;
     o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
     o->fovDeg = s->fovDeg; o->fovKeys = s->fovKeys; o->lbOn = s->lbOn; o->lbFormat = s->lbFormat; o->lbPass = s->lbPass; o->lbKeys = s->lbKeys; o->lookAtId = s->lookAtId; o->shake = s->shake; o->shakeSpeed = s->shakeSpeed; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
-    o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->fxCount = s->fxCount; o->fxFocus = s->fxFocus; o->fxBounce = s->fxBounce; o->fxFriction = s->fxFriction; std::memcpy(o->fxColor, s->fxColor, sizeof o->fxColor); o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks; o->ik = s->ik; o->matKeys = s->matKeys; o->meshMat = s->meshMat; o->texOverride = s->texOverride;
+    o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->fxCount = s->fxCount; o->fxFocus = s->fxFocus; o->fxBounce = s->fxBounce; o->fxFriction = s->fxFriction; std::memcpy(o->fxColor, s->fxColor, sizeof o->fxColor); o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks; o->ik = s->ik; o->matKeys = s->matKeys; o->meshMat = s->meshMat; o->texOverride = s->texOverride; o->gameClips = s->gameClips; o->gameClipNext = s->gameClipNext; o->texPathKeys = s->texPathKeys; o->texNowPath = s->texNowPath;
     o->name = uniqueName(s->name);
     for (auto& k : o->keys) k.t = k.t + Vec3(0.5f, 0, 0.5f);
     int nid = o->id;
@@ -683,10 +757,12 @@ Quat Scene::evalLocalQ(const Object& o, float f, Vec3& t, Vec3& s) const {
     const auto& k = o.keys;
     auto qOf = [](const Vec3& r) { return quatEuler(r.x, r.y, r.z); };
     if (k.empty()) { t = o.t; s = o.s; return qOf(o.r); }
-    if (f <= k.front().frame) { t = k.front().t; s = k.front().s; return qOf(k.front().r); }
-    if (f >= k.back().frame) { t = k.back().t; s = k.back().s; return qOf(k.back().r); }
-    size_t i = 0;
-    while (i + 1 < k.size() && k[i + 1].frame <= f) i++;
+    size_t lo, hi;
+    if (!o.keyWindow(k, f, lo, hi)) { lo = 0; hi = k.size(); }   // в клипе нет ключей положения: берётся вся дорожка
+    if (f <= k[lo].frame) { t = k[lo].t; s = k[lo].s; return qOf(k[lo].r); }
+    if (f >= k[hi - 1].frame) { t = k[hi - 1].t; s = k[hi - 1].s; return qOf(k[hi - 1].r); }
+    size_t i = lo;
+    while (i + 1 < hi && k[i + 1].frame <= f) i++;
     const TKey& a = k[i];
     const TKey& b = k[i + 1];
     float u = (f - a.frame) / std::max(1.f, (float)(b.frame - a.frame));
@@ -699,9 +775,11 @@ Quat Scene::evalLocalQ(const Object& o, float f, Vec3& t, Vec3& s) const {
 void Scene::evalLocal(const Object& o, float f, Vec3& t, Vec3& r, Vec3& s) const {
     const auto& k = o.keys;
     Quat q = evalLocalQ(o, f, t, s);
-    if (k.empty()) r = o.r;
-    else if (f <= k.front().frame) r = k.front().r;
-    else if (f >= k.back().frame) r = k.back().r;
+    if (k.empty()) { r = o.r; return; }
+    size_t lo, hi;
+    if (!o.keyWindow(k, f, lo, hi)) { lo = 0; hi = k.size(); }
+    if (f <= k[lo].frame) r = k[lo].r;
+    else if (f >= k[hi - 1].frame) r = k[hi - 1].r;
     else r = eulerFromMat(fromQuat(q));  // для панели; на сцену идёт сам кватернион
 }
 
@@ -1233,10 +1311,12 @@ bool Scene::boneDeltaAt(const Object& o, int node, float f, Vec3& t, Quat& r) co
     for (const BoneTrack& tr : o.boneTracks) {
         if (tr.node != node || tr.keys.empty()) continue;
         const auto& k = tr.keys;
-        if (f <= k.front().frame) { t = k.front().t; r = k.front().r; return true; }
-        if (f >= k.back().frame) { t = k.back().t; r = k.back().r; return true; }
-        size_t i = 0;
-        while (i + 1 < k.size() && k[i + 1].frame <= f) i++;
+        size_t lo, hi;
+        if (!o.keyWindow(k, f, lo, hi)) return false;   // этот клип кость не двигает: поза покоя
+        if (f <= k[lo].frame) { t = k[lo].t; r = k[lo].r; return true; }
+        if (f >= k[hi - 1].frame) { t = k[hi - 1].t; r = k[hi - 1].r; return true; }
+        size_t i = lo;
+        while (i + 1 < hi && k[i + 1].frame <= f) i++;
         const BoneKey& a = k[i];
         const BoneKey& b = k[i + 1];
         float u = (f - a.frame) / std::max(1.f, (float)(b.frame - a.frame));
@@ -1398,7 +1478,7 @@ void Scene::bakeRigid() {
     int first = 1 << 30;
     for (Object* o : dyn) first = std::min(first, std::max(0, o->phys.start));
     int last = std::max(proj.frameEnd, first);
-    last = std::min(last, first + 6000);
+    last = std::min(last, first + std::max(60, std::min(6000, fps * 20)));   // не дольше 20 секунд: дальше тело всё равно лежит, а каждый кадр - полный evaluate
     phys_.first = first;
     phys_.last = last;
 
@@ -1496,6 +1576,13 @@ void Scene::bakeRigid() {
         }
         for (int k = 0; k < sub; k++) w.step(dtSub);
         for (Rec& r : recs) prevW[r.o->id] = r.o->world;
+        // все тела уснули и новых не ожидается: дальше положение не меняется, остальные кадры не считаем (индекс в phys_.mats зажимается)
+        bool allAsleep = true;
+        for (Rec& r : recs) {
+            if (!r.created) { if (f < r.o->phys.start) { allAsleep = false; break; } continue; }
+            if (!w.bodies()[r.body].sleeping) { allAsleep = false; break; }
+        }
+        if (allAsleep && boom.empty() && f > first + 2) { phys_.last = f; break; }
     }
 }
 
@@ -1785,6 +1872,24 @@ std::string Scene::toJson() const {
             o.raw("]");
         }
         if (!b.texOverride.empty()) { o.raw(","); o.key("texOverride"); o.str(b.texOverride); }
+        if (!b.gameClips.empty()) {
+            o.raw(","); o.key("gameClips"); o.raw("[");
+            for (size_t k = 0; k < b.gameClips.size(); k++) {
+                const GameClip& gc = b.gameClips[k];
+                if (k) o.raw(",");
+                o.raw("{"); o.key("id"); o.num(gc.id); o.raw(","); o.key("n"); o.str(gc.name); o.raw(","); o.key("s"); o.num(gc.start); o.raw(","); o.key("e"); o.num(gc.end); o.raw("}");
+            }
+            o.raw("]");
+        }
+        if (!b.texPathKeys.empty()) {
+            o.raw(","); o.key("texPathKeys"); o.raw("[");
+            for (size_t k = 0; k < b.texPathKeys.size(); k++) {
+                const TexPathKey& tk = b.texPathKeys[k];
+                if (k) o.raw(",");
+                o.raw("{"); o.key("f"); o.num(tk.frame); o.raw(","); o.key("m"); o.num(tk.mesh); o.raw(","); o.key("p"); o.str(tk.path); o.raw("}");
+            }
+            o.raw("]");
+        }
         if (!b.ik.empty()) {
             o.raw(","); o.key("ik"); o.raw("[");
             for (size_t k = 0; k < b.ik.size(); k++) {
@@ -1972,6 +2077,19 @@ bool Scene::applyScene(const Json& j, std::string* err) {
                 o->meshMat.push_back(mm);
             }
             o->texOverride = b["texOverride"].str;
+            o->gameClips.clear(); o->gameClipNext = 1;
+            for (size_t k = 0; k < b["gameClips"].size(); k++) {
+                const Json& e = b["gameClips"][k];
+                GameClip gc; gc.id = e["id"].integer(1); gc.name = e["n"].str; gc.start = e["s"].integer(1); gc.end = e["e"].integer(1);
+                o->gameClipNext = std::max(o->gameClipNext, gc.id + 1);
+                o->gameClips.push_back(gc);
+            }
+            o->texPathKeys.clear();
+            for (size_t k = 0; k < b["texPathKeys"].size(); k++) {
+                const Json& e = b["texPathKeys"][k];
+                TexPathKey tk; tk.frame = e["f"].integer(1); tk.mesh = e["m"].integer(-1); tk.path = e["p"].str;
+                o->texPathKeys.push_back(tk);
+            }
             for (size_t k = 0; k < b["ik"].size(); k++) {
                 const Json& e = b["ik"][k];
                 IkChain c;

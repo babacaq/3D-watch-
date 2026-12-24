@@ -99,7 +99,30 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     if (N == 0) { err = "В модели нет узлов"; return false; }
     int f0 = std::min(opt.f0, opt.f1), f1 = std::max(opt.f0, opt.f1);
     f1 = std::min(f1, f0 + 6000);
-    const int F = f1 - f0 + 1;
+    // какие кадры запекаются: либо диапазон проекта одним клипом, либо каждый именованный блок отдельно
+    struct Seg { std::string name; int off, len; };
+    std::vector<int> frames;
+    std::vector<Seg> segs;
+    const std::vector<GameClip>& clips = opt.clipsFrom ? *opt.clipsFrom : o->gameClips;
+    if (opt.gameClips && !clips.empty()) {
+        std::vector<std::string> usedNames;
+        for (const GameClip& gc : clips) {
+            std::string nm = opt.clipPrefix + gc.name;
+            for (char& ch : nm) if (ch == '/' || ch == ':' || ch == ',' || ch == '[' || (unsigned char)ch < 32) ch = '_';
+            std::string uq = nm;
+            for (int i = 2; std::find(usedNames.begin(), usedNames.end(), uq) != usedNames.end(); i++) uq = nm + "_" + std::to_string(i);
+            usedNames.push_back(uq);
+            Seg sg{uq, (int)frames.size(), 0};
+            for (int f = gc.start; f <= gc.end && (int)frames.size() < 12000; f++) frames.push_back(f);
+            sg.len = (int)frames.size() - sg.off;
+            if (sg.len > 0) segs.push_back(sg);
+        }
+    } else {
+        for (int f = f0; f <= f1; f++) frames.push_back(f);
+        segs.push_back({opt.animName.empty() ? std::string("PrismLab") : opt.animName, 0, (int)frames.size()});
+    }
+    const int F = (int)frames.size();
+    if (F == 0) { err = "Пустой диапазон кадров"; return false; }
     const int fps = std::max(1, opt.fps);
     if ((long long)N * F > 3000000LL) { err = "Слишком много данных: сократите диапазон кадров"; return false; }
 
@@ -121,7 +144,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
             const Object* it = op.get();
             if (it->id == objectId || it->type != ObjType::Model || it->model < 0 || it->model >= (int)sc.models.size() || !sc.models[it->model].model) continue;
             bool att = false;
-            for (auto& pk : it->parents) if (pk.parent == objectId && pk.frame <= f1) att = true;
+            for (auto& pk : it->parents) if (pk.parent == objectId && pk.frame <= (segs.size() > 1 ? frames.back() : f1)) att = true;
             if (att && opt.onlyItems && std::find(opt.onlyItems->begin(), opt.onlyItems->end(), it->id) == opt.onlyItems->end()) att = false;
             if (att) { ItemBake b; b.id = it->id; b.rel.resize((size_t)F); b.world.resize((size_t)F); b.act.assign((size_t)F, -1); items.push_back(std::move(b)); }
         }
@@ -131,7 +154,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     std::vector<Vec3> rT((size_t)F), rS((size_t)F);
     std::vector<Quat> rR((size_t)F);
     for (int k = 0; k < F; k++) {
-        sc.evaluate((float)(f0 + k));
+        sc.evaluate((float)frames[(size_t)k]);
         o = sc.find(objectId);
         if (!o || !o->anim || (int)o->anim->world.size() < N) { sc.evaluate(keepFrame); err = "Нет позы скелета"; return false; }
         const auto& W = o->anim->world;
@@ -152,7 +175,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (!it) { b.constBone = false; b.rel[(size_t)k] = Mat4(); continue; }
                 b.rel[(size_t)k] = invRoot * it->world;
                 b.world[(size_t)k] = it->world;
-                const ParentKey* pk = sc.activeParent(*it, (float)(f0 + k));
+                const ParentKey* pk = sc.activeParent(*it, (float)frames[(size_t)k]);
                 if (pk && pk->parent == objectId) b.act[(size_t)k] = pk->node;
                 if (!pk || pk->parent != objectId || pk->node < 0) b.constBone = false;
                 else if (k == 0 || b.node == -2) { b.node = pk->node; b.off = pk->offset; }
@@ -271,7 +294,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 // картинка из галереи вместо текстуры (для слота или для всего объекта) встраивается в файл
                 int overTex = -1;
                 if (owner) {
-                    const std::string& tp = (mmx && !mmx->texPath.empty()) ? mmx->texPath : owner->texOverride;
+                    const std::string tp = owner->texPathFor(mi);
                     if (!tp.empty() && opt.mesh) overTex = embedImage(tp);
                 }
                 if (overTex >= 0) mat += ",\"baseColorTexture\":{\"index\":" + std::to_string(overTex) + "}";
@@ -398,15 +421,19 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         std::string extras;
         {
             std::string ev;
-            int cur = -1, st = 0;
-            for (int k = 0; k <= F; k++) {
-                int a = k < F ? b.act[(size_t)k] : -1;
-                if (k == F || a != cur) {
-                    if (cur >= 0) {
-                        if (!ev.empty()) ev += ",";
-                        ev += "{\"bone\":\"" + esc(nodeName[(size_t)std::min(cur, N - 1)]) + "\",\"from\":" + num((double)st / fps) + ",\"to\":" + num((double)k / fps) + "}";
+            for (const Seg& sg : segs) {   // времена считаются от начала своего клипа
+                int cur = -1, st = 0;
+                for (int k = 0; k <= sg.len; k++) {
+                    int a = k < sg.len ? b.act[(size_t)(sg.off + k)] : -1;
+                    if (k == sg.len || a != cur) {
+                        if (cur >= 0) {
+                            if (!ev.empty()) ev += ",";
+                            ev += "{\"bone\":\"" + esc(nodeName[(size_t)std::min(cur, N - 1)]) + "\",\"from\":" + num((double)st / fps) + ",\"to\":" + num((double)k / fps);
+                            if (segs.size() > 1) ev += ",\"clip\":\"" + esc(sg.name) + "\"";
+                            ev += "}";
+                        }
+                        cur = a; st = k;
                     }
-                    cur = a; st = k;
                 }
             }
             extras = ",\"extras\":{\"prismlab_item\":true,\"world_baked\":" + std::string(worldBake ? "true" : "false") + ",\"held\":[" + ev + "]}";
@@ -442,14 +469,15 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     for (auto& e : extraNodes) jNodes += "," + e;
 
     // ---- анимация ----
-    {
-        std::vector<float> times((size_t)F);
-        for (int k = 0; k < F; k++) times[(size_t)k] = (float)k / (float)fps;
-        int timeAcc = w.acc(w.view(times.data(), times.size() * 4), kFloat, (size_t)F, "SCALAR", false, "[" + num(times.front()) + "]", "[" + num(times.back()) + "]");
+    for (const Seg& sg : segs) {
+        const int off = sg.off, L = sg.len;
+        std::vector<float> times((size_t)L);
+        for (int k = 0; k < L; k++) times[(size_t)k] = (float)k / (float)fps;
+        int timeAcc = w.acc(w.view(times.data(), times.size() * 4), kFloat, (size_t)L, "SCALAR", false, "[" + num(times.front()) + "]", "[" + num(times.back()) + "]");
         std::string samplers, channels;
         int nS = 0;
         auto addChan = [&](int node, const char* path, const std::vector<float>& data, const char* type) {
-            int out = w.acc(w.view(data.data(), data.size() * 4), kFloat, (size_t)F, type);
+            int out = w.acc(w.view(data.data(), data.size() * 4), kFloat, (size_t)L, type);
             if (nS) { samplers += ","; channels += ","; }
             samplers += "{\"input\":" + std::to_string(timeAcc) + ",\"output\":" + std::to_string(out) + ",\"interpolation\":\"LINEAR\"}";
             channels += "{\"sampler\":" + std::to_string(nS) + ",\"target\":{\"node\":" + std::to_string(node) + ",\"path\":\"" + path + "\"}}";
@@ -462,18 +490,18 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (std::fabs(dot(q[(size_t)k], bq)) < 1.f - 1e-7f) vq = true;
                 if (length(s[(size_t)k] - bs) > 1e-5f) vs = true;
             }
-            if (vt) { std::vector<float> d; for (auto& x0 : t) { Vec3 x = cleanT(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "translation", d, "VEC3"); }
+            if (vt) { std::vector<float> d; for (int k = 0; k < L; k++) { const Vec3& x0 = t[(size_t)(off + k)]; Vec3 x = cleanT(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "translation", d, "VEC3"); }
             if (vq) {   // единичные кватернионы; знак выбирается так, чтобы соседние ключи не «переворачивались»
                 std::vector<float> d; Quat prev(0, 0, 0, 1);
-                for (size_t k = 0; k < q.size(); k++) {
-                    Quat x = cleanQ(q[k]);
+                for (int k = 0; k < L; k++) {
+                    Quat x = cleanQ(q[(size_t)(off + k)]);
                     if (k > 0 && dot(x, prev) < 0) x = Quat(-x.x, -x.y, -x.z, -x.w);
                     prev = x;
                     d.push_back(cleanF(x.x)); d.push_back(cleanF(x.y)); d.push_back(cleanF(x.z)); d.push_back(cleanF(x.w));
                 }
                 addChan(node, "rotation", d, "VEC4");
             }
-            if (vs) { std::vector<float> d; for (auto& x0 : s) { Vec3 x = cleanS(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "scale", d, "VEC3"); }
+            if (vs) { std::vector<float> d; for (int k = 0; k < L; k++) { const Vec3& x0 = s[(size_t)(off + k)]; Vec3 x = cleanS(x0); d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); } addChan(node, "scale", d, "VEC3"); }
         };
         for (int i = 0; i < N; i++) {
             const Node& nd = m.nodes[(size_t)i];
@@ -494,10 +522,11 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         }
         if (nS == 0) {  // нечего анимировать: всё равно пишем один канал, чтобы клип существовал
             std::vector<float> d;
-            for (int k = 0; k < F; k++) { d.push_back(T[0][(size_t)k].x); d.push_back(T[0][(size_t)k].y); d.push_back(T[0][(size_t)k].z); }
+            for (int k = 0; k < L; k++) { const Vec3& x = T[0][(size_t)(off + k)]; d.push_back(x.x); d.push_back(x.y); d.push_back(x.z); }
             addChan(0, "translation", d, "VEC3");
         }
-        jAnims = "{\"name\":\"" + esc(opt.animName.empty() ? "PrismLab" : opt.animName) + "\",\"samplers\":[" + samplers + "],\"channels\":[" + channels + "]}";
+        if (!jAnims.empty()) jAnims += ",";
+        jAnims += "{\"name\":\"" + esc(sg.name) + "\",\"samplers\":[" + samplers + "],\"channels\":[" + channels + "]}";
     }
 
     // ---- сборка JSON ----
@@ -585,7 +614,7 @@ bool readGlb(const std::vector<uint8_t>& g, Json& js, std::vector<uint8_t>& bin)
 
 }  // namespace
 
-bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err) {
+bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector<std::string>& names, std::vector<uint8_t>& out, std::string& err, const std::vector<bool>* keepClipNames) {
     if (parts.empty()) { err = "Нечего склеивать"; return false; }
     Json R;
     R.type = Json::Obj;
@@ -634,10 +663,11 @@ bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector
             if (Json* ch = member(e, "children")) for (Json& x : ch->arr) x.num += nodeBase;
         }
         std::string anim = pi < names.size() ? names[pi] : "";
+        const bool keepNames = keepClipNames && pi < keepClipNames->size() && (*keepClipNames)[pi];   // именованные клипы не переименовываются
         if (Json* v = sub("animations")) for (Json& e : v->arr) {
             if (Json* sm = member(e, "samplers")) for (Json& x : sm->arr) { addTo(x, "input", accBase); addTo(x, "output", accBase); }
             if (Json* chn = member(e, "channels")) for (Json& x : chn->arr) if (Json* tg = member(x, "target")) addTo(*tg, "node", nodeBase);
-            if (!anim.empty()) { Json nm; nm.type = Json::Str; nm.str = anim; setMember(e, "name", nm); }
+            if (!anim.empty() && !keepNames) { Json nm; nm.type = Json::Str; nm.str = anim; setMember(e, "name", nm); }
         }
         // контейнер персонажа: у каждого свой корень с именем, чтобы одинаковые имена костей не путались
         Json roots; roots.type = Json::Arr;
@@ -653,6 +683,23 @@ bool mergeGlbs(const std::vector<std::vector<uint8_t>>& parts, const std::vector
         setMember(cont, "children", roots);
         member(R, "nodes")->arr.push_back(cont);
         sceneNodes.arr.push_back(numJ((double)member(R, "nodes")->arr.size() - 1));
+    }
+    // анимации с одинаковым именем (клип персонажа и его предмета) склеиваются в одну
+    if (Json* anims = member(R, "animations")) {
+        std::vector<Json> uniq;
+        for (Json& e : anims->arr) {
+            const Json* en = member(e, "name");
+            Json* into = nullptr;
+            for (Json& u : uniq) { const Json* un = member(u, "name"); if (en && un && un->str == en->str) { into = &u; break; } }
+            if (!into) { uniq.push_back(std::move(e)); continue; }
+            Json* sm = member(*into, "samplers");
+            Json* chn = member(*into, "channels");
+            if (!sm || !chn) continue;
+            const double base = (double)sm->arr.size();
+            if (Json* src = member(e, "samplers")) for (Json& x : src->arr) sm->arr.push_back(std::move(x));
+            if (Json* src = member(e, "channels")) for (Json& x : src->arr) { if (Json* si = member(x, "sampler")) si->num += base; chn->arr.push_back(std::move(x)); }
+        }
+        anims->arr = std::move(uniq);
     }
     Json scn; scn.type = Json::Obj;
     { Json nm; nm.type = Json::Str; nm.str = "PrismLab"; setMember(scn, "name", nm); }
@@ -699,7 +746,8 @@ std::vector<int> rigItemsOf(Scene& sc, int charId, int f0, int f1) {
 bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOptions& opt, bool separate, std::vector<std::pair<std::string, std::vector<uint8_t>>>& files, std::string& err) {
     files.clear();
     if (chars.empty()) { err = "В сцене нет персонажей со скелетом"; return false; }
-    const int f0 = std::min(opt.f0, opt.f1), f1 = std::max(opt.f0, opt.f1);
+    int f0 = std::min(opt.f0, opt.f1), f1 = std::max(opt.f0, opt.f1);
+    if (opt.gameClips) for (int id : chars) if (const Object* c = sc.find(id)) for (const GameClip& gc : c->gameClips) { f0 = std::min(f0, gc.start); f1 = std::max(f1, gc.end); }
     // у каждого предмета один владелец: тот, у кого он был прицеплен больше всего кадров
     std::map<int, std::vector<int>> owned;  // персонаж -> предметы
     if (opt.mesh) {
@@ -718,7 +766,18 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
     }
     std::vector<std::vector<uint8_t>> parts;
     std::vector<std::string> names;
+    std::vector<bool> keep;
     std::map<std::string, int> used;
+    // кто из персонажей режется на клипы: сам или, для предмета со скелетом, по клипам того, кто его держит
+    std::map<int, int> clipOwner;
+    int owners = 0;
+    for (int id : chars) if (const Object* o = sc.find(id)) if (opt.gameClips && !o->gameClips.empty()) { clipOwner[id] = id; owners++; }
+    for (int id : chars) {
+        const Object* o = sc.find(id);
+        if (!o || clipOwner.count(id)) continue;
+        for (const auto& pk : o->parents) if (clipOwner.count(pk.parent) && clipOwner[pk.parent] == pk.parent) { clipOwner[id] = pk.parent; break; }
+    }
+    std::map<int, std::string> ownerName;
     for (int id : chars) {
         const Object* o = sc.find(id);
         if (!o) continue;
@@ -728,6 +787,18 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
         int n = ++used[nm];
         if (n > 1) nm += "_" + std::to_string(n);
         op.animName = nm;
+        ownerName[id] = nm;
+        const int own = clipOwner.count(id) ? clipOwner[id] : -1;
+        if (own >= 0) {
+            const Object* ow = sc.find(own);
+            if (own != id && ow) op.clipsFrom = &ow->gameClips;
+            // приставка только если клипы есть у нескольких персонажей: иначе имена остаются точно как заданы
+            if (owners > 1 && !separate && ow) {
+                std::string on = ownerName.count(own) ? ownerName[own] : ow->name;
+                for (char& ch : on) if (!(std::isalnum((unsigned char)ch) || ch == '_' || ch == '-' || (unsigned char)ch >= 0x80)) ch = '_';
+                op.clipPrefix = on + "_";
+            }
+        }
         static thread_local std::vector<int> only;
         only = owned[id];
         op.onlyItems = &only;
@@ -735,6 +806,7 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
         if (!exportSkeletalGlb(sc, id, op, glb, err)) { err = "«" + nm + "»: " + err; return false; }
         parts.push_back(std::move(glb));
         names.push_back(nm);
+        keep.push_back(own >= 0);
     }
     if (parts.empty()) { err = "В сцене нет персонажей со скелетом"; return false; }
     if (separate || parts.size() == 1) {
@@ -742,7 +814,7 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
         return true;
     }
     std::vector<uint8_t> all;
-    if (!mergeGlbs(parts, names, all, err)) return false;
+    if (!mergeGlbs(parts, names, all, err, &keep)) return false;
     files.emplace_back("Scene", std::move(all));
     return true;
 }

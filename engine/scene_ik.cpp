@@ -29,7 +29,7 @@ Quat weighted(const Quat& q, float w) {
 }
 
 // T, P - цель и полюс в пространстве модели.
-IkSol solve(const IkChain& c, const Animator& a, const Model& m, Vec3 T, Vec3 P) {
+IkSol solve(const IkChain& c, const IkLimb& L, const Animator& a, const Model& m, Vec3 T, Vec3 P) {
     IkSol out;
     const int N = (int)a.world.size();
     auto valid = [&](int n) { return n >= 0 && n < N; };
@@ -58,8 +58,20 @@ IkSol solve(const IkChain& c, const Animator& a, const Model& m, Vec3 T, Vec3 P)
         out.ok = true;
         return out;
     }
-    if (!valid(c.root) || !valid(c.mid) || !valid(c.tip)) return out;
-    Vec3 A = posOf(a, c.root), B = posOf(a, c.mid), C = posOf(a, c.tip);
+    if (!L.ok || !valid(L.root) || !valid(L.endNode)) return out;
+    if (L.mid < 0) {   // одна кость: поворачиваем так, чтобы конец конечности смотрел на цель
+        Vec3 A = posOf(a, L.root), C = transformPoint(a.world[(size_t)L.endNode], L.endLocal);
+        if (length(C - A) < 1e-6f || length(T - A) < 1e-6f) return out;
+        Quat Rw = weighted(quatFromTo(C - A, T - A), c.weight);
+        Quat Pr = parentRot(a, m, L.root);
+        out.d[0] = normalize(quatConj(Pr) * Rw * Pr);
+        out.node[0] = L.root;
+        out.n = 1;
+        out.ok = true;
+        return out;
+    }
+    if (!valid(L.mid)) return out;
+    Vec3 A = posOf(a, L.root), B = posOf(a, L.mid), C = transformPoint(a.world[(size_t)L.endNode], L.endLocal);
     float l1 = length(B - A), l2 = length(C - B);
     if (l1 < 1e-6f || l2 < 1e-6f) return out;
     Vec3 dvec = T - A;
@@ -82,12 +94,12 @@ IkSol solve(const IkChain& c, const Animator& a, const Model& m, Vec3 T, Vec3 P)
     Vec3 v2 = quatRotate(R1, C - B);
     Quat R2 = weighted(quatFromTo(v2, C2 - B2), c.weight);
     (void)B2w;
-    Quat P1 = parentRot(a, m, c.root);
+    Quat P1 = parentRot(a, m, L.root);
     out.d[0] = normalize(quatConj(P1) * R1 * P1);
-    Quat P2 = parentRot(a, m, c.mid);              // старая мировая ориентация родителя середины
+    Quat P2 = parentRot(a, m, L.mid);              // старая мировая ориентация родителя середины
     Quat P2n = R1 * P2;                            // после поворота корня
     out.d[1] = normalize(quatConj(P2n) * R2 * R1 * P2);
-    out.node[0] = c.root; out.node[1] = c.mid;
+    out.node[0] = L.root; out.node[1] = L.mid;
     out.n = 2;
     out.ok = true;
     return out;
@@ -113,10 +125,19 @@ int Scene::ikIndex(const Object& o, int node) const {
 void Scene::ikTargetsAt(const IkChain& c, float f, Vec3& target, Vec3& pole) const {
     if (c.keys.empty()) { target = c.target; pole = c.pole; return; }
     const auto& k = c.keys;
-    if (f <= k.front().frame) { target = k.front().target; pole = k.front().pole; return; }
-    if (f >= k.back().frame) { target = k.back().target; pole = k.back().pole; return; }
-    size_t i = 0;
-    while (i + 1 < k.size() && k[i + 1].frame <= f) i++;
+    size_t lo = 0, hi = k.size();
+    // внутри именованного клипа берутся только его ключи (клип ищется по владельцу цепочки)
+    for (const auto& op : objects) {
+        const Object& o = *op;
+        if (o.gameClips.empty()) continue;
+        bool mine = false;
+        for (const IkChain& q : o.ik) if (&q == &c) mine = true;
+        if (mine) { if (!o.keyWindow(k, f, lo, hi)) { lo = 0; hi = k.size(); } break; }
+    }
+    if (f <= k[lo].frame) { target = k[lo].target; pole = k[lo].pole; return; }
+    if (f >= k[hi - 1].frame) { target = k[hi - 1].target; pole = k[hi - 1].pole; return; }
+    size_t i = lo;
+    while (i + 1 < hi && k[i + 1].frame <= f) i++;
     float u = (f - k[i].frame) / std::max(1.f, (float)(k[i + 1].frame - k[i].frame));
     target = lerp(k[i].target, k[i + 1].target, u);
     pole = lerp(k[i].pole, k[i + 1].pole, u);
@@ -130,7 +151,8 @@ void Scene::ikApply(Object& o, float f) {
         if (!c.enabled || c.weight <= 0.f) continue;
         Vec3 T, P;
         ikTargetsAt(c, f, T, P);
-        IkSol s = solve(c, *o.anim, m, transformPoint(inv, T), transformPoint(inv, P));
+        const IkLimb L = c.kind == 0 ? ikLimb(o, c.tip) : IkLimb();
+        IkSol s = solve(c, L, *o.anim, m, transformPoint(inv, T), transformPoint(inv, P));
         if (!s.ok) continue;
         for (int i = 0; i < s.n; i++) {
             BoneDelta d;
@@ -149,11 +171,13 @@ bool Scene::ikEnable(int id, int node, int kind) {
     IkChain c;
     if (idx >= 0) c = o->ik[(size_t)idx];
     c.kind = kind;
+    IkLimb L;
     if (kind == 0) {
+        L = ikLimb(*o, node);   // только кости конечности: таз и торс не двигаются
+        if (!L.ok) return false;
         c.tip = node;
-        c.mid = boneParent(*o, c.tip);
-        c.root = c.mid >= 0 ? boneParent(*o, c.mid) : -1;
-        if (c.mid < 0 || c.root < 0) return false;
+        c.root = L.root;
+        c.mid = L.mid;
     } else {
         c.root = node; c.mid = c.tip = -1;
     }
@@ -165,14 +189,15 @@ bool Scene::ikEnable(int id, int node, int kind) {
     Mat4 M = o->world * o->fit;
     const Model& m = *models[(size_t)o->model].model;
     if (kind == 0) {
-        Vec3 A = posOf(a, cc.root), B = posOf(a, cc.mid), C = posOf(a, cc.tip);
+        Vec3 A = posOf(a, L.root), C = transformPoint(a.world[(size_t)L.endNode], L.endLocal);
+        Vec3 B = L.mid >= 0 ? posOf(a, L.mid) : (A + C) * 0.5f;
         Vec3 dir = normalize(C - A);
         Vec3 bend = (B - A) - dir * dot(B - A, dir);
         if (length(bend) < 1e-4f) bend = std::fabs(dir.z) < 0.9f ? cross(dir, Vec3(0, 0, 1)) : cross(dir, Vec3(1, 0, 0));
         bend = normalize(bend);
-        float L = length(B - A) + length(C - B);
+        float len = length(B - A) + length(C - B);
         cc.target = transformPoint(M, C);
-        cc.pole = transformPoint(M, B + bend * (0.5f * L));
+        cc.pole = transformPoint(M, B + bend * (0.5f * len));
     } else {
         Vec3 A = posOf(a, cc.root);
         Vec3 axis(0, 1, 0);
@@ -203,7 +228,8 @@ bool Scene::ikDisable(int id, int chain, int frame) {
     Mat4 inv = inverse(o->world * o->fit);
     Vec3 T, P;
     ikTargetsAt(c, (float)frame, T, P);
-    IkSol s = solve(c, *o->anim, m, transformPoint(inv, T), transformPoint(inv, P));
+    const IkLimb L = c.kind == 0 ? ikLimb(*o, c.tip) : IkLimb();
+    IkSol s = solve(c, L, *o->anim, m, transformPoint(inv, T), transformPoint(inv, P));
     c.enabled = false;
     if (s.ok) {
         for (int i = 0; i < s.n; i++) {

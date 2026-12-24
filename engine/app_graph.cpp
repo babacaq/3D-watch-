@@ -209,88 +209,109 @@ void App::panelGraph(const Rect& r) {
     auto Y = [&](float v) { return cv.b() - (v - gy0_) / (gy1_ - gy0_) * cv.h; };
     auto Fx = [&](float sx) { return gx0_ + (sx - cv.x) / cv.w * (gx1_ - gx0_); };
     auto Vy = [&](float sy) { return gy0_ + (cv.b() - sy) / cv.h * (gy1_ - gy0_); };
-    // --- зоны ввода: фон, затем касательные, затем ключи (последняя зона приоритетнее) ---
-    uint32_t zBg = ui.zone(cv);
-    struct HZ { uint32_t z; int frame; int kind; };   // kind 1 ключ, 2 выходная касательная, 3 входная
-    std::vector<HZ> zs;
-    const float hit = 16 * S;   // квадрат 32 dp (>= 28 px)
+    // --- ввод: одна зона на всё поле, что захвачено - решает расстояние от точки касания ---
+    // Порядок: сначала касательные выбранного ключа, потом ромбы, пустое место двигает поле.
+    uint32_t zCv = ui.zone(cv);
+    const float handleR = std::max(36.f, 22 * S);   // радиус захвата кружка касательной
+    const float keyR = std::max(32.f, 16 * S);      // половина стороны квадрата захвата ромба
+    const float coreR = 10 * S;                     // прямо по ромбу: берётся ключ, даже если кружок рядом
     struct HP { float x, y; };
-    auto handleOut = [&](size_t i, HP& p, float& dvEff) {
-        const GKey &a = ks[i], &b = ks[i + 1];
-        float dv = b.v[graphAxis_] - a.v[graphAxis_];
-        dvEff = std::fabs(dv) < 1e-4f ? (gy1_ - gy0_) * 0.25f : dv;
-        float bz[4]; std::copy(a.bz, a.bz + 4, bz);
+    auto segBz = [&](const GKey& a, float* bz) {
+        std::copy(a.bz, a.bz + 4, bz);
         if (a.ease != 3) { EasePreset pr = easePreset(a.ease == 0 ? 0 : 1); std::copy(pr.bz, pr.bz + 4, bz); }
-        p = {X(a.frame + bz[0] * (b.frame - a.frame)), Y(a.v[graphAxis_] + bz[1] * dvEff)};
     };
-    auto handleIn = [&](size_t i, HP& p, float& dvEff) {   // вторая точка сегмента (i, i+1), привязана к ключу i+1
-        const GKey &a = ks[i], &b = ks[i + 1];
+    auto segDv = [&](const GKey& a, const GKey& b) {
         float dv = b.v[graphAxis_] - a.v[graphAxis_];
-        dvEff = std::fabs(dv) < 1e-4f ? (gy1_ - gy0_) * 0.25f : dv;
-        float bz[4]; std::copy(a.bz, a.bz + 4, bz);
-        if (a.ease != 3) { EasePreset pr = easePreset(a.ease == 0 ? 0 : 1); std::copy(pr.bz, pr.bz + 4, bz); }
-        p = {X(a.frame + bz[2] * (b.frame - a.frame)), Y(a.v[graphAxis_] + bz[3] * dvEff)};
+        return std::fabs(dv) < 1e-4f ? (gy1_ - gy0_) * 0.25f : dv;
+    };
+    auto handlePos = [&](size_t seg, bool out) {   // кружок сегмента (seg, seg+1): out - у левого ключа, иначе у правого
+        const GKey &a = ks[seg], &b = ks[seg + 1];
+        float bz[4];
+        segBz(a, bz);
+        const int o2 = out ? 0 : 2;
+        return HP{X(a.frame + bz[o2] * (b.frame - a.frame)), Y(a.v[graphAxis_] + bz[o2 + 1] * segDv(a, b))};
     };
     int selIdx = -1;
     for (size_t i = 0; i < ks.size(); i++) if (ks[i].frame == gSel_) selIdx = (int)i;
-    if (selIdx >= 0) {
-        float dv;
-        HP p;
-        if ((size_t)selIdx + 1 < ks.size() && ks[(size_t)selIdx].ease != 2) { handleOut((size_t)selIdx, p, dv); zs.push_back({ui.zone(Rect(p.x - hit, p.y - hit, 2 * hit, 2 * hit)), ks[(size_t)selIdx].frame, 2}); }
-        if (selIdx > 0 && ks[(size_t)selIdx - 1].ease != 2) { handleIn((size_t)selIdx - 1, p, dv); zs.push_back({ui.zone(Rect(p.x - hit, p.y - hit, 2 * hit, 2 * hit)), ks[(size_t)selIdx].frame, 3}); }
-    }
-    for (const GKey& k : ks) {
-        float kx = X((float)k.frame), ky = Y(k.v[graphAxis_]);
-        if (kx < cv.x - hit || kx > cv.r() + hit) continue;
-        zs.push_back({ui.zone(Rect(kx - hit, ky - hit, 2 * hit, 2 * hit)), k.frame, 1});
-    }
-    // --- ввод ---
+    const bool hasOut = selIdx >= 0 && (size_t)selIdx + 1 < ks.size() && ks[(size_t)selIdx].ease != 2;
+    const bool hasIn = selIdx > 0 && ks[(size_t)selIdx - 1].ease != 2;
+    auto pickAt = [&](float x, float y, int& kind, int& frame, HP& at) {
+        kind = 4; frame = -1; at = {x, y};
+        float best = handleR, hd = 1e9f;
+        int hk = 0;
+        HP hp{0, 0};
+        for (int q = 0; q < 2; q++) {
+            if (q == 0 ? !hasOut : !hasIn) continue;
+            const HP p = handlePos((size_t)(q == 0 ? selIdx : selIdx - 1), q == 0);
+            const float d = std::hypot(p.x - x, p.y - y);
+            if (d <= best) { best = d; hd = d; hk = q == 0 ? 2 : 3; hp = p; }
+        }
+        float kbest = 1e9f;
+        int kf = -1;
+        HP kp{0, 0};
+        for (const GKey& k : ks) {
+            const float kx = X((float)k.frame), ky = Y(k.v[graphAxis_]);
+            if (std::fabs(kx - x) > keyR || std::fabs(ky - y) > keyR) continue;
+            const float d = std::hypot(kx - x, ky - y);
+            if (d < kbest) { kbest = d; kf = k.frame; kp = {kx, ky}; }
+        }
+        const bool core = kf >= 0 && kbest <= coreR && kbest < hd;
+        if (hk && !core) { kind = hk; frame = gSel_; at = hp; }
+        else if (kf >= 0) { kind = 1; frame = kf; at = kp; }
+    };
     bool pointer = ui.pointerDown() && !ui.blocked;
-    if (!ui.pointerDown()) { gDrag_ = 0; }
-    if (pointer && gDrag_ == 0 && ui.pressedNow()) {
-        for (const HZ& h : zs) if (ui.pressedId(h.z)) { gDrag_ = h.kind; gDragFrame_ = h.frame; }
-        if (gDrag_ == 0 && ui.pressedId(zBg)) gDrag_ = 4;
-        if (gDrag_ == 1) gSel_ = gDragFrame_;
-        else if (gDrag_ == 2 || gDrag_ == 3) gDragFrame_ = gSel_;
+    if (!ui.pointerDown()) gDrag_ = 0;
+    if (pointer && gDrag_ == 0 && ui.pressedId(zCv)) {
+        int kind, frame;
+        HP at;
+        pickAt(ui.downX(), ui.downY(), kind, frame, at);
+        gDrag_ = kind; gDragFrame_ = frame;
+        gGrabX_ = at.x - ui.downX(); gGrabY_ = at.y - ui.downY();   // палец не обязан быть по центру: без скачка
+        if (kind == 1) { gSel_ = frame; selIdx = -1; for (size_t i = 0; i < ks.size(); i++) if (ks[i].frame == gSel_) selIdx = (int)i; }
+        ui.takeOwner(zCv);
     }
     if (pointer && gDrag_ != 0 && ui.moved()) {
-        ui.takeOwner(gDrag_ == 4 ? zBg : [&]() { for (const HZ& h : zs) if (h.frame == gDragFrame_ && h.kind == gDrag_) return h.z; return zBg; }());
-        float mx = ui.px(), my = ui.py();
+        const float mx = ui.px() + gGrabX_, my = ui.py() + gGrabY_;
         if (gDrag_ == 4) {
             float dxf = -ui.dragDx() / cv.w * (gx1_ - gx0_), dyv = ui.dragDy() / cv.h * (gy1_ - gy0_);
             gx0_ += dxf; gx1_ += dxf; gy0_ += dyv; gy1_ += dyv;
         } else if (gDrag_ == 1) {
             beginEdit();
-            int nf = std::max(scene.proj.frameStart, (int)std::lround(Fx(mx)));
+            int nf = std::max(scene.proj.frameStart, (int)std::lround(Fx(mx)));   // только целые кадры
             float nv = Vy(my);
             int idx = -1;
             for (size_t i = 0; i < ks.size(); i++) if (ks[i].frame == gDragFrame_) idx = (int)i;
             if (idx > 0) nf = std::max(nf, ks[(size_t)idx - 1].frame + 1);
             if (idx >= 0 && (size_t)idx + 1 < ks.size()) nf = std::min(nf, ks[(size_t)idx + 1].frame - 1);
+            const bool follow = curFrame() == gDragFrame_ && nf != gDragFrame_;
             graphEditKey(graphChan_, selBone_, gDragFrame_, graphAxis_, true, nv, false, 0, nullptr, nf);
             gDragFrame_ = nf; gSel_ = nf;
-            for (const HZ& h : zs) (void)h;
+            if (follow) { playing_ = false; gotoFrame(nf); }   // курсор стоял на ключе - едет вместе с ним
         } else if (selIdx >= 0) {
             beginEdit();
-            size_t si = gDrag_ == 2 ? (size_t)selIdx : (size_t)selIdx - 1;   // сегмент, который меняем
+            const size_t si = gDrag_ == 2 ? (size_t)selIdx : (size_t)selIdx - 1;   // сегмент, который меняем
             if (si + 1 < ks.size()) {
                 const GKey &a = ks[si], &b = ks[si + 1];
                 float bz[4];
-                std::copy(a.bz, a.bz + 4, bz);
-                if (a.ease != 3) { EasePreset pr = easePreset(a.ease == 0 ? 0 : 1); std::copy(pr.bz, pr.bz + 4, bz); }
-                float dv = b.v[graphAxis_] - a.v[graphAxis_];
-                float dvEff = std::fabs(dv) < 1e-4f ? (gy1_ - gy0_) * 0.25f : dv;
-                float hx = clampf((Fx(mx) - a.frame) / std::max(1.f, (float)(b.frame - a.frame)), 0.f, 1.f);
-                float hy = clampf((Vy(my) - a.v[graphAxis_]) / dvEff, -2.f, 3.f);
+                segBz(a, bz);
+                const float hx = clampf((Fx(mx) - a.frame) / std::max(1.f, (float)(b.frame - a.frame)), 0.f, 1.f);
+                const float hy = clampf((Vy(my) - a.v[graphAxis_]) / segDv(a, b), -2.f, 3.f);
                 if (gDrag_ == 2) { bz[0] = hx; bz[1] = hy; } else { bz[2] = hx; bz[3] = hy; }
                 graphEditKey(graphChan_, selBone_, a.frame, 0, false, 0.f, true, 3, bz, a.frame);
             }
         }
+        ks = gatherKeys(*o, graphChan_, selBone_);   // кривая перерисовывается в этом же кадре
     }
-    if (ui.tapOn(zBg, cv)) gSel_ = -1;
-    for (const HZ& h : zs)
-        if (h.kind == 1 && ui.tapOn(h.z, Rect(0, 0, 1e5f, 1e5f))) { gSel_ = h.frame; if (curFrame() != h.frame) gotoFrame(h.frame); }
+    if (ui.tapOn(zCv, cv)) {
+        int kind, frame;
+        HP at;
+        pickAt(ui.px(), ui.py(), kind, frame, at);
+        if (kind == 1) { gSel_ = frame; if (curFrame() != frame) { playing_ = false; gotoFrame(frame); } }
+        else if (kind == 4) gSel_ = -1;
+    }
     if (!ui.pointerDown()) editStarted_ = false;
+    selIdx = -1;
+    for (size_t i = 0; i < ks.size(); i++) if (ks[i].frame == gSel_) selIdx = (int)i;
     // --- рисование ---
     g.pushClip(cv);
     g.rect(cv, Col(0.075f, 0.078f, 0.088f, 1.f), 10 * S);
@@ -301,11 +322,20 @@ void App::panelGraph(const Rect& r) {
     };
     {
         float sx = std::max(1.f, niceStep(gx1_ - gx0_, std::max(3, (int)(cv.w / (60 * S)))));
+        const float ly = niceStep(gy1_ - gy0_, std::max(3, (int)(cv.h / (46 * S))));
+        float labW = 0;   // ширина колонки подписей значений
+        for (float v = std::ceil(gy0_ / ly) * ly; v <= gy1_; v += ly) {
+            char b[24]; std::snprintf(b, sizeof b, "%.4g", v);
+            labW = std::max(labW, g.textWidth(b, 10 * S));
+        }
+        const float labX = cv.x + 4 * S + labW + 6 * S;
         for (float f = std::ceil(gx0_ / sx) * sx; f <= gx1_; f += sx) {
             float x = X(f);
             g.line(x, cv.y, x, cv.b(), 1.f * S, Col(1.f, 1.f, 1.f, 0.07f));
             char b[16]; std::snprintf(b, sizeof b, "%d", (int)std::lround(f));
-            g.text(b, x + 3 * S, cv.b() - 4 * S, 10 * S, Col(1.f, 1.f, 1.f, 0.38f));
+            const float tx = std::max(x + 3 * S, labX), tw = g.textWidth(b, 10 * S);
+            if (tx > x + 3 * S && tx + tw + 4 * S > X(f + sx)) continue;   // сдвинутая подпись не должна наехать на следующую
+            g.text(b, tx, cv.b() - 4 * S, 10 * S, Col(1.f, 1.f, 1.f, 0.38f));
         }
         float sy = niceStep(gy1_ - gy0_, std::max(3, (int)(cv.h / (46 * S))));
         for (float v = std::ceil(gy0_ / sy) * sy; v <= gy1_; v += sy) {
@@ -340,19 +370,15 @@ void App::panelGraph(const Rect& r) {
     if (selIdx >= 0) {
         const GKey& sk = ks[(size_t)selIdx];
         float kx = X((float)sk.frame), ky = Y(sk.v[graphAxis_]);
-        float dv;
-        HP p;
-        Col hc(1.f, 1.f, 1.f, 0.9f);
-        if ((size_t)selIdx + 1 < ks.size() && sk.ease != 2) {
-            handleOut((size_t)selIdx, p, dv);
-            g.line(kx, ky, p.x, p.y, 1.4f * S, hc.alpha(0.6f));
-            g.circle(p.x, p.y, 7 * S, Col(0.f, 0.f, 0.f, 0.5f)); g.circle(p.x, p.y, 5.5f * S, theme::orange);
-        }
-        if (selIdx > 0 && ks[(size_t)selIdx - 1].ease != 2) {
-            handleIn((size_t)selIdx - 1, p, dv);
-            g.line(kx, ky, p.x, p.y, 1.4f * S, hc.alpha(0.6f));
-            g.circle(p.x, p.y, 7 * S, Col(0.f, 0.f, 0.f, 0.5f)); g.circle(p.x, p.y, 5.5f * S, Col(0.55f, 0.85f, 1.f, 1.f));
-        }
+        const Col hc(1.f, 1.f, 1.f, 0.55f);
+        auto knob = [&](const HP& p, const Col& c, bool held) {
+            g.line(kx, ky, p.x, p.y, 1.4f * S, hc);
+            g.circle(p.x, p.y, (held ? 11.f : 8.f) * S, Col(0.f, 0.f, 0.f, 0.5f));
+            g.circle(p.x, p.y, (held ? 9.f : 6.5f) * S, c);
+            if (ui.record) ui.rects[c.r > 0.8f ? "gr:hOut" : "gr:hIn"] = Rect(p.x - 6 * S, p.y - 6 * S, 12 * S, 12 * S);
+        };
+        if ((size_t)selIdx + 1 < ks.size() && sk.ease != 2) knob(handlePos((size_t)selIdx, true), theme::orange, gDrag_ == 2);
+        if (selIdx > 0 && ks[(size_t)selIdx - 1].ease != 2) knob(handlePos((size_t)selIdx - 1, false), Col(0.55f, 0.85f, 1.f, 1.f), gDrag_ == 3);
     }
     // ключи
     for (const GKey& k : ks) {
@@ -362,6 +388,7 @@ void App::panelGraph(const Rect& r) {
         Col c = sel ? theme::orange : Col(1.f, 1.f, 1.f, 0.95f);
         g.tri(kx, ky - rr, kx + rr, ky, kx, ky + rr, Col(0.f, 0.f, 0.f, 0.6f));
         g.tri(kx, ky - rr, kx - rr, ky, kx, ky + rr, Col(0.f, 0.f, 0.f, 0.6f));
+        if (ui.record) ui.rects["gr:key" + std::to_string(k.frame)] = Rect(kx - 6 * S, ky - 6 * S, 12 * S, 12 * S);
         float r2 = rr - 1.6f * S;
         g.tri(kx, ky - r2, kx + r2, ky, kx, ky + r2, c);
         g.tri(kx, ky - r2, kx - r2, ky, kx, ky + r2, c);

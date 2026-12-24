@@ -1215,6 +1215,18 @@ TKey Scene::meshPoseAt(const MeshXf* x, float f) {
     return sampleKeys(manual, f);   // для запечённого участка (f >= bakedFrom) абсолютную позу берёт updateMeshMatrices
 }
 
+TKey Scene::meshOffsetAt(const Object& o, const MeshXf& x, float f) const {
+    if (x.bakedFrom > 0 && f >= (float)x.bakedFrom) {
+        std::vector<TKey> baked;
+        for (const auto& q : x.keys) if (q.frame >= x.bakedFrom) baked.push_back(q);
+        TKey k = sampleKeys(baked, f);
+        Vec3 pw;
+        if (meshPivot(o, x.mesh, pw)) k.t = k.t - pw;
+        return k;
+    }
+    return const_cast<Scene*>(this)->meshPoseAt(&x, f);
+}
+
 void Scene::updateMeshMatrices(Object& o, float f) {
     if (o.meshXf.empty()) { if (!o.meshM.empty()) o.meshM.clear(); return; }
     int n = modelMeshCount(o);
@@ -1292,7 +1304,9 @@ int Scene::bakeMeshPhysics(int objId, int mi) {
     if (!x0 || !x0->phys.enabled) return 0;
     const MeshPhys P = x0->phys;
     const int fps = std::max(1, proj.fps);
-    const int start = std::max(proj.frameStart, P.start), end = std::max(start + 1, proj.frameEnd);
+    const int start = std::max(proj.frameStart, P.start);
+    // защита от «вечного» расчёта: не дальше 20 секунд после старта, даже если диапазон проекта до 20000 кадров
+    const int end = std::min(std::max(start + 1, proj.frameEnd), start + std::max(30, fps * 20));
     const float keepFrame = frame_;
     clearMeshBake(objId, mi);
     x0 = meshXfOf(*o, mi, false);
@@ -1342,6 +1356,7 @@ int Scene::bakeMeshPhysics(int objId, int mi) {
     bool rest = false;
     Vec3 spin(0, 0, 0);
     for (int f = start; f <= end; f++) {
+        if (rest && !dense.empty() && dense.back().f < f - 1) break;   // тело лежит: остальные кадры не нужны, берём последний
         if (f > start && !rest) {
             for (int s = 0; s < sub; s++) {
                 vel.y -= 9.81f * h;
@@ -1369,6 +1384,7 @@ int Scene::bakeMeshPhysics(int objId, int mi) {
             }
         }
         dense.push_back({f, pos, rot});
+        if (rest) break;   // последний кадр движения записан - дальше поза не меняется
     }
     // прореживание: оставляем кадры, без которых линейная интерполяция уходит дальше 3 мм
     std::vector<size_t> keep;
@@ -1376,6 +1392,7 @@ int Scene::bakeMeshPhysics(int objId, int mi) {
     size_t anchor = 0;
     for (size_t i = 1; i < dense.size(); i++) {
         bool bad = false;
+        if (i - anchor > 240) bad = true;   // окно ограничено: прореживание остаётся линейным по времени
         for (size_t j = anchor + 1; j < i && !bad; j++) {
             float t = (float)(dense[j].f - dense[anchor].f) / (float)std::max(1, dense[i].f - dense[anchor].f);
             Vec3 lin = dense[anchor].pos + (dense[i].pos - dense[anchor].pos) * t;

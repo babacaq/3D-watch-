@@ -1,4 +1,7 @@
 // Тесты сцены без GL: ключи, прицепление/отцепление (в т.ч. к кости), эффекты, сохранение, отмена.
+#include <chrono>
+
+#include "actions.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1693,8 +1696,10 @@ int main(int argc, char** argv) {
         s.boneWorldPos(*o, footL, f1);
         CHECK(near3(f0, f1, 2e-3f), "u15: no pose jump on enable (%f %f %f vs %f %f %f)", f0.x, f0.y, f0.z, f1.x, f1.y, f1.z);
         int ci = s.ikIndex(*o, footL);
-        CHECK(ci >= 0 && o->ik[(size_t)ci].enabled && o->ik[(size_t)ci].root == hips && o->ik[(size_t)ci].mid == legL, "u15: chain bones");
-        Vec3 tg = o->ik[(size_t)ci].target + Vec3(0.08f, 0.1f, 0.05f);
+        CHECK(ci >= 0 && o->ik[(size_t)ci].enabled && o->ik[(size_t)ci].root == legL && o->ik[(size_t)ci].mid == -1, "u15: chain bones");   // Update16: таз в цепочку не входит
+        Vec3 hip0;
+        s.boneWorldPos(*o, legL, hip0);
+        Vec3 tg = hip0 + normalize(o->ik[(size_t)ci].target + Vec3(0.08f, 0.1f, 0.05f) - hip0) * length(o->ik[(size_t)ci].target - hip0);
         s.ikSetTarget(id, ci, tg, nullptr, 1);
         Vec3 f2;
         s.boneWorldPos(*o, footL, f2);
@@ -1734,7 +1739,7 @@ int main(int argc, char** argv) {
         Vec3 g1;
         s.boneWorldPos(*o, footL, g1);
         CHECK(near3(g0, g1, 3e-3f), "u15: pose kept after IK off (%f %f %f vs %f %f %f)", g0.x, g0.y, g0.z, g1.x, g1.y, g1.z);
-        CHECK(s.boneHasKey(*o, hips, 30) && s.boneHasKey(*o, legL, 30), "u15: FK keys written");
+        CHECK(!s.boneHasKey(*o, hips, 30) && s.boneHasKey(*o, legL, 30), "u15: FK keys written");
         // Aim: кость ArmR смотрит на цель
         int armR = -1;
         for (size_t i = 0; i < m.nodes.size(); i++) if (m.nodes[i].name == "ArmR") armR = (int)i;
@@ -1934,6 +1939,294 @@ int main(int argc, char** argv) {
         size_t meshesAll = 0;
         for (auto& nd : mm.nodes) meshesAll += nd.meshes.size();
         CHECK(J["meshes"].size() + 1 == meshesAll, "u15: hidden mesh left out (%zu of %zu)", J["meshes"].size(), meshesAll);
+    }
+
+    // --- Update16: физика на отдельном меше не должна подвешивать приложение ---
+    {
+        Scene s;
+        s.proj.frameStart = 1; s.proj.frameEnd = 20000; s.proj.fps = 30;
+        int id = s.addModel(makeRig(false), "rig", "Rig");
+        s.evaluate(1);
+        int nid = s.separateMesh(id, 0, false, "u16_sep.glb");
+        Object* n = s.find(nid);
+        CHECK(n != nullptr, "u16: separated");
+        auto t0 = std::chrono::steady_clock::now();
+        if (n) { n->t.y += 5.f; n->phys.enabled = true; n->phys.kind = 0; n->phys.start = 1; }
+        s.evaluate(1);
+        s.evaluate(40);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        float y1 = n ? n->world.m[13] : 0.f;
+        s.evaluate(90);
+        float y2 = n ? s.find(nid)->world.m[13] : 0.f;
+        printf("u16 phys enable ms=%.1f y1=%.3f y90=%.3f\n", ms, y1, y2);
+        CHECK(std::isfinite(y2) && y2 < y1 - 1.f, "u16: separated body falls (%.3f -> %.3f)", y1, y2);
+        CHECK(ms < 300.0, "u16: enabling physics is fast (%.1f ms)", ms);
+        Scene e;
+        e.proj.frameStart = 1; e.proj.frameEnd = 20000; e.proj.fps = 30;
+        int eid = e.addModel(makeRig(false), "rig2", "Rig2");
+        Object* eo = e.find(eid);
+        eo->phys.enabled = true; eo->phys.start = 1;
+        e.evaluate(5);
+        CHECK(std::isfinite(eo->world.m[12]) && std::isfinite(eo->world.m[13]), "u16: finite world after physics");
+        Scene m;
+        m.proj.frameStart = 1; m.proj.frameEnd = 20000; m.proj.fps = 30;
+        int mid = m.addModel(makeRig(false), "rig3", "Rig3");
+        m.evaluate(1);
+        auto t1 = std::chrono::steady_clock::now();
+        MeshXf* mx = m.meshXfOf(*m.find(mid), 0, true);
+        mx->phys.enabled = true; mx->phys.start = 1;
+        int nk = m.bakeMeshPhysics(mid, 0);
+        double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        printf("u16 mesh bake ms=%.1f keys=%d\n", ms2, nk);
+        CHECK(ms2 < 300.0, "u16: mesh physics bake is fast (%.1f ms)", ms2);
+    }
+
+    // --- Update16: IK только по конечности, контроллеры-ленты, пирамидки внутри частей тела ---
+    {
+        Scene s;
+        int id = s.addModel(makeR6Model(), "primitive:r6", "R6");
+        const Object* o = s.find(id);
+        s.evaluate(1);
+        const Model& m = *s.models[(size_t)o->model].model;
+        auto node = [&](const char* n) { for (size_t i = 0; i < m.nodes.size(); i++) if (m.nodes[i].name == n) return (int)i; return -1; };
+        const int root = node("HumanoidRootPart"), torso = node("Torso"), head = node("Head"), legL = node("Left Leg"), legR = node("Right Leg"), armR = node("Right Arm");
+        CHECK(s.isTrunkBone(*o, root) && s.isTrunkBone(*o, torso) && !s.isTrunkBone(*o, legL), "u16: trunk bones");
+        CHECK(!s.ikEnable(id, torso, 0), "u16: no IK on torso");
+        IkLimb L = s.ikLimb(*o, legL);
+        CHECK(L.ok && L.root == legL && L.mid == -1, "u16: R6 leg is a one-bone chain");
+        Vec3 t0, r0, tA, rA;
+        s.boneWorldPos(*o, torso, t0); s.boneWorldPos(*o, root, r0); s.boneWorldPos(*o, head, tA);
+        CHECK(s.ikEnable(id, legL, 0), "u16: leg IK");
+        int ci = s.ikIndex(*o, legL);
+        CHECK(ci >= 0 && !s.ikHasPole(*o, o->ik[(size_t)ci]), "u16: one bone - no pole");
+        Vec3 before = o->ik[(size_t)ci].target;
+        s.ikSetTarget(id, ci, before + Vec3(0.3f, 0.3f, 0.4f), nullptr, 1);
+        Vec3 t1, r1, h1;
+        s.boneWorldPos(*o, torso, t1); s.boneWorldPos(*o, root, r1); s.boneWorldPos(*o, head, h1);
+        CHECK(near3(t0, t1, 1e-5f) && near3(r0, r1, 1e-5f) && near3(tA, h1, 1e-5f), "u16: body stays when the foot is dragged");
+        Vec3 plate[4];
+        CHECK(s.footPlate(*o, o->ik[(size_t)ci], before, plate), "u16: foot plate");
+        CHECK(std::fabs(plate[0].y - before.y) < 0.02f, "u16: plate is at the sole (%f vs %f)", plate[0].y, before.y);
+        // цвета сторон
+        CHECK(s.boneSide(*o, armR) == 1 && s.boneSide(*o, legL) == 2 && s.boneSide(*o, legR) == 1 && s.boneSide(*o, torso) == 0 && s.boneSide(*o, head) == 0, "u16: sides");
+        // ленты: у корня нет, у ноги есть и она обнимает ногу
+        std::vector<Vec3> a, b;
+        CHECK(!s.boneController(*o, root, a, b), "u16: no controller for the root");
+        CHECK(s.boneController(*o, legR, a, b) && a.size() == 8 && b.size() == 8, "u16: belt ribbon");
+        Vec3 mn = a[0], mx = a[0];
+        for (const Vec3& p : a) { mn = {std::min(mn.x, p.x), std::min(mn.y, p.y), std::min(mn.z, p.z)}; mx = {std::max(mx.x, p.x), std::max(mx.y, p.y), std::max(mx.z, p.z)}; }
+        CHECK(mx.y - mn.y < 0.02f && mx.x - mn.x > 0.2f && mx.z - mn.z > 0.2f, "u16: ribbon is horizontal (%f %f %f)", mx.x - mn.x, mx.y - mn.y, mx.z - mn.z);
+        CHECK(s.boneController(*o, head, a, b) && a.size() == 20, "u16: head halo");
+        // пирамидки: голова и хвост внутри своей части
+        Vec3 ph, pt;
+        CHECK(!s.boneSegment(*o, root, ph, pt), "u16: no pyramid for the root");
+        CHECK(s.boneSegment(*o, armR, ph, pt), "u16: arm pyramid");
+        CHECK(std::fabs(ph.x - pt.x) < 0.02f && ph.y > pt.y + 0.3f, "u16: arm pyramid goes down the arm (%f %f -> %f %f)", ph.x, ph.y, pt.x, pt.y);
+    }
+    // --- Update16: две кости конечности (бедро - голень - стопа) ---
+    {
+        auto mdl = std::make_unique<Model>();
+        auto add = [&](const char* n, int p, Vec3 t) { Node nd; nd.name = n; nd.parent = p; nd.t = t; mdl->nodes.push_back(nd); return (int)mdl->nodes.size() - 1; };
+        const int root = add("Allen_bella1", -1, {0, 0, 0});
+        const int hips = add("mixamorig:Hips", root, {0, 1, 0});
+        const int thigh = add("mixamorig:LeftUpLeg", hips, {0.1f, 0, 0});
+        const int shin = add("mixamorig:LeftLeg", thigh, {0, -0.5f, 0.02f});
+        const int foot = add("mixamorig:LeftFoot", shin, {0, -0.5f, -0.02f});
+        mdl->finalize();
+        Scene s;
+        int id = s.addModel(std::move(mdl), "t2", "T2");
+        const Object* o = s.find(id);
+        s.evaluate(1);
+        for (int n : {foot, shin, thigh}) {
+            IkLimb L = s.ikLimb(*o, n);
+            CHECK(L.ok && L.root == thigh && L.mid == shin, "u16: two-bone leg from node %d (%d %d)", n, L.root, L.mid);
+        }
+        CHECK(!s.ikLimb(*o, hips).ok && !s.ikLimb(*o, root).ok, "u16: no IK on hips/root");
+        Vec3 h0, h1, f;
+        s.boneWorldPos(*o, hips, h0);
+        CHECK(s.ikEnable(id, foot, 0), "u16: two-bone enable");
+        int ci = s.ikIndex(*o, foot);
+        Vec3 tg = o->ik[(size_t)ci].target + Vec3(0, 0.15f * length(o->ik[(size_t)ci].target - h0), 0.05f);
+        s.ikSetTarget(id, ci, tg, nullptr, 1);
+        s.boneWorldPos(*o, hips, h1);
+        s.boneWorldPos(*o, foot, f);
+        CHECK(near3(h0, h1, 1e-5f) && near3(f, tg, 5e-3f), "u16: foot follows, hips stay (%f %f %f vs %f %f %f)", f.x, f.y, f.z, tg.x, tg.y, tg.z);
+    }
+
+    // --- Update16: ключи картинки из галереи (ступенчатые) ---
+    {
+        Scene s;
+        int id = s.addModel(makeR6Model(), "primitive:r6", "R6");
+        s.evaluate(0);
+        s.setTexture(id, -1, "/tmp/a.png", 0);
+        Object* o = s.find(id);
+        CHECK(o->texPathFor(0) == "/tmp/a.png" && o->texPathKeys.empty(), "u16: no keys - constant texture");
+        CHECK(s.toggleTexKey(id, -1, 0) && s.texKeyAt(*s.find(id), -1, 0), "u16: key at 0");
+        s.evaluate(15);
+        s.setTexture(id, -1, "/tmp/b.png", 15);
+        CHECK(s.find(id)->texPathFor(0) == "/tmp/b.png", "u16: new picture is shown before keying");
+        s.evaluate(15);
+        CHECK(s.find(id)->texPathFor(0) == "/tmp/b.png", "u16: still shown on the same frame");
+        CHECK(s.toggleTexKey(id, -1, 15), "u16: key at 15");
+        const int fr[5] = {0, 7, 14, 15, 22};
+        const char* want[5] = {"/tmp/a.png", "/tmp/a.png", "/tmp/a.png", "/tmp/b.png", "/tmp/b.png"};
+        for (int i = 0; i < 5; i++) { s.evaluate((float)fr[i]); CHECK(s.find(id)->texPathFor(0) == want[i], "u16: step at %d -> %s", fr[i], s.find(id)->texPathFor(0).c_str()); }
+        s.setTexture(id, -1, "/tmp/c.png", 22);
+        s.evaluate(3); s.evaluate(22);
+        CHECK(s.find(id)->texPathFor(0) == "/tmp/b.png", "u16: unrecorded picture is dropped on scrub");
+        std::string js = s.saveProject(), err;
+        Scene s2;
+        CHECK(s2.loadProject(js, &err), "u16: reload (%s)", err.c_str());
+        const Object* o2 = nullptr;
+        for (auto& op : s2.objects) if (op->type == ObjType::Model) o2 = op.get();
+        CHECK(o2 && o2->texPathKeys.size() == 2, "u16: texture keys persisted");
+        s2.evaluate(20);
+        CHECK(o2 && o2->texPathFor(0) == "/tmp/b.png", "u16: keys play after reload");
+        s.evaluate(15);
+        CHECK(!s.toggleTexKey(id, -1, 15), "u16: diamond removes the key");
+        s.clearTexture(id, -1);
+        CHECK(s.find(id)->texPathKeys.empty() && s.find(id)->texPathFor(0).empty(), "u16: trash removes picture and keys");
+    }
+
+    // --- Update16: именованные клипы и animations[] в GLB ---
+    {
+        Scene s;
+        const int fps = s.proj.fps = 24;
+        s.proj.frameStart = 0;
+        s.proj.frameEnd = 72;
+        int id = s.addModel(makeR6Model(), "primitive:r6", "Hero");
+        Object* o = s.find(id);
+        int leg = -1;
+        { const std::unique_ptr<Model> probe = makeR6Model(); for (int i = 0; i < (int)probe->nodes.size(); i++) if (probe->nodes[(size_t)i].name == "Left Leg") leg = i; }
+        CHECK(leg >= 0, "u16c: leg bone");
+        s.setBoneKey(id, leg, 0, Vec3(), Quat());
+        s.setBoneKey(id, leg, fps, Vec3(), quatEuler(0.5f, 0, 0));
+        s.evaluate((float)fps);
+        const int second = s.addGameClip(id, fps, "Run");
+        o = s.find(id);
+        CHECK(second > 0 && o->gameClips.size() == 2, "u16c: two clips (%zu)", o->gameClips.size());
+        if (o->gameClips.size() == 2) {
+            const GameClip a = o->gameClips[0], b = o->gameClips[1];
+            CHECK(a.name == "Clip_1" && a.start == 0 && a.end == fps, "u16c: existing keys become a clip (%s %d %d)", a.name.c_str(), a.start, a.end);
+            CHECK(b.name == "Run" && b.start > a.end && b.end - b.start == 2 * fps, "u16c: new block %s %d %d", b.name.c_str(), b.start, b.end);
+            Vec3 t; Quat q;
+            const Quat q30 = quatEuler(0.5f, 0, 0);
+            CHECK(s.boneDeltaAt(*o, leg, (float)b.start, t, q) && std::fabs(q.x - q30.x) < 1e-3f, "u16c: pose carried into new clip");
+            s.setBoneKey(id, leg, b.start + fps, Vec3(), quatEuler(-1.0f, 0, 0));
+            s.renameGameClip(id, a.id, "Idle");
+            o = s.find(id);
+            CHECK(s.boneDeltaAt(*o, leg, (float)a.end, t, q) && std::fabs(q.x - q30.x) < 1e-3f, "u16c: edits stay inside their clip");
+            CHECK(s.uniqueClipName(*o, "Idle") == "Idle_2", "u16c: names stay unique");
+            // сдвиг блока переносит его ключи
+            CHECK(s.moveGameClip(id, b.id, b.start + 10), "u16c: move");
+            o = s.find(id);
+            const GameClip m2 = o->gameClips[1];
+            CHECK(m2.start == b.start + 10 && s.boneDeltaAt(*o, leg, (float)(m2.start + fps), t, q) && q.x < -0.4f, "u16c: keys moved with the block (%d, %f)", m2.start, q.x);
+            // наложение на соседа невозможно
+            s.moveGameClip(id, b.id, a.start);
+            o = s.find(id);
+            for (size_t i = 0; i + 1 < o->gameClips.size(); i++) CHECK(o->gameClips[i].end < o->gameClips[i + 1].start, "u16c: blocks never overlap");
+            s.moveGameClip(id, b.id, m2.start);
+            CHECK(s.retimeGameClip(id, b.id, m2.start, m2.start + fps), "u16c: trim");
+            o = s.find(id);
+            CHECK(o->gameClips[1].end - o->gameClips[1].start == fps, "u16c: trimmed length");
+
+            std::string js = s.saveProject(), err;
+            Scene s2;
+            CHECK(s2.loadProject(js, &err), "u16c: reload (%s)", err.c_str());
+            const Object* o2 = nullptr;
+            for (auto& op : s2.objects) if (op->type == ObjType::Model) o2 = op.get();
+            CHECK(o2 && o2->gameClips.size() == 2 && o2->gameClips[0].name == "Idle" && o2->gameClips[1].name == "Run", "u16c: clips persisted");
+
+            GlbOptions op;
+            op.f0 = s.proj.frameStart; op.f1 = s.proj.frameEnd; op.fps = fps;
+            std::vector<uint8_t> glb;
+            CHECK(exportSkeletalGlb(s, id, op, glb, err), "u16c: export (%s)", err.c_str());
+            const std::string text = glb.size() > 20 ? std::string(glb.begin() + 20, glb.begin() + 20 + (glb[12] | (glb[13] << 8) | (glb[14] << 16))) : std::string();
+            CHECK(text.find("{\"name\":\"Idle\",\"samplers\"") != std::string::npos && text.find("{\"name\":\"Run\",\"samplers\"") != std::string::npos, "u16c: named animations");
+            Json j;
+            CHECK(JsonParser(text.data(), text.size()).parse(j) && j["animations"].size() == 2, "u16c: two animations");
+            for (size_t a2 = 0; a2 < j["animations"].size(); a2++) {
+                const Json& an = j["animations"][a2];
+                const Json& acc = j["accessors"][(size_t)an["samplers"][(size_t)0]["input"].integer(0)];
+                CHECK(std::fabs(acc["min"][(size_t)0].number(-1)) < 1e-6 && std::fabs(acc["max"][(size_t)0].number(-1) - 1.0) < 1e-4 && acc["count"].integer(0) == fps + 1,
+                      "u16c: clip %zu starts at 0 and lasts 1 s", a2);
+            }
+
+            // копия клипа и удаление
+            const int dup = s.duplicateGameClip(id, b.id);
+            o = s.find(id);
+            CHECK(dup > 0 && o->gameClips.size() == 3 && o->gameClips[2].name == "Run_2", "u16c: duplicate");
+            CHECK(s.removeGameClip(id, dup) && s.find(id)->gameClips.size() == 2, "u16c: remove");
+        }
+    }
+
+    // --- Update16: следующий шот и библиотека поз и клипов ---
+    {
+        CHECK(nextShotName("Fight_01") == "Fight_02" && nextShotName("Fight_09") == "Fight_10" && nextShotName("Fight") == "Fight_02" && nextShotName("Scene 99") == "Scene 100",
+              "u16s: shot numbering");
+        Scene s;
+        const int fps = s.proj.fps = 24;
+        s.proj.frameStart = 0;
+        s.proj.frameEnd = 72;
+        const int a = s.addModel(makeR6Model(), "primitive:r6", "A"), b = s.addModel(makeR6Model(), "primitive:r6", "B");
+        const std::unique_ptr<Model> probe = makeR6Model();
+        int lArm = -1, rArm = -1;
+        for (int i = 0; i < (int)probe->nodes.size(); i++) { if (probe->nodes[(size_t)i].name == "Left Arm") lArm = i; if (probe->nodes[(size_t)i].name == "Right Arm") rArm = i; }
+        CHECK(lArm >= 0 && rArm >= 0, "u16s: arms");
+        s.setBoneKey(a, rArm, 0, Vec3(), Quat());
+        s.setBoneKey(a, rArm, fps, Vec3(), quatEuler(-1.2f, 0, 0.3f));
+        s.setLocal(a, {0, 0, 0}, {0, 0, 0}, {1, 1, 1}); s.insertKey(a, 0);
+        s.setLocal(a, {0, 0, 1.0f}, {0, 0, 0}, {1, 1, 1}); s.insertKey(a, fps);
+        // сохранить клип и перенести на B, развёрнутого на 180°
+        ActionPreset pr;
+        std::string err;
+        CHECK(captureAction(s, a, 0, true, pr, err) && pr.len == fps && pr.bones.size() >= 6 && !pr.root.empty(), "u16s: capture clip (%s, len %d)", err.c_str(), pr.len);
+        ActionPreset back;
+        CHECK(readAction(writeAction(pr), back) && back.len == pr.len && back.bones.size() == pr.bones.size() && back.root.size() == pr.root.size() && back.clip, "u16s: preset file round trip");
+        s.setLocal(b, {2, 0, 0}, {0, 3.14159265f, 0}, {1, 1, 1});
+        s.evaluate(0);
+        CHECK(applyAction(s, b, 10, back, false, err), "u16s: apply (%s)", err.c_str());
+        Vec3 t; Quat q;
+        const Quat want = quatEuler(-1.2f, 0, 0.3f);
+        CHECK(s.boneDeltaAt(*s.find(b), rArm, (float)(10 + fps), t, q) && std::fabs(std::fabs(q.x * want.x + q.y * want.y + q.z * want.z + q.w * want.w) - 1.f) < 1e-3f, "u16s: same punch on the other fighter");
+        s.evaluate((float)(10 + fps));
+        const Vec3 pb = transformPoint(s.find(b)->world, Vec3());
+        CHECK(std::fabs(pb.x - 2.f) < 0.02f && std::fabs(pb.z + 1.f) < 0.02f, "u16s: step follows the facing of the target (%.2f %.2f)", pb.x, pb.z);
+        // зеркально: удар правой становится ударом левой
+        Scene sm;
+        sm.proj.fps = fps; sm.proj.frameStart = 0; sm.proj.frameEnd = 72;
+        const int c = sm.addModel(makeR6Model(), "primitive:r6", "C"), d = sm.addModel(makeR6Model(), "primitive:r6", "D");
+        CHECK(applyAction(sm, c, 0, pr, false, err) && applyAction(sm, d, 0, pr, true, err), "u16s: apply mirrored (%s)", err.c_str());
+        sm.find(d)->t = sm.find(c)->t;
+        sm.evaluate((float)fps);
+        Vec3 cr, cl, dr, dl;
+        auto endOf = [&](int id, int bone) { Vec3 lo, hi; const Object& o = *sm.find(id); Vec3 p; sm.boneWorldPos(o, bone, p); const Mat4 W = o.world * o.fit * o.anim->world[(size_t)bone]; (void)lo; (void)hi; return transformPoint(W, Vec3(0, -1.0f, 0)) - transformPoint(o.world, Vec3()); };
+        cr = endOf(c, rArm); cl = endOf(c, lArm); dr = endOf(d, rArm); dl = endOf(d, lArm);
+        CHECK(length(Vec3(-cr.x, cr.y, cr.z) - dl) < 0.06f, "u16s: mirrored left arm (%.2f %.2f %.2f vs %.2f %.2f %.2f)", -cr.x, cr.y, cr.z, dl.x, dl.y, dl.z);
+        CHECK(length(Vec3(-cl.x, cl.y, cl.z) - dr) < 0.06f, "u16s: mirrored right arm (%.2f %.2f %.2f vs %.2f %.2f %.2f)", -cl.x, cl.y, cl.z, dr.x, dr.y, dr.z);
+        // следующий шот: поза кадра становится стартовой
+        s.evaluate((float)fps);
+        const Vec3 pa = transformPoint(s.find(a)->world, Vec3());
+        const Mat4 arm = s.find(a)->anim->world[(size_t)rArm];
+        const int light = s.addLight(LightKind::Point);
+        s.setLocal(light, {1, 3, 1}, {0, 0, 0}, {1, 1, 1}); s.insertKey(light, 0); s.setLocal(light, {3, 3, 1}, {0, 0, 0}, {1, 1, 1}); s.insertKey(light, 2 * fps);
+        s.addGameClip(b, 0, "Idle");
+        s.evaluate((float)fps);
+        const Vec3 pl = transformPoint(s.find(light)->world, Vec3());
+        const int lenBefore = s.proj.frameEnd - s.proj.frameStart;
+        s.freezeForNextShot(fps);
+        CHECK(s.proj.frameStart == 0 && s.proj.frameEnd == lenBefore, "u16s: timeline reset (%d..%d)", s.proj.frameStart, s.proj.frameEnd);
+        const Object* oa = s.find(a);
+        CHECK(oa->keys.size() == 1 && oa->keys[0].frame == 0 && oa->boneTracks.size() == 1 && oa->boneTracks[0].keys.size() == 1 && s.find(b)->gameClips.empty(), "u16s: one start key, clips cleared (%zu %zu)", oa->keys.size(), oa->boneTracks.size());
+        for (int f : {0, 50}) {
+            s.evaluate((float)f);
+            CHECK(length(transformPoint(s.find(a)->world, Vec3()) - pa) < 1e-3f, "u16s: position frozen at %d", f);
+            float diff = 0; const Mat4& now = s.find(a)->anim->world[(size_t)rArm];
+            for (int i = 0; i < 16; i++) diff = std::max(diff, std::fabs(now.m[i] - arm.m[i]));
+            CHECK(diff < 1e-3f, "u16s: pose frozen at %d (%f)", f, diff);
+            CHECK(length(transformPoint(s.find(light)->world, Vec3()) - pl) < 1e-3f, "u16s: light frozen at %d", f);
+        }
     }
 
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);

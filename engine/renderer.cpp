@@ -1511,7 +1511,7 @@ void Renderer::drawModels(Scene& sc, int pass, const Locs& L, const Vec3& eye) {
                 bool tex = md.texture >= 0 && md.texture < (int)m.textures.size() && m.textures[md.texture].id;
                 GLuint baseId = tex ? m.textures[md.texture].id : 0;
                 {   // картинка из галереи вместо текстуры: для слота или для всего объекта
-                    const std::string& tp = (mm && !mm->texPath.empty()) ? mm->texPath : o.texOverride;
+                    const std::string tp = o.texPathFor(mi);
                     if (!tp.empty() && pass != 0) {
                         GLuint alt = imageTexture(tp, true);
                         if (alt) { baseId = alt; tex = true; }
