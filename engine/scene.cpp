@@ -62,11 +62,16 @@ Mat4 offsetAt(const Object& o, const ParentKey* pk, float f) {
     return trs(t0 + (t1 - t0) * t, slerp(q0, q1, t), s0 + (s1 - s0) * t);
 }
 
-// анимирован ли предмет на родителе: рядом есть ещё один ключ с тем же родителем
+// анимирован ли предмет на родителе: СОСЕДНИЙ по времени ключ - с тем же родителем и костью
+// (перехват «правая - левая - правая» анимацией смещения не считается)
 static bool offsetAnimated(const Object& o, const ParentKey* pk) {
-    for (auto& k : o.parents)
-        if (&k != pk && k.parent == pk->parent && k.node == pk->node) return true;
-    return false;
+    const ParentKey *prev = nullptr, *next = nullptr;
+    for (auto& k : o.parents) {
+        if (k.frame < pk->frame && (!prev || k.frame > prev->frame)) prev = &k;
+        if (k.frame > pk->frame && (!next || k.frame < next->frame)) next = &k;
+    }
+    auto same = [&](const ParentKey* k) { return k && k->parent == pk->parent && k->node == pk->node; };
+    return same(prev) || same(next);
 }
 
 static void aimObject(Object& o, Vec3 pos, Vec3 zAxis) {
@@ -615,7 +620,21 @@ void Scene::setWorld(int id, const Mat4& W) {
     if (!o) return;
     Mat4 L = W;
     if (const ParentKey* pk = activeParent(*o, frame_))
-        if (const Object* p = find(pk->parent)) L = inverse(attachFrom(*p, pk->node)) * W;
+        if (const Object* p = find(pk->parent)) {
+            Mat4 V = W;
+            // гизмо работает с видимым положением; инерция на кости добавится сама, поэтому здесь её снимаем
+            if (!secOff_ && physWindow(o->sec.enabled, o->sec.start, o->sec.end, frame_)) {
+                auto it = sec_.find(o->id);
+                if (it != sec_.end() && !it->second.q.empty()) {
+                    int i = (int)std::lround(frame_) - it->second.first;
+                    i = std::max(0, std::min(i, (int)it->second.q.size() - 1));
+                    const Quat& d = it->second.q[(size_t)i];
+                    Vec3 P = transformPoint(W, {0, 0, 0});
+                    V = translate(P) * fromQuat(Quat(-d.x, -d.y, -d.z, d.w)) * translate(-P) * W;
+                }
+            }
+            L = inverse(attachFrom(*p, pk->node)) * V;
+        }
     Vec3 t, r, s;
     decomposeTRS(L, t, r, s);
     setLocal(id, t, r, s);
@@ -717,7 +736,7 @@ int Scene::duplicate(int id) {
     }
     std::memcpy(o->color, s->color, sizeof o->color);
     o->metallic = s->metallic; o->roughness = s->roughness; o->emission = s->emission; o->castShadow = s->castShadow; o->glass = s->glass; o->glassAlpha = s->glassAlpha; o->fxTarget = s->fxTarget;
-    o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
+    o->light = s->light; std::memcpy(o->lcolor, s->lcolor, sizeof o->lcolor); o->energy = s->energy; o->lradius = s->lradius; o->lfall = s->lfall; o->spotAngle = s->spotAngle; o->spotSoft = s->spotSoft; o->beam = s->beam;
     o->fovDeg = s->fovDeg; o->fovKeys = s->fovKeys; o->lbOn = s->lbOn; o->lbFormat = s->lbFormat; o->lbPass = s->lbPass; o->lbKeys = s->lbKeys; o->lookAtId = s->lookAtId; o->shake = s->shake; o->shakeSpeed = s->shakeSpeed; o->fx = s->fx; o->fxStart = s->fxStart; o->fxEnd = s->fxEnd; o->fxScale = s->fxScale; o->fxRate = s->fxRate;
     o->fxVariant = s->fxVariant; o->fxPower = s->fxPower; o->fxPush = s->fxPush; o->fxCount = s->fxCount; o->fxFocus = s->fxFocus; o->fxBounce = s->fxBounce; o->fxFriction = s->fxFriction; std::memcpy(o->fxColor, s->fxColor, sizeof o->fxColor); o->phys = s->phys; o->rag = s->rag; o->sec = s->sec; o->cloth = s->cloth; o->boneTracks = s->boneTracks; o->ik = s->ik; o->matKeys = s->matKeys; o->meshMat = s->meshMat; o->texOverride = s->texOverride; o->gameClips = s->gameClips; o->gameClipNext = s->gameClipNext; o->texPathKeys = s->texPathKeys; o->texNowPath = s->texNowPath;
     o->name = uniqueName(s->name);
@@ -732,9 +751,23 @@ int Scene::duplicate(int id) {
 void Scene::remove(int id) {
     int i = indexOf(id);
     if (i < 0) return;
+    // предметы, которые сейчас висят на удаляемом, переходят в свободный режим там, где их видно
+    std::vector<std::pair<int, Mat4>> freed;
+    for (auto& o : objects) {
+        if (o->id == id) continue;
+        const ParentKey* pk = activeParent(*o, frame_);
+        if (pk && pk->parent == id) freed.emplace_back(o->id, o->world);
+    }
+    const int cur = (int)std::lround(frame_);
     objects.erase(objects.begin() + i);
     for (auto& o : objects)
         for (auto& pk : o->parents) if (pk.parent == id) { pk.parent = -1; pk.node = -1; }
+    for (auto& fr : freed)
+        if (Object* o = find(fr.first)) {
+            Vec3 t, r, sc;
+            decomposeTRS(fr.second, t, r, sc);
+            insertKeyRaw(*o, cur, t, r, sc);
+        }
     if (selected == id) selected = -1;
     if (activeCamera == id) {
         activeCamera = -1;
@@ -798,7 +831,7 @@ bool Scene::hasKeyAt(const Object& o, int frame) const {
 const ParentKey* Scene::activeParent(const Object& o, float f) const {
     const ParentKey* a = nullptr;
     for (auto& pk : o.parents) if (pk.frame <= f && (!a || pk.frame >= a->frame)) a = &pk;
-    return a && a->parent >= 0 ? a : nullptr;
+    return a && a->parent >= 0 && find(a->parent) ? a : nullptr;   // удалённый родитель = предмет свободен
 }
 bool Scene::isAttached(const Object& o, float f) const { return activeParent(o, f) != nullptr; }
 
@@ -906,7 +939,9 @@ bool Scene::attach(int childId, int parentId, int node, int frame, bool snap, in
     if (!c || !p || childId == parentId || wouldCycle(childId, parentId)) return false;
     evaluate((float)frame);
     Mat4 W = c->world;
-    if (!isAttached(*c, (float)frame)) {
+    const int from = activeFrom >= 0 && activeFrom < frame ? activeFrom : frame;
+    // ключ «до прицепления» нужен, только если до него есть кадры (Child Of); при Parent на всю сцену он бы мешал после отцепления
+    if (from > proj.frameStart && !isAttached(*c, (float)frame)) {
         Vec3 t, r, s;
         decomposeTRS(W, t, r, s);
         insertKeyRaw(*c, frame, t, r, s);  // до прицепления объект остаётся там, где был
@@ -950,6 +985,33 @@ bool Scene::detach(int childId, int frame) {
     std::sort(c->parents.begin(), c->parents.end(), [](const ParentKey& a, const ParentKey& b) { return a.frame < b.frame; });
     evaluate((float)frame);
     return true;
+}
+
+// Ромб «ключ привязки»: есть ключ на кадре - убрать; нет - записать текущее состояние (в какой руке или свободен).
+int Scene::toggleParentKey(int childId, int frame) {
+    Object* c = find(childId);
+    if (!c) return 0;
+    evaluate((float)frame);
+    for (size_t i = 0; i < c->parents.size(); i++)
+        if (c->parents[i].frame == frame) {
+            c->parents.erase(c->parents.begin() + (std::ptrdiff_t)i);
+            evaluate((float)frame);
+            return -1;
+        }
+    ParentKey nk;
+    if (const ParentKey* pk = activeParent(*c, (float)frame)) {
+        nk = *pk;
+        nk.offset = offsetAt(*c, pk, (float)frame);
+    } else {
+        Vec3 t, r, s;
+        decomposeTRS(c->world, t, r, s);
+        insertKeyRaw(*c, frame, t, r, s);
+    }
+    nk.frame = frame;
+    c->parents.push_back(nk);
+    std::sort(c->parents.begin(), c->parents.end(), [](const ParentKey& a, const ParentKey& b) { return a.frame < b.frame; });
+    evaluate((float)frame);
+    return 1;
 }
 
 void Scene::setClip(int id, int frame, int clip, float speed, bool loop) {
@@ -1166,7 +1228,7 @@ void Scene::stepEffects(int f) {
                 case FxKind::Sparks: fx_.emitSparks(pos, dir, sc, dt, o.fxAcc); break;
                 case FxKind::Muzzle: {
                     bool shot = o.fxRate <= 0 ? f == o.fxStart : ((f - o.fxStart) % o.fxRate == 0);
-                    if (sub == 0 && shot) fx_.muzzleFlash(pos, dir, sc, o.fxVariant, o.fxPower);
+                    if (sub == 0 && shot) fx_.muzzleFlash(pos, dir, sc, o.fxVariant, o.fxPower, 1.f / std::max(1, proj.fps));
                     break;
                 }
                 case FxKind::Explosion:
@@ -1675,6 +1737,8 @@ std::string Scene::toJson() const {
     o.key("skyTop"); o.arr3(r.skyTop); o.raw(","); o.key("skyHorizon"); o.arr3(r.skyHorizon); o.raw(","); o.key("skyGround"); o.arr3(r.skyGround); o.raw(",");
     o.key("floor"); o.raw(r.floor ? "true," : "false,"); o.key("floorColor"); o.arr3(r.floorColor); o.raw(","); o.key("floorRoughness"); o.num(r.floorRoughness); o.raw(",");
     o.key("vignette"); o.raw(r.vignette ? "true," : "false,");
+    o.key("rim"); o.num(r.rim); o.raw(","); o.key("specGain"); o.num(r.specGain); o.raw(",");
+    o.key("dfog"); o.raw(r.dfog ? "true," : "false,"); o.key("dfogColor"); o.arr3(r.dfogColor); o.raw(","); o.key("dfogDensity"); o.num(r.dfogDensity); o.raw(","); o.key("dfogRange"); o.num(r.dfogRange); o.raw(",");
     o.key("exportW"); o.num(r.exportW); o.raw(","); o.key("exportH"); o.num(r.exportH); o.raw(",");
     o.key("mbView"); o.raw(r.mbView ? "true," : "false,"); o.key("dofView"); o.raw(r.dofView ? "true," : "false,");
     o.key("mbExport"); o.raw(r.mbExport ? "true," : "false,"); o.key("dofExport"); o.raw(r.dofExport ? "true," : "false,");
@@ -1799,7 +1863,7 @@ std::string Scene::toJson() const {
             for (size_t i = 0; i < b.texKeys.size(); i++) { if (i) o.raw(","); o.num(b.texKeys[i].frame); o.raw(","); o.num(b.texKeys[i].slot); }
             o.raw("]},");
         }
-        o.key("light"); o.num((int)b.light); o.raw(","); o.key("lcolor"); o.arr3(b.lcolor); o.raw(","); o.key("energy"); o.num(b.energy); o.raw(","); o.key("lradius"); o.num(b.lradius); o.raw(","); o.key("spotAngle"); o.num(b.spotAngle); o.raw(","); o.key("spotSoft"); o.num(b.spotSoft); o.raw(","); o.key("beam"); o.num(b.beam); o.raw(",");
+        o.key("light"); o.num((int)b.light); o.raw(","); o.key("lcolor"); o.arr3(b.lcolor); o.raw(","); o.key("energy"); o.num(b.energy); o.raw(","); o.key("lradius"); o.num(b.lradius); o.raw(","); o.key("lfall"); o.num(b.lfall); o.raw(","); o.key("spotAngle"); o.num(b.spotAngle); o.raw(","); o.key("spotSoft"); o.num(b.spotSoft); o.raw(","); o.key("beam"); o.num(b.beam); o.raw(",");
         o.key("fov"); o.num(b.fovDeg); o.raw(",");
         if (b.type == ObjType::Camera && (!b.fovKeys.empty() || b.lookAtId >= 0 || b.shake > 0.f)) {
             o.key("cam"); o.raw("{"); o.key("look"); o.num(b.lookAtId); o.raw(","); o.key("shake"); o.num(b.shake); o.raw(","); o.key("shakeSpeed"); o.num(b.shakeSpeed); o.raw(",");
@@ -2001,7 +2065,7 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         o->glass = jbool(b["glass"], false); o->glassAlpha = (float)b["glassAlpha"].number(0.16); o->fxTarget = b["fxTarget"].integer(-1);
         o->light = (LightKind)b["light"].integer(1);
         jarr3(b["lcolor"], o->lcolor);
-        o->energy = (float)b["energy"].number(20); o->lradius = (float)b["lradius"].number(8);
+        o->energy = (float)b["energy"].number(20); o->lradius = (float)b["lradius"].number(8); o->lfall = (float)b["lfall"].number(2);
         o->spotAngle = (float)b["spotAngle"].number(30); o->spotSoft = (float)b["spotSoft"].number(0.3); o->beam = (float)b["beam"].number(0.25);
         o->fovDeg = (float)b["fov"].number(40);
         {
@@ -2107,6 +2171,9 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         newObjs.push_back(std::move(o));
     }
     objects = std::move(newObjs);
+    for (auto& o : objects)   // ссылки на отсутствующего родителя (или на себя) превращаются в «отцеплен»
+        for (auto& pk : o->parents)
+            if (pk.parent >= 0 && (pk.parent == o->id || !find(pk.parent))) { pk.parent = -1; pk.node = -1; }
     name = j["name"].string().empty() ? name : j["name"].string();
     nextId_ = std::max(nextId_, j["nextId"].integer(1));
     for (auto& o : objects) nextId_ = std::max(nextId_, o->id + 1);
@@ -2132,6 +2199,9 @@ bool Scene::applyScene(const Json& j, std::string* err) {
     jarr3(r["skyTop"], render.skyTop); jarr3(r["skyHorizon"], render.skyHorizon); jarr3(r["skyGround"], render.skyGround);
     render.floor = jbool(r["floor"], d.floor); jarr3(r["floorColor"], render.floorColor); render.floorRoughness = (float)r["floorRoughness"].number(d.floorRoughness);
     render.vignette = jbool(r["vignette"], d.vignette);
+    render.rim = (float)r["rim"].number(d.rim); render.specGain = (float)r["specGain"].number(d.specGain);
+    render.dfog = jbool(r["dfog"], d.dfog); jarr3(r["dfogColor"], render.dfogColor);
+    render.dfogDensity = (float)r["dfogDensity"].number(d.dfogDensity); render.dfogRange = (float)r["dfogRange"].number(d.dfogRange);
     render.exportW = r["exportW"].integer(d.exportW); render.exportH = r["exportH"].integer(d.exportH);
     render.stillSamples = r["stillSamples"].integer(d.stillSamples); render.videoSamples = r["videoSamples"].integer(d.videoSamples);
     render.videoBitrateMbps = r["videoBitrate"].integer(d.videoBitrateMbps);
@@ -2235,32 +2305,46 @@ bool Scene::loadProject(const std::string& text, std::string* err) {
     return applyScene(j["scene"], err);
 }
 
+// История не растёт бесконечно: не больше kUndoSteps шагов и не больше kUndoBytes памяти (но 10 последних шагов остаются всегда).
+void Scene::trimHistory(std::vector<std::string>& h) {
+    const size_t kUndoSteps = 40, kKeep = 10, kUndoBytes = 64u * 1024u * 1024u;
+    size_t bytes = 0;
+    for (const std::string& s : h) bytes += s.size();
+    size_t drop = 0;
+    while (h.size() - drop > kUndoSteps || (h.size() - drop > kKeep && bytes > kUndoBytes)) bytes -= h[drop++].size();
+    if (drop) h.erase(h.begin(), h.begin() + (std::ptrdiff_t)drop);
+}
+
 void Scene::pushUndo() {
     undo_.push_back(toJson());
-    if (undo_.size() > 40) undo_.erase(undo_.begin());
+    trimHistory(undo_);
     redo_.clear();
 }
 
 bool Scene::undo() {
     if (undo_.empty()) return false;
-    redo_.push_back(toJson());
-    std::string s = undo_.back();
+    std::string s = std::move(undo_.back());
     undo_.pop_back();
-    float f = frame_;
-    bool ok = fromJson(s);
+    std::string cur = toJson();
+    const float f = frame_;
+    if (!fromJson(s)) return false;   // повреждённый снимок выбрасывается, сцена не меняется
+    redo_.push_back(std::move(cur));
+    trimHistory(redo_);
     evaluate(f);
-    return ok;
+    return true;
 }
 
 bool Scene::redo() {
     if (redo_.empty()) return false;
-    undo_.push_back(toJson());
-    std::string s = redo_.back();
+    std::string s = std::move(redo_.back());
     redo_.pop_back();
-    float f = frame_;
-    bool ok = fromJson(s);
+    std::string cur = toJson();
+    const float f = frame_;
+    if (!fromJson(s)) return false;
+    undo_.push_back(std::move(cur));
+    trimHistory(undo_);
     evaluate(f);
-    return ok;
+    return true;
 }
 
 }  // namespace eng

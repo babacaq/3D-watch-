@@ -50,6 +50,7 @@ uniform float u_cutoff, u_metal, u_rough, u_nScale, u_texel, u_shadowSoft, u_pas
 uniform vec3 u_emis, u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd;
 uniform vec4 u_tint; uniform mat4 u_lightVP[3];
 uniform vec4 u_pl[8]; uniform vec3 u_plc[8]; uniform vec4 u_sp[8]; uniform float u_spIn[8]; uniform int u_glass;
+uniform float u_rim, u_specK, u_dfogR, u_plk[8]; uniform vec4 u_dfog;   // контровой свет, блики, затухание ламп, атмосферный туман
 uniform sampler2D u_texB; uniform int u_bloodMode; uniform vec4 u_blood; uniform vec3 u_bloodCol, u_bloodOrg;  // кровь: x прогресс, y масштаб, z зерно, w засохшесть; org: xy центр, z блеск
 out vec4 o;
 const float PI = 3.14159265;
@@ -166,6 +167,26 @@ vec3 brdf(vec3 N, vec3 V, vec3 L, vec3 diff, vec3 F0, float a2, float NoV, vec3 
   vec3 F = F0 + (1.0 - F0) * pow(1.0 - VoH, 5.0);
   return diff / PI * (1.0 - F) + D * Vis * F * ms;   // ms: компенсация потерянной энергии многократного рассеяния
 }
+// блик от лампы как от маленькой светящейся сферы: пятно на глянце мягкое и крупное, а не точка
+vec3 lampBrdf(vec3 N, vec3 V, vec3 Ld, vec3 toL, vec3 R, vec3 diff, vec3 F0, float a, float a2, float NoV, vec3 ms){
+  const float SIZE = 0.16;                                    // радиус сферы лампы, м
+  float dist = max(length(toL), 1e-3);
+  vec3 c2r = dot(toL, R) * R - toL;
+  vec3 Ls = normalize(toL + c2r * clamp(SIZE / max(length(c2r), 1e-4), 0.0, 1.0));
+  float ap = clamp(sqrt(a2) + SIZE / (2.0 * dist), 0.0, 1.0);
+  float norm = sqrt(a2) / max(ap, 1e-4); norm *= norm;          // сохранение энергии
+  float a2s = max(ap * ap, a2);
+  vec3 H = normalize(V + Ls + vec3(1e-5));
+  float NoL = clamp(dot(N, Ls), 0.0, 1.0), NoH = clamp(dot(N, H), 0.0, 1.0), VoH = clamp(dot(V, H), 0.0, 1.0);
+  float d = NoH * NoH * (a2s - 1.0) + 1.0;
+  float D = a2s / (PI * d * d + 1e-6);
+  float Vis = 0.5 / (NoL * sqrt(NoV * NoV * (1.0 - a2) + a2) + NoV * sqrt(NoL * NoL * (1.0 - a2) + a2) + 1e-4);
+  vec3 F = F0 + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+  float nld = clamp(dot(N, Ld), 0.0, 1.0);
+  float gain = mix(u_specK * 1.6, u_specK, smoothstep(0.3, 0.8, sqrt(a)));   // на глянце пятна ярче
+  return diff / PI * (1.0 - F) * nld + min(D * Vis * norm, 24.0) * F * ms * gain * NoL;
+}
+float distFog(float dist){ return u_dfog.a * (1.0 - exp(-3.0 * dist * dist / max(u_dfogR * u_dfogR, 0.01))); }
 void main(){
   vec3 Ng = normalize(v_n);
   vec3 N = Ng; if (!gl_FrontFacing) { N = -N; Ng = -Ng; }
@@ -232,16 +253,19 @@ void main(){
     float sh = shadowAt(v_w, Ng, max(dot(Ng, L), 0.0));
     Lo += brdf(N, V, L, diff, F0, a2sun, NoV, ms) * u_sunCol * NoLs * sh;
   }
+  vec3 Rl = reflect(-V, N);
+  vec3 rimAcc = vec3(0.0);
   for (int i = 0; i < 8; i++) {
     if (i >= u_nPl) break;
     vec3 d = u_pl[i].xyz - v_w; float r = u_pl[i].w;
     float d2 = dot(d, d);
     float w = clamp(1.0 - (d2 * d2) / (r * r * r * r), 0.0, 1.0);
     vec3 Lp = d * inversesqrt(max(d2, 1e-6));
-    float nl = max(dot(N, Lp), 0.0);
     float cone = 1.0;
     if (u_sp[i].w > -1.5) { float cd = dot(-Lp, u_sp[i].xyz); cone = smoothstep(u_sp[i].w, u_spIn[i], cd); cone *= cone; }
-    Lo += brdf(N, V, Lp, diff, F0, a2, NoV, ms) * u_plc[i] * (w * w / (d2 + 0.05)) * nl * cone;
+    vec3 e = u_plc[i] * (w * w / (pow(max(d2, 1e-6), 0.5 * u_plk[i]) + 0.05)) * cone;
+    if (dot(N, Lp) > -0.02) Lo += lampBrdf(N, V, Lp, d, Rl, diff, F0, a, a2, NoV, ms) * e;
+    rimAcc += e * smoothstep(-0.45, 0.6, dot(N, Lp));   // чем ближе и ярче лампа, тем сильнее её цвет на краю
   }
   vec3 irr = irradiance(N);
   vec3 R = reflect(-V, N);
@@ -252,6 +276,13 @@ void main(){
   float hor = clamp(1.0 + 1.2 * min(dot(R, Ng), 0.0), 0.0, 1.0); hor *= hor;
   vec3 amb = diff * irr * (1.0 - specE) * ao + env * specE * ms * specOcc * hor;
   vec3 lit = Lo + amb + emis;
+  if (u_rim > 0.001 && u_isFloor == 0 && u_glass == 0) {   // контровой свет по Френелю: края окрашиваются в цвет ближайших ламп
+    float fr = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    if (dot(u_sunCol, vec3(1.0)) > 0.0)   // солнце подсвечивает край только сзади
+      rimAcc += u_sunCol * 0.6 * clamp(0.15 - dot(L, V) * 1.2, 0.0, 1.0) * smoothstep(-0.45, 0.6, dot(N, L));
+    rimAcc /= 1.0 + 0.12 * max(rimAcc.r, max(rimAcc.g, rimAcc.b));
+    lit += rimAcc * fr * u_rim * ao;
+  }
   if (u_isFloor != 0) {
     float dist = length(v_w - u_cam);
     vec3 dir = normalize(v_w - u_cam);
@@ -283,10 +314,13 @@ void main(){
     }
     float a = clamp(col.a + F * (1.0 - col.a), 0.0, 1.0);
     vec3 tintc = col.rgb * irr * col.a * 0.8;
-    o = vec4((spec + tintc) * (1.0 - fogF) * u_outScale + u_fogCol * fogF * a * u_outScale, a);
+    float cf = distFog(length(v_w - u_cam));
+    vec3 gc = (spec + tintc) * (1.0 - fogF) + u_fogCol * fogF * a;
+    o = vec4(mix(gc, u_dfog.rgb * a, cf) * u_outScale, a);
     return;
   }
   lit = mix(lit, u_fogCol, fogF);
+  lit = mix(lit, u_dfog.rgb, distFog(length(v_w - u_cam)));
   o = vec4(lit * u_outScale, u_alphaMode == 2 ? col.a : 1.0);
 }
 )";
@@ -434,7 +468,7 @@ void main(){
 static const char* kSkyFS = R"(#version 300 es
 precision highp float; precision highp sampler2D;
 in vec2 v_uv; out vec4 o;
-uniform mat4 u_invVP; uniform vec3 u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd; uniform float u_skyBright, u_outScale, u_stars, u_moon, u_fogDen; uniform vec3 u_fogCol;
+uniform mat4 u_invVP; uniform vec3 u_cam, u_L, u_sunCol, u_skyTop, u_skyHor, u_skyGnd; uniform float u_skyBright, u_outScale, u_stars, u_moon, u_fogDen; uniform vec3 u_fogCol; uniform vec4 u_dfog;
 float h3(vec3 p){ return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
 void main(){
   vec2 ndc = v_uv * 2.0 - 1.0;
@@ -459,6 +493,7 @@ void main(){
   }
   float fogAmt = clamp(u_fogDen * 40.0, 0.0, 1.0);
   c = mix(c, u_fogCol, fogAmt * (1.0 - smoothstep(0.0, 0.35 + 0.65 * fogAmt, h)));
+  c = mix(c, u_dfog.rgb, u_dfog.a * (1.0 - 0.3 * smoothstep(0.25, 1.0, h)));   // атмосферный туман уводит фон в темноту
   o = vec4(c * u_outScale, 1.0);
 }
 )";
@@ -504,6 +539,8 @@ precision highp float; precision highp sampler2D;
 in vec2 v_uv; out vec4 o;
 uniform sampler2D u_depth; uniform mat4 u_invProj; uniform mat4 u_proj; uniform vec2 u_texel; uniform float u_radius, u_pass, u_strength, u_contact; uniform vec3 u_sunV;
 vec3 viewPos(vec2 uv){
+  vec2 ts = vec2(textureSize(u_depth, 0));
+  uv = (floor(uv * ts) + 0.5) / ts;   // точно центр текселя, иначе дальний пол «затеняет сам себя» полосами
   float d = texture(u_depth, uv).r;
   vec4 p = u_invProj * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
   return p.xyz / p.w;
@@ -531,9 +568,11 @@ void main(){
     vec3 sp = P + (T * s.x + B * s.y + N * s.z) * u_radius * sc;
     vec4 pp = u_proj * vec4(sp, 1.0);
     vec2 suv = pp.xy / pp.w * 0.5 + 0.5;
-    float sd = viewPos(suv).z;
+    vec3 S = viewPos(suv);
+    float sd = S.z;
     float range = smoothstep(0.0, 1.0, u_radius / max(abs(P.z - sd), 1e-4));
-    occ += (sd >= sp.z + (0.03 * u_radius + 0.002 * (-P.z)) ? 1.0 : 0.0) * range;
+    bool above = dot(S - P, N) > 0.02 * u_radius + 0.001 * (-P.z);   // затеняет только то, что выше самой поверхности
+    occ += (above && sd >= sp.z + (0.03 * u_radius + 0.002 * (-P.z)) ? 1.0 : 0.0) * range;
   }
   float fade = 1.0 - smoothstep(10.0, 28.0, -P.z);
   // контактная тень: короткий луч к солнцу по буферу глубины
@@ -842,6 +881,7 @@ bool Renderer::buildPrograms() {
         L.shadowSoft = u("u_shadowSoft"); L.shadowOn = u("u_shadowOn"); L.pass = u("u_pass");
         L.skyTop = u("u_skyTop"); L.skyHor = u("u_skyHor"); L.skyGnd = u("u_skyGnd"); L.skyBright = u("u_skyBright");
         L.sp = u("u_sp"); L.spIn = u("u_spIn"); L.glass = u("u_glass"); L.pl = u("u_pl"); L.plc = u("u_plc"); L.nPl = u("u_nPl"); L.outScale = u("u_outScale"); L.isFloor = u("u_isFloor"); L.wet = u("u_wet"); L.snow = u("u_snow"); L.fogDen = u("u_fogDen"); L.fogCol = u("u_fogCol");
+        L.rim = u("u_rim"); L.specK = u("u_specK"); L.plk = u("u_plk"); L.dfog = u("u_dfog"); L.dfogR = u("u_dfogR");
         return L;
     };
     L_ = locs(pbr_);
@@ -1190,7 +1230,7 @@ void Renderer::gatherLights(Scene& sc, FrameLights& fl) {
     std::memcpy(fl.skyHor, rs.skyHorizon, sizeof fl.skyHor);
     std::memcpy(fl.skyGnd, rs.skyGround, sizeof fl.skyGnd);
     fl.skyBright = rs.skyBrightness;
-    for (int i = 0; i < 8; i++) fl.sp[i * 4 + 3] = -2.f;
+    for (int i = 0; i < 8; i++) { fl.sp[i * 4 + 3] = -2.f; fl.plk[i] = 2.f; }
     for (auto& op : sc.objects) {
         const Object& o = *op;
         if (o.type != ObjType::Light || !o.visibleNow) continue;
@@ -1204,6 +1244,7 @@ void Renderer::gatherLights(Scene& sc, FrameLights& fl) {
             Vec3 p = transformPoint(o.world, {0, 0, 0});
             fl.pl[fl.n * 4] = p.x; fl.pl[fl.n * 4 + 1] = p.y; fl.pl[fl.n * 4 + 2] = p.z; fl.pl[fl.n * 4 + 3] = std::max(0.5f, o.lradius);
             fl.plc[fl.n * 3] = o.lcolor[0] * o.energy; fl.plc[fl.n * 3 + 1] = o.lcolor[1] * o.energy; fl.plc[fl.n * 3 + 2] = o.lcolor[2] * o.energy;
+            fl.plk[fl.n] = clampf(o.lfall, 0.3f, 4.f);
             if (o.light == LightKind::Spot) {
                 Vec3 d = normalize(transformDir(o.world, {0, 0, -1}));
                 float ang = clampf(o.spotAngle, 5.f, 85.f) * 3.14159265f / 180.f;
@@ -1624,6 +1665,10 @@ void Renderer::drawSky(Scene& sc, const View& v, const FrameLights& fl) {
     glUniform1f(glGetUniformLocation(sky_, "u_moon"), fl.moon);
     glUniform1f(glGetUniformLocation(sky_, "u_fogDen"), fl.fogDen);
     glUniform3f(glGetUniformLocation(sky_, "u_fogCol"), fl.fogCol[0], fl.fogCol[1], fl.fogCol[2]);
+    {
+        const RenderSettings& rr = sc.render;
+        glUniform4f(glGetUniformLocation(sky_, "u_dfog"), rr.dfogColor[0], rr.dfogColor[1], rr.dfogColor[2], rr.dfog ? rr.dfogDensity : 0.f);
+    }
     glUniform1f(glGetUniformLocation(sky_, "u_outScale"), outScale_);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -1704,6 +1749,11 @@ void Renderer::scenePass(Scene& sc, TargetSet& s, const View& v, const Mat4& lig
     glUniform1f(L_.snow, fl.snow);
     glUniform1f(L_.fogDen, fl.fogDen);
     glUniform3f(L_.fogCol, fl.fogCol[0], fl.fogCol[1], fl.fogCol[2]);
+    glUniform1f(L_.rim, r.rim);
+    glUniform1f(L_.specK, r.specGain);
+    glUniform1fv(L_.plk, 8, fl.plk);
+    glUniform4f(L_.dfog, r.dfogColor[0], r.dfogColor[1], r.dfogColor[2], r.dfog ? r.dfogDensity : 0.f);
+    glUniform1f(L_.dfogR, r.dfogRange);
     glUniform1i(L_.glass, 0);
     glUniform1i(L_.shadowOn, (r.shadows && fl.hasSun && shadowFbo_ && !vpSolid_) ? 1 : 0);
     glUniform1f(L_.texel, 1.f / shadowSize_);
@@ -1979,7 +2029,7 @@ void Renderer::tonemap(TargetSet& s, GLuint hdrTex, bool useAo, GLuint dstFbo, R
     glUniform1i(glGetUniformLocation(tone_, "u_bloom"), 2);
     glUniform1i(glGetUniformLocation(tone_, "u_useAo"), useAo ? 1 : 0);
     const FxNow& fxn = sc.fxNow;
-    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), ((rs.bloom || fxn.v[FXC_GLOW] > 0.001f) && !vrBg_ && !s.bloom.empty()) ? 1 : 0);
+    glUniform1i(glGetUniformLocation(tone_, "u_useBloom"), (((rs.bloom && !vpSolid_) || fxn.v[FXC_GLOW] > 0.001f) && !vrBg_ && !s.bloom.empty()) ? 1 : 0);
     glUniform1f(glGetUniformLocation(tone_, "u_exposure"), std::pow(2.f, rs.exposure));
     glUniform1f(glGetUniformLocation(tone_, "u_bloomStr"), rs.bloomStrength + fxn.v[FXC_GLOW] * 0.9f);
     glUniform1f(glGetUniformLocation(tone_, "u_contrast"), rs.contrast);
@@ -2038,7 +2088,7 @@ void Renderer::renderView(Scene& sc, const View& v, GLuint targetFbo, RectI r, c
         colorTex = postProcess(sc, rt_, rtP_, colorTex, false, v, *fx, mp);
         post = true;
     } else if (rtP_.alive()) freePost(rtP_);  // выключено: ни памяти, ни проходов
-    if ((sc.render.bloom || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(rt_, colorTex, 1.2f);  // с видео-подложкой свечение выключено: иначе светлые места видео светятся
+    if (((sc.render.bloom && !vpSolid_) || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(rt_, colorTex, 1.05f);  // с видео-подложкой свечение выключено: иначе светлые места видео светятся
     tonemap(rt_, colorTex, useAo, rt_.ldr.fbo, RectI{0, 0, rw, rh}, sc, false);
     if (post) overlayAfterPost(sc, rt_, v, ov);
     unscaledTex_ = 0;
@@ -2212,7 +2262,7 @@ bool Renderer::renderStill(Scene& sc, const View& v, int w, int h, int samples, 
     unscaledTex_ = 0;
     if (fx && fx->any()) colorTex = postProcess(sc, st_, stP_, colorTex, true, v, *fx, mp);
     else if (stP_.alive()) freePost(stP_);
-    if ((sc.render.bloom || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(st_, colorTex, 1.2f);
+    if ((sc.render.bloom || sc.fxNow.v[FXC_GLOW] > 0.001f) && !vrBg_) bloomPass(st_, colorTex, 1.05f);
     tonemap(st_, colorTex, false, st_.ldr.fbo, RectI{0, 0, w, h}, sc, false);
     unscaledTex_ = 0;
     if (vrFg_) {

@@ -292,6 +292,7 @@ void Gfx::end() {
         if (b <= a) continue;
         if (runs_[i].hasClip) {
             const Rect& c = runs_[i].clip;
+            if (c.w <= 0 || c.h <= 0) continue;   // пустой clip: иначе из-за «+1» остаётся полоска в 1 пиксель
             glEnable(GL_SCISSOR_TEST);
             glScissor((GLint)std::floor(c.x), (GLint)std::floor(h_ - c.b()), (GLsizei)std::ceil(c.w) + 1, (GLsizei)std::ceil(c.h) + 1);
         } else glDisable(GL_SCISSOR_TEST);
@@ -393,6 +394,11 @@ void Gfx::tri(float x0, float y0, float x1, float y1, float x2, float y2, const 
     for (int i = 0; i < 3; i++) vtx(xs[i], ys[i], 0, 0, c, 1e5f, 1e5f, 0, 0, 0);
     float w = 1.2f;
     for (int i = 0; i < 3; i++) { int j = (i + 1) % 3; line(xs[i], ys[i], xs[j], ys[j], w, c); }
+}
+
+void Gfx::quadFill(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, const Col& c) {
+    const float xs[6] = {x0, x1, x2, x0, x2, x3}, ys[6] = {y0, y1, y2, y0, y2, y3};
+    for (int i = 0; i < 6; i++) vtx(xs[i], ys[i], 0, 0, c, 1e5f, 1e5f, 0, 0, 0);
 }
 
 // ---------------- текст ----------------

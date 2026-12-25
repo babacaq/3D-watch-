@@ -19,9 +19,17 @@ out vec2 v_uv; out vec4 v_m; out vec4 v_c;
 void main(){
   float sz = i_ps.w; vec3 p;
   float ty = i_m.y;
-  bool seg = ty > 7.5;                                  // звено молнии / росчерка: вектор vel - полудлина
+  bool seg = ty > 7.5 && ty < 8.5;                      // звено молнии / росчерка: вектор vel - полудлина
+  bool jet = ty > 8.5 && ty < 9.5;                      // лепесток пламени: vel - ось (направление * длина), rot - угол вокруг оси
   bool ring = ty > 6.5 && ty < 7.5;                     // кольцо лежит на земле
-  if (ring) {
+  if (jet) {
+    float len = max(length(i_vr.xyz), 1e-4);
+    vec3 d = i_vr.xyz / len;
+    vec3 ref = abs(d.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 u = normalize(cross(ref, d)), w = cross(d, u);
+    vec3 side = u * cos(i_vr.w) + w * sin(i_vr.w);
+    p = i_ps.xyz + d * (len * (a_c.y * 0.5 + 0.5)) + side * (a_c.x * sz);
+  } else if (ring) {
     float c = cos(i_vr.w), s = sin(i_vr.w);
     vec2 q = vec2(c*a_c.x - s*a_c.y, s*a_c.x + c*a_c.y);
     p = i_ps.xyz + vec3(q.x, 0.0, q.y) * sz;
@@ -66,9 +74,55 @@ vec3 flame(float k){   // k: 0 тёмный .. 1 белый
   vec3 a = vec3(0.35,0.03,0.0), b = vec3(1.0,0.35,0.04), c = vec3(1.0,0.8,0.25), d = vec3(1.0,0.97,0.8);
   return k < 0.4 ? mix(a,b,k/0.4) : (k < 0.75 ? mix(b,c,(k-0.4)/0.35) : mix(c,d,(k-0.75)/0.25));
 }
+// температура пламени выстрела (линейные значения цветов #B31B00 -> #FF6A00 -> #FFF9D6)
+vec3 gunFire(float k){
+  vec3 edge = vec3(0.451, 0.011, 0.0), mid = vec3(1.0, 0.144, 0.0), core = vec3(1.0, 0.947, 0.672);
+  return k < 0.5 ? mix(edge, mid, ss(0.0, 0.5, k)) : mix(mid, core, ss(0.5, 1.0, k));
+}
 void shade(){
   float t = v_m.x, type = v_m.y, seed = v_m.z, am = v_m.w;
   vec2 p = v_uv; float r = length(p);
+  if (type > 10.5) {                                  // ФРОНТАЛЬНАЯ ЗВЕЗДА У СРЕЗА СТВОЛА
+    if (r > 1.0) discard;
+    float ang = atan(p.y, p.x + 1e-4);
+    float n = fbm(p * 3.2 + vec2(seed * 11.0, seed * 5.0 - t * 3.0));
+    float lobe = pow(abs(cos(ang * 2.5 + seed * 6.28 + (n - 0.5) * 2.0)), 5.0);   // рваные короткие языки
+    float R = 0.34 + 0.6 * lobe * (0.45 + vn(vec2(ang * 2.3 + seed * 7.0, seed * 3.0)));
+    float d = r / R + (n - 0.5) * 0.85;
+    float fade = 1.0 - ss(0.3, 1.0, t);
+    float a = ss(1.05, 0.45, d) * ss(1.0, 0.82, r);
+    float heat = clamp(0.98 - d * 0.95 - t * 0.3 + exp(-r * r * 26.0) * 0.55, 0.0, 1.0);
+    vec3 flameC = gunFire(heat) * (0.75 + 2.3 * heat * heat * heat) * a;
+    float glow = exp(-r * r * 4.5) * 0.28 * ss(1.0, 0.6, r);
+    float A = clamp(a + glow, 0.0, 1.0);
+    if (A < 0.004) discard;
+    o = vec4((flameC + gunFire(0.5) * glow) / max(A, 0.05), A * min(fade * am, 1.0));
+    return;
+  }
+  if (type > 9.5) {                                   // ДЫМ ИЗ СТВОЛА: мягкий, растёт и поднимается (альфа)
+    if (r > 1.0) discard;
+    float n = fbm(p * 2.0 + vec2(seed * 10.0, t * 0.8));
+    float d = r + (n - 0.5) * 1.25 + (vn(p * 5.0 + seed * 31.0) - 0.5) * 0.35;
+    float a = ss(1.0, 0.05, d) * ss(1.0, 0.55, r) * ss(0.0, 0.25, t) * (1.0 - ss(0.35, 1.0, t)) * 0.42 * am;
+    vec3 col = mix(vec3(0.3, 0.29, 0.29), vec3(0.62, 0.6, 0.58), n);
+    col += vec3(0.5, 0.17, 0.02) * (1.0 - ss(0.0, 0.45, t)) * ss(0.9, 0.0, r);   // пока облачко молодое, его греет пламя
+    o = vec4(col * u_light * a, a);
+    return;
+  }
+  if (type > 8.5) {                                   // ЛЕПЕСТОК ПЛАМЕНИ вдоль ствола
+    float along = p.y * 0.5 + 0.5;                    // 0 у дула .. 1 на конце
+    float n = fbm(vec2(along * 4.2 - t * 5.0 + seed * 9.0, p.x * 2.6 + seed * 3.0));
+    float n2 = vn(vec2(along * 11.0 - t * 9.0 + seed * 21.0, p.x * 7.0));
+    float wdt = max((0.24 + 1.5 * along) * pow(max(1.0 - along, 0.0), 0.75) * 1.25, 0.02);
+    float d = abs(p.x) / wdt + (n - 0.5) * 1.15 + (n2 - 0.5) * 0.45;
+    float tipEnd = 0.62 + 0.38 * fbm(vec2(p.x * 3.0 + seed * 13.0, t * 3.0));   // конец рваный, не по линейке
+    float a = ss(1.05, 0.4, d) * ss(tipEnd, tipEnd - 0.3, along) * ss(0.0, 0.06, along) * ss(1.0, 0.8, abs(p.x));
+    if (a < 0.004) discard;
+    float heat = clamp(1.02 - d * 0.8 - along * 0.85 - t * 0.25, 0.0, 1.0);
+    float fade = 1.0 - ss(0.3, 1.0, t);
+    o = vec4(gunFire(heat) * (0.7 + 2.0 * heat * heat * heat), a * min(fade * am, 1.0));
+    return;
+  }
   if (type > 7.5) {                                   // ЗВЕНО МОЛНИИ / РОСЧЕРКА (аддитивное)
     float core = exp(-p.x * p.x * 16.0), halo = exp(-p.x * p.x * 2.6);
     float ends = ss(1.0, 0.7, abs(p.y));
@@ -395,9 +449,9 @@ void Particles::fireLight(Vec3 pos, float s, float phase) {
     steady_.push_back(l);
 }
 
-void Particles::addLight(Vec3 pos, Vec3 color, float radius, float life, float intensity) {
+void Particles::addLight(Vec3 pos, Vec3 color, float radius, float life, float intensity, float hold) {
     PointLight l;
-    l.pos = pos; l.color = color; l.radius = radius; l.life = 0; l.maxLife = life; l.intensity = intensity;
+    l.pos = pos; l.color = color; l.radius = radius; l.life = 0; l.maxLife = life; l.intensity = intensity; l.hold = hold;
     if (lights_.size() >= 8) lights_.erase(lights_.begin());
     lights_.push_back(l);
 }
@@ -413,7 +467,11 @@ int Particles::lights(PointLight* out, int maxN) const {
         l.intensity = e.kind == 0 ? 2.6f * fl : 0.f;
         if (l.intensity > 0) v.push_back(l);
     }
-    auto power = [](const PointLight& l) { float k = 1.f - l.life / std::max(l.maxLife, 1e-3f); return l.intensity * k * k; };
+    auto power = [](const PointLight& l) {
+        float k = 1.f - std::max(0.f, l.life - l.hold) / std::max(l.maxLife - l.hold, 1e-3f);
+        k = clampf(k, 0.f, 1.f);
+        return l.intensity * k * k;
+    };
     std::sort(v.begin(), v.end(), [&](const PointLight& a, const PointLight& b) { return power(a) > power(b); });
     int n = 0;
     for (auto& l : v) {
@@ -433,89 +491,53 @@ int Particles::addEmitter(Vec3 pos, int kind) {
     return (int)emitters_.size() - 1;
 }
 
-void Particles::muzzleFlash(Vec3 pos, Vec3 dir, float s, int variant, float power) {
+// Вспышка выстрела: три лепестка пламени крест-накрест вдоль ствола (через 60°), звезда у среза, тёплый свет
+// на 1-2 кадра и мягкое облачко дыма, которое появляется следом, растёт и поднимается. frameDt - длительность кадра.
+void Particles::muzzleFlash(Vec3 pos, Vec3 dir, float s, int variant, float power, float frameDt) {
     dir = normalize(dir);
-    float P = clampf(power, 0.2f, 4.f);
+    const float P = clampf(power, 0.2f, 4.f), k = std::sqrt(P), fd = clampf(frameDt, 1.f / 120.f, 1.f / 8.f);
     variant = std::max(0, std::min(2, variant));
-    Vec3 tip = pos + dir * (0.03f * s);
-    if (variant == 1) {
-        // ДРОБОВИК: широкий огненный конус, много искр и густой дым
-        for (int k = 0; k < 3; k++) {
-            Particle p; p.type = P_FLASH; p.pos = tip + dir * (0.05f * k * s); p.maxLife = 0.06f + 0.02f * k;
-            p.size0 = (0.75f - 0.18f * k) * s * std::sqrt(P); p.size1 = p.size0 * 1.4f; p.rot = rr(0, 6.28f); p.seed = rnd(); p.alpha = std::min(1.6f, P);
-            add(p);
-        }
-        for (int i = 0; i < 16; i++) {
-            Particle p; p.type = P_FIRE; p.pos = tip + dir * rr(0.0f, 0.12f) * s;
-            p.vel = normalize(dir + rndDir() * 0.28f) * rr(3.f, 9.f) * s;
-            p.maxLife = rr(0.08f, 0.2f); p.size0 = rr(0.14f, 0.26f) * s; p.size1 = p.size0 * 1.5f; p.drag = 5.f; p.rotVel = rr(-3, 3); p.seed = rnd(); p.alpha = 0.9f * P;
-            add(p);
-        }
-        for (int i = 0; i < 34; i++) {
-            Particle p; p.type = P_SPARK; p.pos = tip;
-            p.vel = normalize(dir + rndDir() * 0.55f) * rr(6, 26) * s;
-            p.maxLife = rr(0.15f, 0.6f); p.size0 = 0.03f * s; p.drag = 0.5f; p.seed = rnd();
-            add(p);
-        }
-        for (int i = 0; i < 9; i++) {
-            Particle p; p.type = P_SMOKE; p.pos = tip + dir * rr(0, 0.15f) * s;
-            p.vel = dir * rr(1.0f, 3.6f) * s + rndDir() * 0.25f + Vec3(0, 0.3f, 0);
-            p.maxLife = rr(1.2f, 2.4f); p.size0 = 0.08f * s; p.size1 = rr(0.4f, 0.8f) * s; p.drag = 1.5f; p.buoy = 0.25f;
-            p.rotVel = rr(-0.8f, 0.8f); p.seed = rnd(); p.alpha = 0.7f;
-            add(p);
-        }
-        addLight(tip + dir * 0.15f, {1.f, 0.7f, 0.35f}, 10.f * std::max(0.5f, s), 0.11f, 14.f * P);
-        return;
-    }
-    if (variant == 2) {
-        // АВТОМАТ: узкая вытянутая вспышка вперёд, меньше дыма, короткие искры
-        for (int k = 0; k < 2; k++) {
-            Particle p; p.type = P_FLASH; p.pos = tip + dir * (0.04f * k * s); p.maxLife = k ? 0.04f : 0.055f;
-            p.size0 = (k ? 0.18f : 0.34f) * s * std::sqrt(P); p.size1 = p.size0 * 1.4f; p.rot = rr(0, 6.28f); p.seed = rnd(); p.alpha = std::min(1.5f, P);
-            add(p);
-        }
-        for (int i = 0; i < 4; i++) {
-            Particle p; p.type = P_FIRE; p.pos = tip + dir * rr(0.0f, 0.08f) * s;
-            p.vel = normalize(dir + rndDir() * 0.1f) * rr(4.f, 10.f) * s;
-            p.maxLife = rr(0.05f, 0.1f); p.size0 = rr(0.06f, 0.1f) * s; p.size1 = p.size0 * 1.2f; p.drag = 6.f; p.rotVel = rr(-3, 3); p.seed = rnd(); p.alpha = 0.8f * P;
-            add(p);
-        }
-        for (int i = 0; i < 10; i++) {
-            Particle p; p.type = P_SPARK; p.pos = tip;
-            p.vel = normalize(dir + rndDir() * 0.22f) * rr(8, 24) * s;
-            p.maxLife = rr(0.12f, 0.35f); p.size0 = 0.022f * s; p.drag = 0.5f; p.seed = rnd();
-            add(p);
-        }
-        for (int i = 0; i < 3; i++) {
-            Particle p; p.type = P_SMOKE; p.pos = tip + dir * rr(0, 0.05f);
-            p.vel = dir * rr(0.4f, 1.6f) * s + rndDir() * 0.12f + Vec3(0, 0.2f, 0);
-            p.maxLife = rr(0.7f, 1.3f); p.size0 = 0.04f * s; p.size1 = rr(0.18f, 0.32f) * s; p.drag = 1.8f; p.buoy = 0.2f;
-            p.rotVel = rr(-0.8f, 0.8f); p.seed = rnd(); p.alpha = 0.5f;
-            add(p);
-        }
-        addLight(tip + dir * 0.1f, {1.f, 0.78f, 0.45f}, 5.f * std::max(0.5f, s), 0.06f, 8.f * P);
-        return;
-    }
-    // ПИСТОЛЕТ: небольшая резкая вспышка и несколько искр
-    for (int k = 0; k < 2; k++) {
-        Particle p; p.type = P_FLASH; p.pos = tip; p.maxLife = k ? 0.04f : 0.065f;
-        p.size0 = (k ? 0.16f : 0.3f) * s * std::sqrt(P); p.size1 = p.size0 * 1.5f; p.rot = rr(0, 6.28f); p.seed = rnd(); p.alpha = std::min(1.5f, P);
-        add(p);
-    }
-    for (int i = 0; i < 8; i++) {
-        Particle p; p.type = P_SPARK; p.pos = tip;
-        p.vel = normalize(dir + rndDir() * 0.4f) * rr(5, 18) * s;
-        p.maxLife = rr(0.12f, 0.35f); p.size0 = 0.02f * s; p.drag = 0.5f; p.seed = rnd();
-        add(p);
-    }
+    const Vec3 tip = pos + dir * (0.02f * s);
+    struct Shape { float len, width, star, light, radius; int smoke; float smokeSize, smokeLife; };
+    static const Shape kShapes[3] = {
+        {0.40f, 0.075f, 0.17f, 3.0f, 4.5f, 5, 0.30f, 6.f},    // пистолет
+        {0.70f, 0.20f, 0.34f, 7.0f, 7.5f, 8, 0.62f, 14.f},    // дробовик: широкий конус и густой дым
+        {0.62f, 0.07f, 0.15f, 3.5f, 5.0f, 4, 0.26f, 6.f}};    // автомат: узкий и длинный язык
+    const Shape& sh = kShapes[variant];
+    const float roll = rr(0.f, 6.2831853f);
     for (int i = 0; i < 3; i++) {
-        Particle p; p.type = P_SMOKE; p.pos = tip + dir * rr(0, 0.05f);
-        p.vel = dir * rr(0.5f, 1.8f) * s + rndDir() * 0.12f + Vec3(0, 0.22f, 0);
-        p.maxLife = rr(0.8f, 1.5f); p.size0 = 0.04f * s; p.size1 = rr(0.2f, 0.36f) * s; p.drag = 1.7f; p.buoy = 0.22f;
-        p.rotVel = rr(-0.8f, 0.8f); p.seed = rnd(); p.alpha = 0.45f;
+        Particle p; p.type = P_JET; p.pos = tip;
+        p.vel = dir * (sh.len * s * k * rr(0.85f, 1.15f));
+        p.rot = roll + (float)i * 1.0471976f;   // 60°
+        p.size0 = sh.width * s * k * rr(0.85f, 1.15f); p.size1 = p.size0 * 1.25f;
+        p.maxLife = 2.6f * fd; p.seed = rnd(); p.alpha = std::min(1.5f, P);
         add(p);
     }
-    addLight(tip + dir * 0.1f, {1.f, 0.75f, 0.4f}, 4.5f * std::max(0.5f, s), 0.07f, 8.f * P);
+    {
+        Particle p; p.type = P_STAR; p.pos = tip + dir * (0.015f * s);
+        p.size0 = sh.star * s * k; p.size1 = p.size0 * 1.3f; p.rot = rr(0.f, 6.2831853f);
+        p.maxLife = 2.6f * fd; p.seed = rnd(); p.alpha = std::min(1.5f, P);
+        add(p);
+    }
+    if (variant == 1) {   // у дробовика - горящие крупинки пороха (короткие, оранжевые)
+        for (int i = 0; i < 14; i++) {
+            Particle p; p.type = P_FIRE; p.pos = tip + dir * rr(0.0f, 0.12f) * s;
+            p.vel = normalize(dir + rndDir() * 0.3f) * rr(3.f, 9.f) * s;
+            p.maxLife = rr(0.08f, 0.18f); p.size0 = rr(0.04f, 0.09f) * s; p.size1 = p.size0 * 0.6f; p.drag = 4.f; p.rotVel = rr(-3, 3); p.seed = rnd(); p.alpha = 0.9f * P;
+            add(p);
+        }
+    }
+    for (int i = 0; i < sh.smoke; i++) {
+        Particle p; p.type = P_GUNSMOKE; p.pos = tip + dir * rr(0.01f, 0.2f) * s + rndDir() * (0.05f * s);
+        p.vel = dir * rr(0.25f, 0.9f) * s + rndDir() * (0.08f * s) + Vec3(0, rr(0.35f, 0.7f) * s, 0);
+        p.life = -(1.f + 0.2f * (float)i) * fd;          // появляется, когда пламя уже гаснет
+        p.maxLife = sh.smokeLife * rr(0.8f, 1.1f) * fd;
+        p.size0 = 0.05f * s; p.size1 = sh.smokeSize * rr(0.8f, 1.15f) * s; p.drag = 1.6f; p.buoy = 0.45f;
+        p.rot = rr(0.f, 6.2831853f); p.rotVel = rr(-0.9f, 0.9f); p.seed = rnd(); p.alpha = variant == 1 ? 1.f : 0.85f;
+        add(p);
+    }
+    // тёплый точечный свет у дула: полный на кадре вспышки, слабый на следующем, затем гаснет
+    addLight(tip + dir * (0.08f * s), {1.f, 0.46f, 0.13f}, sh.radius * std::max(0.5f, s), 2.6f * fd, sh.light * P, 1.05f * fd);
 }
 
 void Particles::explosion(Vec3 pos, float s0, float power) {
@@ -870,7 +892,8 @@ void Particles::update(float dt, float groundY) {
 
     for (Particle& p : ps_) {
         p.life += dt;
-        if (p.type == P_SEG || p.type == P_RING) { p.rot += p.rotVel * dt; continue; }
+        if (p.life < 0.f) continue;   // ещё не родилась (дым после вспышки)
+        if (p.type == P_SEG || p.type == P_RING || p.type == P_JET) { p.rot += p.rotVel * dt; continue; }
         if (p.type == P_SPARK || p.type == P_BLOOD) p.vel += Vec3(0, -9.81f, 0) * dt;
         p.vel.y += p.buoy * dt;
         float d = 1.f / (1.f + p.drag * dt);
@@ -921,8 +944,13 @@ void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
     drawChunks(vp);
     drawShards(vp, camPos);
     if (ps_.empty()) return;
-    std::vector<const Particle*> alpha, add;
-    for (const Particle& p : ps_) ((p.type == P_SMOKE || p.type == P_DUST || p.type == P_BLOOD) ? alpha : add).push_back(&p);
+    std::vector<const Particle*> alpha, add, flash;
+    for (const Particle& p : ps_) {
+        if (p.life < 0.f) continue;
+        if (p.type == P_SMOKE || p.type == P_DUST || p.type == P_BLOOD || p.type == P_GUNSMOKE) alpha.push_back(&p);
+        else if (p.type == P_JET || p.type == P_STAR) flash.push_back(&p);
+        else add.push_back(&p);
+    }
     Vec3 fwd = normalize(cross(camRight, camUp)) * -1.f;
     std::sort(alpha.begin(), alpha.end(), [&](const Particle* a, const Particle* b) { return dot(a->pos - camPos, fwd) > dot(b->pos - camPos, fwd); });
 
@@ -939,7 +967,7 @@ void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
 
-    auto draw = [&](const std::vector<const Particle*>& list, bool additive) {
+    auto draw = [&](const std::vector<const Particle*>& list, int blend) {   // 0 - альфа, 1 - сложение, 2 - пламя выстрела
         if (list.empty()) return;
         inst_.clear();
         for (const Particle* p : list) {
@@ -954,11 +982,13 @@ void Particles::render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos) {
         size_t bytes = inst_.size() * sizeof(float);
         if (bytes > ibufCap_) { ibufCap_ = bytes * 2; glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)ibufCap_, nullptr, GL_STREAM_DRAW); }
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, inst_.data(), GL_STREAM_DRAW);
-        glBlendFunc(GL_ONE, additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+        if (blend == 2) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+        else glBlendFunc(GL_ONE, blend == 1 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
         glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)list.size());
     };
-    draw(alpha, false);
-    draw(add, true);
+    draw(alpha, 0);
+    draw(add, 1);
+    draw(flash, 2);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glBindVertexArray(0);

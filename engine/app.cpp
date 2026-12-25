@@ -374,14 +374,14 @@ void App::layout() {
     bool open = tab_ != Tab::None;
     float barH = (land_ ? 50 : 62) * S;
     if (!land_) {
-        float tlH = (tlFull_ ? ((open ? 150 : 164) + (tlTall_ ? 104 : 0) + (tlCtxBar_ ? 31 : 0)) : 136) * S;
+        float tlH = (tlFull_ ? ((open ? 150 : 164) + (tlTall_ ? 104 : 0) + (tlCtxBar_ ? 31 : 0)) : (settings.timelineStyle == 1 ? 160 : 136)) * S;
         float panelH = open ? std::min(H_ * 0.36f, 330.f * S) : 0.f;
         rTab_ = Rect(0, H_ - barH, (float)W_, barH);
         rTL_ = Rect(0, rTab_.y - tlH, (float)W_, tlH);
         rPanel_ = Rect(0, rTL_.y - panelH, (float)W_, panelH);
         rVP_ = Rect(0, 0, (float)W_, rPanel_.y);
     } else {
-        float tlH = (tlFull_ ? (140 + (tlTall_ ? 100 : 0) + (tlCtxBar_ ? 31 : 0)) : 102) * S;
+        float tlH = (tlFull_ ? (140 + (tlTall_ ? 100 : 0) + (tlCtxBar_ ? 31 : 0)) : (settings.timelineStyle == 1 ? 120 : 102)) * S;
         float panelW = open ? std::min(W_ * 0.42f, 380.f * S) : 0.f;
         rTab_ = Rect(0, H_ - barH, (float)W_, barH);
         rPanel_ = Rect(W_ - panelW, 0, panelW, rTab_.y);
@@ -559,6 +559,7 @@ void App::frame(double now) {
     glBindFramebuffer(GL_FRAMEBUFFER, targetFbo_);
     stepExport();
     if (nextShotPending_) makeNextShot();
+    if (historyReq_) applyHistory();
     if (batchAt_ >= 0 && exp_.kind == Export::None) batchNext();
 
     // автосохранение
@@ -1613,6 +1614,53 @@ void App::finishExport(bool ok, const std::string& msg) {
         else batchFailed_.push_back(batch_[(size_t)batchAt_] + ": " + msg);
         batchAt_++;
     } else if (video && plat.keepScreenOn) plat.keepScreenOn(false);
+}
+
+// ---------------------------------------------------------------- отмена / повтор
+void App::applyHistory() {
+    const int dir = historyReq_;
+    historyReq_ = 0;
+    if (dir == 0 || home_ || exporting()) return;
+    // начатые жесты прерываются: они помнят номера из прежнего состояния
+    gest_ = Gest::None; gizmoActive_ = -1; gOthersInit_ = false; gTrackPending_ = false; editStarted_ = false;
+    if (!(dir < 0 ? scene.undo() : scene.redo())) return;
+    sanitizeSelection();
+    scene.resetEffects();
+    scene.simulateTo(curFrame());
+    autoSaveDirty_ = true;
+}
+
+void App::sanitizeSelection() {
+    Object* sel = scene.find(scene.selected);
+    if (!sel) scene.selected = -1;
+    if (selBone_ >= 0) {
+        const std::vector<int> bn = sel ? scene.boneNodes(*sel) : std::vector<int>();
+        if (std::find(bn.begin(), bn.end(), selBone_) == bn.end()) selBone_ = -1;
+    }
+    if (selMesh_ >= 0) {
+        if (!sel || sel->id != selMeshObj_ || selMesh_ >= scene.modelMeshCount(*sel)) { selMesh_ = -1; selMeshObj_ = -1; }
+    }
+    tlSel_.clear(); tlSelObj_ = -1; tlDrag_ = TlDrag(); tlCtxBar_ = false; keyHoldF_ = -1;
+    clipSel_ = -1; clipPick_ = -1; clipDragId_ = -1; clipDrag_ = ClipDrag(); clipSnap_ = ObjKeys();
+    fxDrag_ = FxDrag();
+    bool fxThere = false;
+    for (const FxClip& c : scene.render.fxClips) fxThere = fxThere || c.id == fxSel_;
+    if (!fxThere) fxSel_ = -1;
+    if (selSound_ >= 0) {
+        bool there = false;
+        for (const SoundClip& c : scene.sounds) there = there || c.id == selSound_;
+        if (!there) selSound_ = -1;
+    }
+    ikGrab_ = 0;
+    if (ikChain_ >= 0 && (!sel || ikChain_ >= (int)sel->ik.size())) ikChain_ = -1;
+    gSel_ = -1; gDrag_ = 0; gDragFrame_ = -1;
+    dndId_ = dndHoldId_ = dndHover_ = dndBone_ = dndExpand_ = -1;
+    if (bloodPick_ >= 0 && !scene.find(bloodPick_)) bloodPick_ = -1;
+    if (placeFx_ >= 0 && !scene.find(placeFx_)) placeFx_ = -1;
+    if (multiPrimary_ >= 0 && !scene.find(multiPrimary_)) multiPrimary_ = -1;
+    gOthers0_.clear();
+    if (matFlashObj_ >= 0 && !scene.find(matFlashObj_)) matFlashObj_ = -1;
+    matSlot_ = std::max(0, matSlot_);
 }
 
 void App::stepExport() {

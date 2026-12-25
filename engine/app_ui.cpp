@@ -421,14 +421,17 @@ void App::drawBoneOverlay() {
                 if (!ok) continue;
                 for (size_t i = 0; i < cnt; i++) {
                     const size_t j = (i + 1) % cnt;
-                    g.tri(ax[i], ay[i], ax[j], ay[j], bx[j], by[j], col.alpha(selB ? 0.55f : 0.34f));
-                    g.tri(ax[i], ay[i], bx[j], by[j], bx[i], by[i], col.alpha(selB ? 0.55f : 0.34f));
+                    g.quadFill(ax[i], ay[i], ax[j], ay[j], bx[j], by[j], bx[i], by[i], col.alpha(selB ? 0.55f : 0.34f));
                 }
                 const float lw = (selB ? 2.2f : 1.4f) * S;
                 for (size_t i = 0; i < cnt; i++) {
                     const size_t j = (i + 1) % cnt;
                     g.line(ax[i], ay[i], ax[j], ay[j], lw, col.alpha(0.97f));
                     g.line(bx[i], by[i], bx[j], by[j], lw, col.alpha(0.97f));
+                }
+                for (size_t q = 0; q < 4; q++) {   // четыре вертикальных ребра, без диагоналей
+                    const size_t i = q * cnt / 4;
+                    g.line(ax[i], ay[i], bx[i], by[i], lw, col.alpha(0.97f));
                 }
             }
         for (const IkChain& c : o->ik) {   // IK стопы: плоская прямоугольная пластина на уровне подошвы
@@ -441,17 +444,15 @@ void App::drawBoneOverlay() {
             bool ok = true;
             for (int i = 0; i < 4; i++) ok = ok && project(q[i], x[i], y[i]);
             if (!ok) continue;
-            g.tri(x[0], y[0], x[1], y[1], x[2], y[2], col.alpha(0.3f));
-            g.tri(x[0], y[0], x[2], y[2], x[3], y[3], col.alpha(0.3f));
+            g.quadFill(x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], col.alpha(0.3f));
             for (int i = 0; i < 4; i++) g.line(x[i], y[i], x[(i + 1) % 4], y[(i + 1) % 4], 2.f * S, col.alpha(0.97f));
         }
     }
     for (int n : bones) {
-        if (style == 3) break;
+        if (style == 3 || style == 1) break;   // в режиме «Контроллеры» точки суставов не рисуются: только ленты и нимб
         float sx, sy;
         if (!boneScreenPos(*o, n, sx, sy)) continue;
         bool sel = n == selBone_;
-        if (style == 1 && !sel && scene.isTrunkBone(*o, n) && !scene.boneHasVerts(*o, n)) continue;   // у корня/нулевых узлов контроллеров нет
         bool keyed = scene.boneHasKey(*o, n, cf);
         bool any = false;
         for (auto& tr : o->boneTracks) if (tr.node == n && !tr.keys.empty()) any = true;
@@ -1997,6 +1998,7 @@ void App::panelObject(const Rect& r) {
             propF(*o, "Синий", [](Object& x) -> float& { return x.lcolor[2]; }, 0, 1, "%.2f", 0);
             propF(*o, "Сила", [](Object& x) -> float& { return x.energy; }, 0, o->light == LightKind::Sun ? 15.f : 200.f, "%.1f", 0);
             if (o->light != LightKind::Sun) propF(*o, "Радиус действия", [](Object& x) -> float& { return x.lradius; }, 0.5f, 40.f, "%.1f", 0);
+            if (o->light != LightKind::Sun) propF(*o, "Затухание", [](Object& x) -> float& { return x.lfall; }, 0.5f, 3.f, "%.2f", 0);
             if (o->light == LightKind::Spot) {
                 propF(*o, "Угол луча, °", [](Object& x) -> float& { return x.spotAngle; }, 5.f, 80.f, "%.0f", 0);
                 propF(*o, "Мягкость края", [](Object& x) -> float& { return x.spotSoft; }, 0.f, 0.95f, "%.2f", 0);
@@ -2144,7 +2146,9 @@ void App::panelObject(const Rect& r) {
                 ui.label(ml, permanent ? "Режим: Parent — предмет приклеен на всю сцену. Чтобы он отпускался, нажмите «Бросить / отцепить» на нужном кадре." :
                                          "Режим: Child Of — связь включается и выключается по кадрам (события ниже).", 11.5f, theme::textDim, 0);
             }
-            Rect b = row(42);
+            Rect b0 = row(42);
+            parentKeyDiamond(Rect(b0.r() - 32 * S, b0.cy() - 16 * S, 32 * S, 32 * S), id);
+            Rect b(b0.x, b0.y, b0.w - 38 * S, b0.h);
             if (ui.button(cell(b, 0, 2), "Отцепить (кадр " + std::to_string(cf) + ")", 2, 13)) {
                 scene.pushUndo();
                 if (scene.detach(id, cf)) toast("Отцеплено: предмет останется на месте и продолжит двигаться сам");
@@ -2195,7 +2199,8 @@ void App::panelObject(const Rect& r) {
                 }
             }
             Rect b = row(42);
-            if (ui.button(b, "Прицепить к кости…", 1, 14)) attachFlow(id);
+            parentKeyDiamond(Rect(b.r() - 32 * S, b.cy() - 16 * S, 32 * S, 32 * S), id);
+            if (ui.button(Rect(b.x, b.y, b.w - 38 * S, b.h), "Прицепить к кости…", 1, 14)) attachFlow(id);
         }
         if (!o->parents.empty()) {
             Rect l = row(20);
@@ -2221,13 +2226,38 @@ void App::panelObject(const Rect& r) {
     ui.endScroll();
 }
 
+// Ромб 32x32: ключ привязки на текущем кадре. Жёлтый - ключ есть.
+void App::parentKeyDiamond(const Rect& r, int id) {
+    const Object* o = scene.find(id);
+    if (!o) return;
+    const float S = ui.S;
+    const int cf = curFrame();
+    bool has = false;
+    for (auto& k : o->parents) has |= k.frame == cf;
+    const bool tap = ui.button(r, "", 0, 12.f);
+    if (ui.record) ui.rects.emplace("parentKey", r);
+    const float cx = r.cx(), cy = r.cy(), d = 9.f * S;
+    const Col col = has ? Col::hex(0xE5B822) : theme::textDim;
+    if (has) ui.g.quadFill(cx, cy - d, cx + d, cy, cx, cy + d, cx - d, cy, col);
+    ui.g.line(cx, cy - d, cx + d, cy, 2.f * S, col);
+    ui.g.line(cx + d, cy, cx, cy + d, 2.f * S, col);
+    ui.g.line(cx, cy + d, cx - d, cy, 2.f * S, col);
+    ui.g.line(cx - d, cy, cx, cy - d, 2.f * S, col);
+    if (tap) {
+        scene.pushUndo();
+        const int res = scene.toggleParentKey(id, cf);
+        toast(res > 0 ? "Ключ привязки записан на кадре " + std::to_string(cf) : "Ключ привязки на кадре " + std::to_string(cf) + " убран");
+        scene.resetEffects(); scene.simulateTo(cf);
+    }
+}
+
 // Прицепление: выбрать объект, затем кость, затем «оставить на месте» или «поставить в точку кости».
 void App::attachFlow(int id) {
     std::vector<std::string> names;
     std::vector<int> ids;
     std::vector<Icon> icons;
     for (auto& op : scene.objects) {
-        if (op->id == id) continue;
+        if (op->id == id || scene.wouldCycle(id, op->id)) continue;   // себя и свои дочерние предлагать нельзя
         names.push_back(op->name);
         ids.push_back(op->id);
         icons.push_back(typeIcon(*op));
@@ -2273,6 +2303,38 @@ void App::attachFlow(int id) {
 }
 
 // ============================================================ панель «Анимация»
+// Готовая постановка «кино-свет»: тёмный фон, глянцевый пол, красный контровой слева и голубой справа.
+void App::applyCineLight() {
+    scene.pushUndo();
+    RenderSettings& rs = scene.render;
+    Vec3 c{0, 0, 0};
+    const Object* who = scene.find(scene.selected);
+    if (!who || who->type != ObjType::Model) {
+        who = nullptr;
+        for (auto& o : scene.objects) if (o->type == ObjType::Model && o->visibleNow) { who = o.get(); break; }
+    }
+    if (who) { c = transformPoint(who->world, Vec3()); c.y = 0.f; }
+    const int keep = scene.selected;
+    rs.skyBrightness = 0.12f; rs.floor = true; rs.floorRoughness = 0.28f;
+    rs.floorColor[0] = rs.floorColor[1] = 0.16f; rs.floorColor[2] = 0.167f;
+    rs.dfog = true; rs.dfogDensity = 0.92f; rs.dfogRange = 16.f;
+    rs.dfogColor[0] = 0.008f; rs.dfogColor[1] = 0.011f; rs.dfogColor[2] = 0.022f;
+    rs.bloom = true; rs.bloomStrength = 0.45f; rs.vignette = true; rs.rim = 1.1f; rs.specGain = 1.2f; rs.contrast = 1.1f;
+    for (auto& o : scene.objects) if (o->type == ObjType::Light && o->light == LightKind::Sun) o->energy = std::min(o->energy, 0.5f);
+    auto lamp = [&](Vec3 at, float r, float g, float b, float energy) {
+        const int id = scene.addLight(LightKind::Point);
+        if (Object* l = scene.find(id)) {
+            l->t = c + at; l->lcolor[0] = r; l->lcolor[1] = g; l->lcolor[2] = b; l->energy = energy; l->lradius = 9.f;
+        }
+    };
+    lamp({-1.9f, 1.9f, -1.1f}, 1.f, 0.08f, 0.05f, 38.f);
+    lamp({2.0f, 1.6f, -0.7f}, 0.08f, 0.38f, 1.f, 34.f);
+    scene.selected = keep;
+    scene.evaluate(frameF_);
+    autoSaveDirty_ = true;
+    toast("Кино-свет включён. Лампы можно двигать и перекрашивать");
+}
+
 void App::panelAnim(const Rect& r) {
     float S = ui.S;
     ScrollState& sc = scrollAnim_;
@@ -2776,6 +2838,29 @@ void App::panelRender(const Rect& r) {
         bool v = rs.vignette;
         if (ui.toggle(t, "Виньетка", v)) { beginEdit(); rs.vignette = v; editStarted_ = false; }
     }
+    sl("Контровой свет (Rim)", rs.rim, 0.f, 2.f, "%.2f");
+    sl("Яркость бликов от ламп", rs.specGain, 0.f, 3.f, "%.2f");
+    {
+        Rect pb = row(44);
+        if (ui.record) ui.rects.emplace("render:cine", pb);
+        if (ui.button(pb, "Кино-свет: красный и голубой", 1, 13.5f))
+            confirm("Кино-свет", "Добавить красную и голубую лампы, затемнить небо и солнце, включить туман, свечение и глянцевый пол? Вернуть всё можно кнопкой «Отменить».",
+                    [this]() { applyCineLight(); }, "Применить");
+    }
+    sectionLabel("Атмосферный туман");
+    {
+        Rect t = row(38);
+        bool v = rs.dfog;
+        if (ui.record) ui.rects.emplace("render:fog", t);
+        if (ui.toggle(t, "Туман по расстоянию", v)) { beginEdit(); rs.dfog = v; editStarted_ = false; }
+        if (rs.dfog) {
+            sl("Плотность тумана", rs.dfogDensity, 0.f, 1.f, "%.2f");
+            sl("Дальность тумана, м", rs.dfogRange, 2.f, 60.f, "%.1f");
+            sl("Туман: красный", rs.dfogColor[0], 0.f, 1.f, "%.3f");
+            sl("Туман: зелёный", rs.dfogColor[1], 0.f, 1.f, "%.3f");
+            sl("Туман: синий", rs.dfogColor[2], 0.f, 1.f, "%.3f");
+        }
+    }
     sectionLabel("Окружение");
     {
         Rect t = row(38);
@@ -2787,6 +2872,12 @@ void App::panelRender(const Rect& r) {
     sl("Шероховатость пола", rs.floorRoughness, 0.05f, 1.f, "%.2f");
     sectionLabel("Редактор");
     {
+        Rect seg = row(38);
+        if (ui.record) ui.rects["render:timeline"] = seg;
+        const int k = ui.segmented(seg, {"Таймлайн: Prisma3D", "Blender"}, settings.timelineStyle);
+        if (k >= 0 && k != settings.timelineStyle) { settings.timelineStyle = k; saveSettings(); }
+    }
+    {
         Rect q = row(38);
         int cur = viewScale_ >= 0.99f ? 2 : (viewScale_ >= 0.7f ? 1 : 0);
         int k = ui.segmented(q, {"Вьюпорт 50%", "75%", "100%"}, cur);
@@ -2796,7 +2887,7 @@ void App::panelRender(const Rect& r) {
         int km = ui.segmented(qm, {"Быстрый (Solid)", "Полный (Preview)"}, vpSolid_ ? 0 : 1);
         if (km >= 0) vpSolid_ = km == 0;
         Rect hint = row(46);
-        ui.label(hint, "Быстрый режим отключает тени, DoF и Motion Blur только во вьюпорте. Экспорт PNG/MP4 всегда 100% со всеми тенями и эффектами.", 11, theme::textDim, 0);
+        ui.label(hint, "Быстрый режим отключает тени, свечение, DoF и Motion Blur только во вьюпорте. Экспорт PNG/MP4 всегда 100% со всеми тенями и эффектами.", 11, theme::textDim, 0);
     }
     contentRender_ = form_.y - top + 24 * S;
     ui.endScroll();

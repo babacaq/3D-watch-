@@ -67,6 +67,7 @@ struct Settings {
     bool invertY = false;       // инвертировать наклон вида
     bool doubleTapFocus = true; // двойной тап по сцене: показать выбранный объект
     int wallpaper = 0;          // обои главного экрана и настроек: 0 тема, 1 призмы, 2 звёзды, 3 закат, 4 сетка, 5 однотонный
+    int timelineStyle = 0;      // 0 Prisma3D (синий клип), 1 Blender (ромбы и синий бегунок)
     int boneStyle = 2;          // вид костей: 0 пирамидки (Octahedral), 1 рамки (Custom Shapes), 2 линии (Stick), 3 скрыть
     bool boneLines = true;      // линии между костями (белые, X-Ray: видно сквозь меш)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
@@ -282,7 +283,9 @@ private:
     void propSim(Object& o, const std::string& label, std::function<float&(Object&)> ref, float lo, float hi, const char* fmt, float perDp);
     void drawViewportOverlay();
     void drawTimeline();
+    void applyCineLight();
     void attachFlow(int id);
+    void parentKeyDiamond(const Rect& r, int id);
     int multiPrimary_ = -1;
     std::map<int, Mat4> gOthers0_;
     bool gOthersInit_ = false;
@@ -298,6 +301,8 @@ private:
     void drawObjectPill();               // пилюля объекта, список сцены и сетка «+»
     void drawTlCollapse();               // ручка «свернуть» у полного таймлайна
     void drawMiniTimeline();             // полоса анимации + линейка + дорожка с синим блоком
+    void drawBlenderTimeline();          // тот же таймлайн в стиле Blender (настройка «Стиль таймлайна»)
+    void tlPinch(float inL, float inW, float span, float maxZoom);
     void drawQuickBar(const Rect& view);
     void drawMaterialBar(const Rect& view);  // нижний ряд материала: Цвет, Текстура, Отражение, Прозрачность, Нормаль
     void drawMaterialStrip();                // верхняя полоса: «+» и карточки-шары
@@ -605,6 +610,11 @@ private:
 
     float pinchMx_ = 0, pinchMy_ = 0;
     bool editStarted_ = false;
+
+    // отмена/повтор выполняются в конце кадра: интерфейс в этот момент уже не держит указатели на объекты сцены
+    int historyReq_ = 0;       // -1 отменить, +1 повторить
+    void applyHistory();
+    void sanitizeSelection();  // выбранные кость, меш, ключи, клип, эффект должны существовать
 
     Modal modal_;
     std::string toastMsg_;

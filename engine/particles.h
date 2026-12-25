@@ -8,7 +8,7 @@
 
 namespace eng {
 
-enum PType { P_FIRE = 0, P_SMOKE = 1, P_FLASH = 2, P_SPARK = 3, P_DUST = 4, P_BLOOD = 5, P_GLOW = 6, P_RING = 7, P_SEG = 8 };
+enum PType { P_FIRE = 0, P_SMOKE = 1, P_FLASH = 2, P_SPARK = 3, P_DUST = 4, P_BLOOD = 5, P_GLOW = 6, P_RING = 7, P_SEG = 8, P_JET = 9, P_GUNSMOKE = 10, P_STAR = 11 };
 
 struct Particle {
     Vec3 pos, vel;
@@ -41,7 +41,7 @@ struct Chunk {
 
 struct PointLight {
     Vec3 pos, color;
-    float radius = 5, life = 0, maxLife = 0.1f, intensity = 5;
+    float radius = 5, life = 0, maxLife = 0.1f, intensity = 5, hold = 0;   // hold - сколько секунд свет горит в полную силу
 };
 
 struct Emitter {
@@ -68,8 +68,8 @@ public:
     void render(const Mat4& vp, Vec3 camRight, Vec3 camUp, Vec3 camPos);
 
     // готовые эффекты
-    // variant: 0 пистолет, 1 дробовик, 2 автомат; power - яркость и сила
-    void muzzleFlash(Vec3 pos, Vec3 dir, float scale = 1.f, int variant = 0, float power = 1.f);
+    // variant: 0 пистолет, 1 дробовик, 2 автомат; power - яркость и сила; frameDt - длительность кадра анимации
+    void muzzleFlash(Vec3 pos, Vec3 dir, float scale = 1.f, int variant = 0, float power = 1.f, float frameDt = 1.f / 24.f);
     // power - сила взрыва: больше огня, дыма, осколков и дальше разлёт
     void explosion(Vec3 pos, float scale = 1.f, float power = 1.f);
     // кровь: брызги (один раз) и течение (каждый шаг); капли падают и оставляют пятна на земле
@@ -111,7 +111,7 @@ private:
         return {r * std::cos(a), z, r * std::sin(a)};
     }
     void add(const Particle& p) { if (ps_.size() < 4000) ps_.push_back(p); }
-    void addLight(Vec3 pos, Vec3 color, float radius, float life, float intensity);
+    void addLight(Vec3 pos, Vec3 color, float radius, float life, float intensity, float hold = 0.f);
 
     struct Splat { float x, z, r, seed; };
     std::vector<Shard> shards_;

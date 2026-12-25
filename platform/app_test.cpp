@@ -1119,6 +1119,177 @@ int main(int argc, char** argv) {
             app.plat.videoBegin = nullptr; app.plat.videoFrame = nullptr; app.plat.videoEnd = nullptr;
         }
     };
+    // ---- Update17: таймлайн Blender, ключ привязки, кино-свет, туман ----
+    auto u17 = [&]() {
+        auto slowReveal = [&](const char* k) {   // прокрутка панели короткими шагами без инерции
+            for (int i = 0; i < 60; i++) {
+                const Rect pr = app.panelRect();
+                auto it = app.ui.rects.find(k);
+                if (it != app.ui.rects.end() && it->second.y >= pr.y && it->second.b() <= pr.b()) return true;
+                const float x = pr.cx(), y0 = pr.y + pr.h * 0.75f, y1 = pr.y + pr.h * 0.35f;
+                app.touch(0, 1, x, y0); run(2);
+                for (int q = 1; q <= 8; q++) { app.touch(1, 1, x, y0 + (y1 - y0) * q / 8); run(1); }
+                run(12); app.touch(2, 1, x, y1); run(30);
+            }
+            return false;
+        };
+        app.newProject(); run(3);
+        app.setTlFull(false); app.setTab(Tab::None); app.settings.timelineStyle = 0; run(3);
+        app.addItem(1); run(3);
+        Scene& s7 = app.scene;
+        const int cube = s7.selected;
+        CHECK(cube > 0, "u17: cube added");
+        s7.insertKey(cube, 1);
+        s7.find(cube)->t.x += 1.f; s7.insertKey(cube, 30); app.setFrame(10); run(3);
+        shot("u17_prisma_tl");
+        app.settings.timelineStyle = 1; run(3);
+        shot("u17_blender_tl");
+        for (const char* k : {"tl:autokey", "tl:tostart", "tl:prevkey", "tl:play", "tl:nextkey", "tl:toend", "tl:start", "tl:end",
+                              "tl:undo", "tl:redo", "tl:fx", "tl:expand", "tl:addkey", "tl:name", "tl:scrub", "tl:flag", "tl:key1", "tl:key30"}) {
+            auto it = app.ui.rects.find(k);
+            CHECK(it != app.ui.rects.end(), "u17: widget %s", k);
+            if (it != app.ui.rects.end()) {
+                const Rect r = it->second;
+                CHECK(r.x >= -1 && r.r() <= W + 1 && r.y >= -1 && r.b() <= H + 1 && r.w > 4 && r.h > 4, "u17: %s on screen (%.0f %.0f %.0f %.0f)", k, r.x, r.y, r.w, r.h);
+            }
+        }
+        // транспорт
+        tapW("tl:tostart"); run(2); CHECK(app.frameNow() == s7.proj.frameStart, "u17: to start (%d)", app.frameNow());
+        tapW("tl:nextkey"); run(2); CHECK(app.frameNow() == 30, "u17: next key (%d)", app.frameNow());
+        tapW("tl:prevkey"); run(2); CHECK(app.frameNow() == 1, "u17: prev key (%d)", app.frameNow());
+        tapW("tl:toend"); run(2); CHECK(app.frameNow() == s7.proj.frameEnd, "u17: to end (%d)", app.frameNow());
+        tapW("tl:play"); run(2); CHECK(app.playing(), "u17: play");
+        tapW("tl:play"); run(2); CHECK(!app.playing(), "u17: pause");
+        // перемотка по шкале
+        app.setFrame(0); run(2);
+        { const Rect r = widget("tl:scrub"); drag(r.x + r.w * 0.2f, r.cy(), r.x + r.w * 0.6f, r.cy(), 10); }
+        CHECK(app.frameNow() > 5, "u17: ruler scrub (%d)", app.frameNow());
+        // перенос ромба пальцем
+        app.setFrame(0); run(2);
+        {
+            const Rect d = widget("tl:key30");
+            drag(d.cx(), d.cy(), d.cx() + 50 * S, d.cy(), 12); run(2);
+            const Object* o = s7.find(cube);
+            CHECK(o->keys.size() == 2 && o->keys.back().frame > 30, "u17: key dragged to %d (%zu keys)", o->keys.empty() ? -1 : o->keys.back().frame, o->keys.size());
+        }
+        // ключ кнопкой и авто-ключ
+        app.setFrame(15); run(2);
+        { const size_t n = s7.find(cube)->keys.size(); tapW("tl:addkey"); run(3); CHECK(s7.find(cube)->keys.size() == n + 1, "u17: add key"); }
+        CHECK(!s7.autoKey, "u17: autokey off by default");
+        tapW("tl:autokey"); run(3); CHECK(s7.autoKey, "u17: autokey on");
+        app.setFrame(45); run(2);
+        { const size_t n = s7.find(cube)->keys.size(); app.dragGizmoForTest(0, 0.5f); run(3); CHECK(s7.find(cube)->keys.size() == n + 1, "u17: gizmo move writes a key with autokey"); }
+        shot("u17_blender_autokey");
+        tapW("tl:autokey"); run(3); CHECK(!s7.autoKey, "u17: autokey off");
+        // диапазон
+        tapW("tl:start"); run(3); CHECK(app.modalOpen(), "u17: start field opens keypad"); app.onBack(); run(3);
+        tapW("tl:end"); run(3); CHECK(app.modalOpen(), "u17: end field opens keypad"); app.onBack(); run(3);
+        // отмена и повтор
+        {
+            const size_t n = s7.find(cube)->keys.size();
+            tapW("tl:undo"); run(3);
+            tapW("tl:redo"); run(3);
+            CHECK(s7.find(cube) && s7.find(cube)->keys.size() == n, "u17: undo+redo keeps keys");
+        }
+        // переключение стиля из панели рендера без потери ключей
+        const size_t keep = s7.find(cube)->keys.size();
+        app.setTab(Tab::Render); run(3);
+        CHECK(reveal("render:timeline"), "u17: timeline switch is in render panel");
+        { const Rect r = widget("render:timeline"); tap(r.x + r.w * 0.25f, r.cy()); }
+        CHECK(app.settings.timelineStyle == 0, "u17: switched to Prisma");
+        { const Rect r = widget("render:timeline"); tap(r.x + r.w * 0.75f, r.cy()); }
+        CHECK(app.settings.timelineStyle == 1, "u17: switched to Blender");
+        CHECK(s7.find(cube)->keys.size() == keep, "u17: keys survive the switch");
+        app.saveSettings(); app.settings.timelineStyle = 0; app.loadSettings();
+        CHECK(app.settings.timelineStyle == 1, "u17: style is saved");
+        // туман и кино-свет
+        app.setTab(Tab::Render); run(3);
+        CHECK(slowReveal("render:fog"), "u17: fog toggle");
+        CHECK(!s7.render.dfog, "u17: fog off by default");
+        { const Rect r = widget("render:fog"); printf("u17 fog row %.0f %.0f %.0f %.0f panel %.0f %.0f\n", r.x, r.y, r.w, r.h, app.panelRect().y, app.panelRect().b()); }
+        tapW("render:fog"); run(3);
+        CHECK(s7.render.dfog, "u17: fog on");
+        shot("u17_render_panel");
+        app.setTab(Tab::Render); run(3);
+        CHECK(slowReveal("render:cine"), "u17: cine button");
+        {
+            const size_t n = s7.objects.size();
+            tapW("render:cine"); run(3);
+            CHECK(app.modalOpen(), "u17: cine asks first");
+            tapW("Применить"); run(3);
+            CHECK(s7.objects.size() == n + 2, "u17: cine adds two lamps (%zu -> %zu)", n, s7.objects.size());
+            CHECK(s7.selected == cube, "u17: cine keeps selection");
+        }
+        app.setTab(Tab::None); run(3);
+        shot("u17_cine_editor");
+        // ромб привязки
+        app.addItem(1); run(3);
+        const int cube2 = s7.selected;
+        s7.find(cube2)->t = Vec3(2.f, 0.5f, 0.f);
+        app.setFrame(5); run(2);
+        s7.attach(cube2, cube, -1, 5); run(2);
+        s7.selected = cube2; app.setTab(Tab::Object); run(3);
+        app.setFrame(20); run(2);
+        CHECK(reveal("parentKey"), "u17: parent key diamond");
+        { const size_t n = s7.find(cube2)->parents.size(); tapW("parentKey"); run(3); CHECK(s7.find(cube2)->parents.size() == n + 1, "u17: parent key added (%zu -> %zu)", n, s7.find(cube2)->parents.size()); }
+        shot("u17_parent_key");
+        tapW("parentKey"); run(3);
+        // контроллеры и таймлайн Blender с моделью
+        {
+            std::string e17;
+            app.newProject(); run(3);
+            app.importModelPath(assets + "/test_skinned.glb", &e17); run(3);
+            app.settings.boneStyle = 1; app.setTab(Tab::Bones); run(3);
+            shot("u17_controllers");
+            const int sm = app.scene.selected;
+            app.scene.insertKey(sm, 0); app.scene.insertKey(sm, 60);
+            app.setTab(Tab::None); app.setFrame(27); run(4);
+            shot("u17_blender_model");
+        }
+        // пустая сцена в стиле Blender
+        app.newProject(); run(3);
+        shot("u17_blender_empty");
+        app.settings.timelineStyle = 0; app.settings.boneStyle = 2; app.saveSettings(); run(2);
+    };
+    // ---- случайные действия вперемешку с Undo/Redo: ищем вылеты (сборка с ASan + _GLIBCXX_ASSERTIONS) ----
+    if (const char* fz = std::getenv("FUZZ")) {
+        unsigned rng = (unsigned)std::atoi(fz) * 2654435761u + 7u;
+        auto rnd = [&](int n) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return n > 0 ? (int)(rng % (unsigned)n) : 0; };
+        const int iters = std::getenv("ITERS") ? std::atoi(std::getenv("ITERS")) : 1500;
+        app.newProject(); run(3);
+        app.importModelPath(assets + "/test_skinned.glb", &err); run(3);
+        app.importModelPath(assets + "/test_two_blocks.gltf", &err); run(3);
+        for (int i = 0; i < iters; i++) {
+            Scene& s = app.scene;
+            if (rnd(40) == 0) { app.settings.timelineStyle ^= 1; printf("#%d timeline style %d\n", i, app.settings.timelineStyle); run(2); }
+            if (app.atHome()) { app.newProject(); run(2); app.importModelPath(assets + "/test_skinned.glb", &err); run(2); }
+            if (app.exporting()) app.onBack();
+            const int a = rnd(100);
+            const float W2 = (float)W, H2 = (float)H;
+            auto anyObj = [&]() { return s.objects.empty() ? -1 : s.objects[(size_t)rnd((int)s.objects.size())]->id; };
+            if (a < 40) {
+                std::vector<std::string> keys;
+                for (auto& kv : app.ui.rects) if (kv.first != "Новый проект") keys.push_back(kv.first);
+                if (!keys.empty()) { const std::string k = keys[(size_t)rnd((int)keys.size())]; printf("#%d tap %s\n", i, k.c_str()); const Rect r = app.ui.rects[k]; tap(r.x + r.w * (0.1f + 0.008f * rnd(100)), r.cy()); }
+            } else if (a < 46) { const float x = (float)rnd(W), y = (float)rnd(H); printf("#%d tap %.0f %.0f\n", i, x, y); tap(x, y); }
+            else if (a < 54) { const float x = (float)rnd(W), y = (float)rnd(H); printf("#%d drag %.0f %.0f\n", i, x, y); drag(x, y, x + rnd((int)W2 / 2) - W2 / 4, y + rnd((int)H2 / 4) - H2 / 8, 6); }
+            else if (a < 70) { printf("#%d undo\n", i); auto it = app.ui.rects.find("tl:undo"); if (it != app.ui.rects.end() && rnd(3) && !app.modalOpen()) tap(it->second.cx(), it->second.cy()); else if (s.undo()) { s.resetEffects(); s.simulateTo(app.frameNow()); } run(2); }
+            else if (a < 75) { printf("#%d redo\n", i); if (s.redo()) { s.resetEffects(); s.simulateTo(app.frameNow()); } run(2); }
+            else if (a < 79) { const int it = rnd(14); printf("#%d add %d\n", i, it); if (s.objects.size() < 14) { app.addItem(it); run(3); } }
+            else if (a < 81) { const int id = anyObj(); printf("#%d remove %d\n", i, id); if (id >= 0) { s.pushUndo(); s.remove(id); run(2); } }
+            else if (a < 83) { const int id = anyObj(); printf("#%d dup %d\n", i, id); if (id >= 0 && s.objects.size() < 14) { s.pushUndo(); s.selected = s.duplicate(id); run(2); } }
+            else if (a < 85) { const int id = anyObj(); if (Object* o = s.find(id)) { const int mc = s.modelMeshCount(*o); printf("#%d separate %d of %d\n", i, id, mc); if (mc > 1 && s.objects.size() < 14) { s.pushUndo(); s.selected = s.separateMesh(id, rnd(mc), false, ""); run(2); } } }
+            else if (a < 88) { const int c = anyObj(), pp = anyObj(); if (c >= 0 && pp >= 0 && c != pp) { Object* po = s.find(pp); std::vector<int> bn = po ? s.boneNodes(*po) : std::vector<int>(); const int node = bn.empty() ? -1 : bn[(size_t)rnd((int)bn.size())]; printf("#%d attach %d -> %d:%d\n", i, c, pp, node); s.pushUndo(); s.attach(c, pp, node, app.frameNow()); run(2); } }
+            else if (a < 90) { const int id = anyObj(); printf("#%d select %d\n", i, id); s.selected = id; if (Object* o = s.find(id)) { std::vector<int> bn = s.boneNodes(*o); app.setSelBone(!bn.empty() && rnd(2) ? bn[(size_t)rnd((int)bn.size())] : -1); } run(2); }
+            else if (a < 93) { const int f = rnd(90); printf("#%d frame %d\n", i, f); app.setFrame(f); run(1); }
+            else if (a < 96) { printf("#%d back\n", i); app.onBack(); run(2); }
+            else { const int t = rnd(11); printf("#%d tab %d\n", i, t); app.setTab((Tab)t); run(3); }
+            fflush(stdout);
+        }
+        printf("fuzz done\n");
+        return 0;
+    }
+    if (std::getenv("U17_ONLY")) { u17(); printf(fails ? "FAILED %d\n" : "u17 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U16_ONLY")) { u16(); printf(fails ? "FAILED %d\n" : "u16 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15M_ONLY")) { u15mat(); printf(fails ? "FAILED %d\n" : "u15m tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15S_ONLY")) { u15scrub(); printf(fails ? "FAILED %d\n" : "u15s tests OK\n", fails); return fails ? 1 : 0; }
@@ -2047,7 +2218,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16();
+    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16(); u17();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

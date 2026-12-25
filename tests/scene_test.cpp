@@ -2229,6 +2229,68 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- 4.1: прицепление - перехват, гизмо в повёрнутом родителе, удаление родителя, ключ-ромб ---
+    {
+        Scene s; s.proj.frameStart = 1; s.proj.frameEnd = 100;
+        auto at = [&](int id) { return transformPoint(s.find(id)->world, Vec3()); };
+        const int a = s.addPrimitive("cube"), b = s.addPrimitive("cube"), it = s.addPrimitive("sphere");
+        s.find(a)->t = {2, 1, 0}; s.find(a)->r = {0, 0, 1.2f}; s.find(a)->s = {2, 2, 2};
+        s.find(b)->t = {-3, 1, 1}; s.find(b)->r = {0.3f, 1.5f, 0}; s.find(b)->s = {0.5f, 0.5f, 0.5f};
+        s.find(it)->t = {1, 1, 1};
+        s.evaluate(1);
+        CHECK(s.attach(it, a, -1, 1), "41p: attach to right");
+        s.evaluate(1);
+        CHECK(length(at(it) - Vec3(1, 1, 1)) < 1e-4f && s.find(it)->keys.empty(), "41p: keep world, no stray key (%zu)", s.find(it)->keys.size());
+        // гизмо: сдвиг по мировой оси X у предмета на повёрнутом и увеличенном родителе
+        s.setWorld(it, translate({1, 0, 0}) * s.find(it)->world);
+        CHECK(length(at(it) - Vec3(2, 1, 1)) < 1e-4f, "41p: gizmo move stays on world axis (%f %f %f)", at(it).x, at(it).y, at(it).z);
+        CHECK(s.find(it)->parents.size() == 1, "41p: gizmo does not add keys without autokey");
+        // перехват на 20-м кадре без скачка
+        s.evaluate(20);
+        const Mat4 w20 = s.find(it)->world;
+        CHECK(s.attach(it, b, -1, 20), "41p: hand switch");
+        float diff = 0; for (int i = 0; i < 16; i++) diff = std::max(diff, std::fabs(s.find(it)->world.m[i] - w20.m[i]));
+        CHECK(diff < 1e-3f, "41p: no jump at hand switch (%f)", diff);
+        CHECK(s.find(it)->keys.empty(), "41p: hand switch adds no free key");
+        CHECK(s.detach(it, 40), "41p: release at 40");
+        const Vec3 rel = at(it);
+        for (int f : {40, 70, 100}) { s.evaluate((float)f); CHECK(length(at(it) - rel) < 1e-3f, "41p: stays after release at %d (%f)", f, length(at(it) - rel)); }
+        // ромб: записать и убрать ключ
+        s.evaluate(30);
+        const Vec3 p30 = at(it);
+        CHECK(s.toggleParentKey(it, 30) == 1, "41p: diamond adds key");
+        CHECK(length(at(it) - p30) < 1e-4f && s.isAttached(*s.find(it), 30.f), "41p: diamond keeps place");
+        CHECK(s.toggleParentKey(it, 30) == -1, "41p: diamond removes key");
+        // свои дочерние и сам себя - нельзя
+        CHECK(s.wouldCycle(a, a) && s.wouldCycle(b, it) && !s.attach(b, it, -1, 1) && !s.attach(it, it, -1, 1), "41p: cycles rejected");
+        // удаление родителя: предмет остаётся там, где виден
+        s.evaluate(25);
+        const Vec3 p25 = at(it);
+        s.remove(b);
+        CHECK(length(at(it) - p25) < 1e-3f && !s.isAttached(*s.find(it), 25.f), "41p: parent removed, item stays (%f)", length(at(it) - p25));
+        for (int f = 1; f <= 100; f += 9) s.evaluate((float)f);
+        // висячая ссылка на родителя (старый файл, откат) не считается прицепом
+        ParentKey bad; bad.frame = 1; bad.parent = 9999;
+        s.find(it)->parents.assign(1, bad);
+        s.evaluate(10);
+        CHECK(!s.isAttached(*s.find(it), 10.f), "41p: missing parent = free");
+        Scene s2; std::string e;
+        const bool ok2 = s2.loadProject(s.saveProject(), &e);
+        CHECK(ok2 && s2.find(it) && s2.find(it)->parents.size() == 1 && s2.find(it)->parents[0].parent == -1, "41p: load drops missing parent");
+    }
+
+    // --- 4.1: история отмены ограничена, лишние нажатия «Назад» безопасны ---
+    {
+        Scene s;
+        const int c = s.addPrimitive("cube");
+        for (int i = 0; i < 120; i++) { s.pushUndo(); s.find(c)->t.x = (float)i; }
+        CHECK(s.undoDepth() == 40, "41u: depth capped at 40 (%zu)", s.undoDepth());
+        int n = 0; while (s.undo() && n < 500) n++;
+        CHECK(n == 40 && !s.canUndo() && !s.undo() && !s.undo(), "41u: undo stops at the end (%d)", n);
+        int m = 0; while (s.redo() && m < 500) m++;
+        CHECK(m == 40 && !s.redo(), "41u: redo back (%d)", m);
+    }
+
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);
     return fails ? 1 : 0;
 }

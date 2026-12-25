@@ -122,6 +122,7 @@ void glDepthFunc(GLenum f);
 void glDepthMask(GLboolean flag);
 void glCullFace(GLenum mode);
 void glBlendFunc(GLenum s, GLenum d);
+void glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcA, GLenum dstA);
 void glVertexAttribDivisor(GLuint index, GLuint divisor);
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances);
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances);

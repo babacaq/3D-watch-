@@ -297,6 +297,7 @@ struct Object {
     float lcolor[3] = {1.f, 0.95f, 0.9f};
     float energy = 20.f;
     float lradius = 8.f;
+    float lfall = 2.f;       // затухание с расстоянием: 2 - физическое, меньше - свет уходит дальше, больше - быстрее гаснет
     float spotAngle = 30.f;  // фонарик: половина угла конуса, градусы
     float spotSoft = 0.3f;   // мягкость края 0..1
     float beam = 0.25f;      // фонарик: видимость луча в воздухе 0..1
@@ -458,6 +459,11 @@ struct RenderSettings {
     float floorColor[3] = {0.36f, 0.36f, 0.38f};
     float floorRoughness = 0.7f;
     bool vignette = true;
+    float rim = 0.5f;        // контровой свет по краям в цвет ближайших ламп, 0 - выключен
+    float specGain = 1.f;    // яркость бликов от ламп
+    bool dfog = false;       // атмосферный туман (по расстоянию)
+    float dfogColor[3] = {0.015f, 0.02f, 0.035f};
+    float dfogDensity = 0.9f, dfogRange = 14.f;   // плотность 0..1; дальность, м
     int exportW = 1080, exportH = 1920;  // формат кадра: вертикальный по умолчанию, можно горизонтальный
     int stillSamples = 24;  // проходов накопления для скриншота
     int videoSamples = 3;   // проходов накопления на кадр видео
@@ -616,6 +622,7 @@ public:
     bool attach(int child, int parent, int node, int frame, bool snap = false, int activeFrom = -1);
     bool attachPointWorld(const Object& o, Vec3& p) const;  // точка прицепления на текущем кадре (если прицеплен)
     bool detach(int child, int frame);
+    int toggleParentKey(int child, int frame);   // 1 - ключ привязки записан, -1 - убран, 0 - нет объекта
     bool isAttached(const Object& o, float frame) const;
     const ParentKey* activeParent(const Object& o, float frame) const;
     void setClip(int id, int frame, int clip, float speed, bool loop);
@@ -736,6 +743,8 @@ public:
     std::string saveProject() const;                                      // + список моделей
     bool loadProject(const std::string& text, std::string* err = nullptr);
     void pushUndo();
+    static void trimHistory(std::vector<std::string>& h);   // лимит шагов и памяти истории
+    size_t undoDepth() const { return undo_.size(); }
     void dropUndo() { if (!undo_.empty()) undo_.pop_back(); }   // действие не удалось: лишний шаг отмены не нужен
     bool undo();
     bool redo();

@@ -72,6 +72,8 @@ public:
     void ring(float cx, float cy, float rad, float width, const Col& c) { stroke({cx - rad, cy - rad, rad * 2, rad * 2}, c, rad, width); }
     void line(float x0, float y0, float x1, float y1, float width, const Col& c);
     void tri(float x0, float y0, float x1, float y1, float x2, float y2, const Col& c);
+    // четырёхугольник одной заливкой, без обводки рёбер: соседние грани не дают диагоналей и швов
+    void quadFill(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, const Col& c);
     void icon(Icon ic, const Rect& r, const Col& c);
     void image(GLuint tex, const Rect& r, float alpha = 1.f);  // готовая RGB-текстура (превью проектов)
     static GLuint makeTexture(const uint8_t* rgb, int w, int h);

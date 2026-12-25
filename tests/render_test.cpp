@@ -271,11 +271,41 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
             }
         }
     }
+    if (getenv("CINE")) {   // кино-свет: тёмный фон, глянцевый пол, красный контровой слева и голубой справа
+        Scene c;
+        rd.fxScene_ = nullptr;
+        RenderSettings& rs = c.render;
+        rs.skyBrightness = 0.12f; rs.floorRoughness = 0.28f; rs.floorColor[0] = rs.floorColor[1] = 0.16f; rs.floorColor[2] = 0.167f;
+        rs.dfog = true; rs.dfogDensity = 0.92f; rs.dfogRange = 16.f; rs.dfogColor[0] = 0.008f; rs.dfogColor[1] = 0.011f; rs.dfogColor[2] = 0.022f;
+        rs.bloomStrength = 0.45f; rs.rim = 1.1f; rs.specGain = 1.2f; rs.contrast = 1.1f;
+        if (getenv("PLAIN")) { rs.rim = 0.f; rs.specGain = 0.f; rs.dfog = false; rs.bloom = false; }
+        for (auto& o : c.objects) if (o->type == ObjType::Light) o->energy = 0.5f;
+        auto add = [&](const char* k, Vec3 t, Vec3 sc, float col, float rough, float metal) {
+            int id = c.addPrimitive(k); Object* o = c.find(id); o->t = t; o->s = sc; o->color[0] = o->color[1] = o->color[2] = col; o->roughness = rough; o->metallic = metal;
+        };
+        add("cylinder", {0, 0.75f, 0}, {0.7f, 1.5f, 0.5f}, 0.25f, 0.35f, 0.f);
+        add("sphere", {0, 1.8f, 0}, {0.55f, 0.55f, 0.55f}, 0.7f, 0.3f, 0.f);
+        add("cube", {1.4f, 0.4f, -1.2f}, {0.8f, 0.8f, 0.8f}, 0.5f, 0.25f, 0.6f);
+        add("sphere", {-1.3f, 0.35f, 0.5f}, {0.7f, 0.7f, 0.7f}, 0.6f, 0.2f, 1.f);
+        add("cube", {0, 1.f, -9.f}, {3.f, 2.f, 1.f}, 0.5f, 0.7f, 0.f);
+        auto lamp = [&](Vec3 at, float r, float g, float b, float e) { int id = c.addLight(LightKind::Point); Object* l = c.find(id); l->t = at; l->lcolor[0] = r; l->lcolor[1] = g; l->lcolor[2] = b; l->energy = e; l->lradius = 9.f; };
+        lamp({-1.9f, 1.9f, -1.1f}, 1.f, 0.08f, 0.05f, 38.f);
+        lamp({2.0f, 1.6f, -0.7f}, 0.08f, 0.38f, 1.f, 34.f);
+        Object* cc = c.find(c.activeCamera);
+        cc->t = {0.6f, 1.8f, 4.6f};
+        cc->r = Scene::eulerFromMat(inverse(lookAt(cc->t, {0.f, 0.9f, 0.f}, {0, 1, 0})));
+        for (auto& m : c.models) if (m.model && !m.model->uploaded) m.model->upload();
+        c.evaluate(1);
+        View vc = Renderer::cameraView(*cc, 1.f);
+        std::vector<uint8_t> pc;
+        if (rd.renderStill(c, vc, 640, 640, 8, pc)) savePPM(out + (getenv("PLAIN") ? "/cine_plain.ppm" : "/cine.ppm"), pc, 640, 640, false);
+        return 0;
+    }
     if (getenv("FX")) {
         // кадры эффектов: вспышки, взрывы разной силы, кровь
         struct Shot { const char* name; FxKind k; int variant; float power; int frame; float rate; };
         const Shot shots[] = {
-            {"fx_pistol", FxKind::Muzzle, 0, 1.f, 2, 0}, {"fx_shotgun", FxKind::Muzzle, 1, 1.f, 2, 0}, {"fx_rifle", FxKind::Muzzle, 2, 1.f, 3, 3},
+            {"fx_pistol", FxKind::Muzzle, 0, 1.f, 1, 0}, {"fx_pistol_f2", FxKind::Muzzle, 0, 1.f, 2, 0}, {"fx_pistol_f4", FxKind::Muzzle, 0, 1.f, 4, 0}, {"fx_pistol_f6", FxKind::Muzzle, 0, 1.f, 6, 0}, {"fx_shotgun", FxKind::Muzzle, 1, 1.f, 1, 0}, {"fx_rifle", FxKind::Muzzle, 2, 1.f, 4, 3},
             {"fx_boom_small", FxKind::Explosion, 0, 0.5f, 8, 0}, {"fx_boom_mid", FxKind::Explosion, 0, 1.f, 8, 0}, {"fx_boom_big", FxKind::Explosion, 0, 3.f, 8, 0},
             {"fx_boom_big_late", FxKind::Explosion, 0, 3.f, 30, 0}, {"fx_blood_burst", FxKind::Blood, 0, 1.f, 12, 0}, {"fx_blood_burst_late", FxKind::Blood, 0, 1.f, 60, 0},
             {"fx_blood_flow", FxKind::Blood, 1, 1.f, 50, 0}};
@@ -288,7 +318,10 @@ void main(){ float d = texture(u_depth, v_uv).r; vec4 p = u_invProj * vec4(v_uv*
             if (getenv("NOCONTACT")) s2.render.contactShadows = false;
             Object* c2 = s2.find(s2.activeCamera);
             c2->t = {3.2f, 1.6f, 4.2f};
-            Mat4 l2 = lookAt(c2->t, {0.f, 0.8f, 0.f}, {0, 1, 0});
+            if (getenv("DARK")) {   // тёмная сцена и камера ближе - чтобы оценить цвет пламени
+                c2->t = {0.9f, 1.25f, 2.0f}; s2.render.skyBrightness = 0.08f;
+            }
+            Mat4 l2 = lookAt(c2->t, {0.f, getenv("DARK") ? 1.f : 0.8f, 0.f}, {0, 1, 0});
             c2->r = Scene::eulerFromMat(inverse(l2));
             int e = s2.addEffect(sh.k);
             Object* eo = s2.find(e);

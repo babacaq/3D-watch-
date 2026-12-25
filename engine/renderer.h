@@ -120,13 +120,14 @@ private:
         GLint shadowRaw = -1, uvPerM = -1, shRange = -1, contact = -1, casFar = -1, casUv = -1, nCas = -1, camFwd = -1;
         GLint sp = -1, spIn = -1, glass = -1;
         GLint texB = -1, bloodMode = -1, blood = -1, bloodCol = -1, bloodOrg = -1;
-        GLint wet = -1, snow = -1, fogDen = -1, skyTop = -1, skyHor = -1, skyGnd = -1, skyBright = -1, pl = -1, plc = -1, nPl = -1, outScale = -1, isFloor = -1, fogCol = -1;
+        GLint wet = -1, snow = -1, fogDen = -1, skyTop = -1, skyHor = -1, skyGnd = -1, skyBright = -1, pl = -1, plc = -1, nPl = -1, outScale = -1, isFloor = -1, fogCol = -1, rim = -1, specK = -1, plk = -1, dfog = -1, dfogR = -1;
     };
     struct FrameLights {
         bool hasSun = false;
         float sunBase = 0.f;
         Vec3 sunDir{0.4f, 0.8f, 0.4f}, sunCol{0, 0, 0};
         float pl[32] = {0}, plc[24] = {0};
+        float plk[8] = {2, 2, 2, 2, 2, 2, 2, 2};   // показатель затухания каждой лампы
         float sp[32] = {0}, spIn[8] = {0};  // фонарики: направление и cos внешнего угла (-2 = точечный), cos внутреннего
         int n = 0;
         struct Beam { Vec3 pos, dir, col; float len, ang, k; };
