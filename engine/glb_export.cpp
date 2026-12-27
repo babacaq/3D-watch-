@@ -135,6 +135,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         std::vector<Mat4> world;  // положение предмета в сцене по кадрам (для брошенных и переданных предметов)
         std::vector<int> act;     // кость, к которой предмет прицеплен в этом кадре (-1 - не прицеплен к этой модели)
         bool constBone = true;  // всё время прицеплен к одной кости с неизменным смещением
+        bool constRoot = true;  // всё время прицеплен к объекту целиком с неизменным смещением
         int node = -2;
         Mat4 off;
     };
@@ -143,6 +144,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         for (auto& op : sc.objects) {
             const Object* it = op.get();
             if (it->id == objectId || it->type != ObjType::Model || it->model < 0 || it->model >= (int)sc.models.size() || !sc.models[it->model].model) continue;
+            if (!it->visible && it->visKeys.empty()) continue;   // скрытые объекты в файл не попадают
             bool att = false;
             for (auto& pk : it->parents) if (pk.parent == objectId && pk.frame <= (segs.size() > 1 ? frames.back() : f1)) att = true;
             if (att && opt.onlyItems && std::find(opt.onlyItems->begin(), opt.onlyItems->end(), it->id) == opt.onlyItems->end()) att = false;
@@ -153,6 +155,22 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     std::vector<std::vector<Quat>> R(N, std::vector<Quat>((size_t)F));
     std::vector<Vec3> rT((size_t)F), rS((size_t)F);
     std::vector<Quat> rR((size_t)F);
+    // меши, которые двигаются сами (ключи меша или запечённая физика): для них отдельные узлы с анимацией
+    struct MeshAnim { int mi = 0, node = -1; bool skinned = false; std::vector<Vec3> t, s; std::vector<Quat> r; bool moves = false; std::vector<Vertex> baked; Vec3 pivot0; Mat4 root0; };
+    std::vector<MeshAnim> manim;
+    if (opt.mesh)
+        for (const MeshXf& x : o->meshXf) {
+            if (x.keys.empty() || x.mesh < 0 || x.mesh >= (int)m.meshes.size() || o->meshHidden(x.mesh)) continue;
+            MeshAnim a;
+            a.mi = x.mesh;
+            for (int ni = 0; ni < N && a.node < 0; ni++)
+                for (int q : m.nodes[(size_t)ni].meshes) if (q == x.mesh) { a.node = ni; break; }
+            if (a.node < 0) continue;
+            const MeshData& md = m.meshes[(size_t)x.mesh];
+            a.skinned = md.skin >= 0 && md.skin < (int)m.skins.size();
+            a.t.resize((size_t)F); a.s.resize((size_t)F); a.r.resize((size_t)F);
+            manim.push_back(std::move(a));
+        }
     for (int k = 0; k < F; k++) {
         sc.evaluate((float)frames[(size_t)k]);
         o = sc.find(objectId);
@@ -182,7 +200,40 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 else if (pk->node != b.node) b.constBone = false;
                 else { float d = 0; for (int c = 0; c < 16; c++) d += std::fabs(pk->offset.m[c] - b.off.m[c]); if (d > 1e-4f) b.constBone = false; }
                 if (k > 0 && (!pk || pk->parent != objectId)) b.constBone = false;
+                if (!pk || pk->parent != objectId || pk->node >= 0) b.constRoot = false;
+                else if (k > 0) { float d = 0; for (int c = 0; c < 16; c++) d += std::fabs(b.rel[(size_t)k].m[c] - b.rel[0].m[c]); if (d > 1e-4f) b.constRoot = false; }
             }
+        }
+        for (MeshAnim& a : manim) {
+            const Mat4 rootW = o->world * o->fit;
+            const Mat4 mm = (size_t)a.mi < o->meshM.size() ? o->meshM[(size_t)a.mi] : Mat4();
+            Mat4 L;
+            if (a.skinned) {   // часть тела, уехавшая сама: жёсткая копия в позе первого кадра
+                Vec3 pw;
+                sc.meshPivot(*o, a.mi, pw);
+                if (k == 0) {
+                    a.pivot0 = pw;
+                    a.root0 = rootW;
+                    const MeshData& md = m.meshes[(size_t)a.mi];
+                    a.baked = md.verts;
+                    if (md.skin < (int)o->anim->jointMat.size())
+                        for (Vertex& v : a.baked) {
+                            Vertex tip = v;
+                            for (int c = 0; c < 3; c++) tip.p[c] += v.n[c] * 0.01f;
+                            const Vec3 p0 = skinVertex(v, o->anim->jointMat[(size_t)md.skin]);
+                            const Vec3 n0 = normalize(skinVertex(tip, o->anim->jointMat[(size_t)md.skin]) - p0);
+                            v.p[0] = p0.x; v.p[1] = p0.y; v.p[2] = p0.z;
+                            v.n[0] = n0.x; v.n[1] = n0.y; v.n[2] = n0.z;
+                        }
+                }
+                L = inverse(rootW) * mm * translate(pw - a.pivot0) * a.root0;
+            } else {
+                const Mat4 A = rootW * W[(size_t)a.node];
+                L = inverse(A) * mm * A;
+            }
+            decompose(L, a.t[(size_t)k], a.r[(size_t)k], a.s[(size_t)k]);
+            if (k > 0 && dot(a.r[(size_t)k], a.r[(size_t)k - 1]) < 0) { Quat& q = a.r[(size_t)k]; q = Quat(-q.x, -q.y, -q.z, -q.w); }
+            for (int c = 0; c < 16; c++) if (std::fabs(L.m[c] - Mat4().m[c]) > 1e-4f) a.moves = true;
         }
         if (opt.rootMotion) {
             Vec3 t, s;
@@ -199,7 +250,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     int nMeshes = 0, nMaterials = 0;
 
     // ---- геометрия: текстуры, материалы, меши, скины ----
-    struct Attach { int node, mesh, skin; };
+    struct Attach { int node, mesh, skin; int src = -1; };
     int nTex = 0;
     std::map<std::string, int> embedded;   // путь -> номер текстуры glTF
     auto embedImage = [&](const std::string& path) -> int {
@@ -258,20 +309,24 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 const MeshData& md = mm.meshes[(size_t)mi];
                 if (md.verts.empty() || md.indices.empty()) continue;
                 if (owner && owner->meshHidden(mi)) continue;   // скрытый (например, отсоединённый) меш в файл не попадает
+                const std::vector<Vertex>* verts = &md.verts;
+                bool rigidCopy = false;
+                if (withSkin)
+                    for (const MeshAnim& a : manim) if (a.mi == mi && a.moves && a.skinned) { verts = &a.baked; rigidCopy = true; }
                 const size_t V = md.verts.size();
                 std::vector<float> pos(V * 3), nrm(V * 3), uv(V * 2), wt(V * 4);
                 std::vector<uint8_t> col(V * 4), jn(V * 4);
                 bool hasCol = false;
                 Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
                 for (size_t v = 0; v < V; v++) {
-                    const Vertex& x = md.verts[v];
+                    const Vertex& x = (*verts)[v];
                     for (int c = 0; c < 3; c++) { pos[v * 3 + c] = x.p[c]; nrm[v * 3 + c] = x.n[c]; }
                     uv[v * 2] = x.uv[0]; uv[v * 2 + 1] = x.uv[1];
                     for (int c = 0; c < 4; c++) { col[v * 4 + c] = x.c[c]; jn[v * 4 + c] = x.j[c]; wt[v * 4 + c] = x.w[c]; if (x.c[c] != 255) hasCol = true; }
                     lo = {std::min(lo.x, x.p[0]), std::min(lo.y, x.p[1]), std::min(lo.z, x.p[2])};
                     hi = {std::max(hi.x, x.p[0]), std::max(hi.y, x.p[1]), std::max(hi.z, x.p[2])};
                 }
-                const bool skinned = withSkin && md.skin >= 0 && md.skin < (int)mm.skins.size();
+                const bool skinned = withSkin && !rigidCopy && md.skin >= 0 && md.skin < (int)mm.skins.size();
                 std::string attrs = "\"POSITION\":" + std::to_string(w.acc(w.view(pos.data(), pos.size() * 4, 34962), kFloat, V, "VEC3", false,
                                                                            vec3s(lo), vec3s(hi)));
                 attrs += ",\"NORMAL\":" + std::to_string(w.acc(w.view(nrm.data(), nrm.size() * 4, 34962), kFloat, V, "VEC3"));
@@ -318,7 +373,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (jMeshes.size()) jMeshes += ",";
                 jMeshes += "{\"name\":\"" + esc(md.name.empty() ? "mesh" + std::to_string(mi) : md.name) + "\",\"primitives\":[{\"attributes\":{" + attrs + "},\"indices\":" +
                            std::to_string(idxAcc) + ",\"material\":" + std::to_string(matIdx) + ",\"mode\":4}]}";
-                attach.push_back({ni, nMeshes++, skinned ? md.skin : -1});
+                attach.push_back({ni, nMeshes++, skinned ? md.skin : -1, mi});
             }
         // скины
         if (withSkin) for (size_t si = 0; si < mm.skins.size(); si++) {
@@ -363,7 +418,24 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
     std::vector<int> nodeMesh((size_t)N, -1), nodeSkin((size_t)N, -1);
     std::vector<std::string> extraNodes;
     int nextIdx = N + (opt.rootMotion ? 1 : 0);
+    struct MeshNode { int idx; size_t ai; };
+    std::vector<MeshNode> meshNodes;
     for (const Attach& a : attach) {
+        size_t ai = manim.size();
+        for (size_t q = 0; q < manim.size(); q++) if (manim[q].mi == a.src && manim[q].moves) ai = q;
+        if (ai < manim.size()) {   // свой узел: его положение, поворот и масштаб анимируются
+            const int idx = nextIdx++;
+            const MeshAnim& an = manim[ai];
+            std::string e = "{\"name\":\"" + esc(uname(nodeName[(size_t)a.node] + "_part" + std::to_string(a.src))) + "\",\"mesh\":" + std::to_string(a.mesh);
+            if (a.skin >= 0) e += ",\"skin\":" + std::to_string(a.skin);
+            e += ",\"translation\":" + vec3s(cleanT(an.t[0])) + ",\"rotation\":" + quats(cleanQ(an.r[0])) + ",\"scale\":" + vec3s(cleanS(an.s[0])) + "}";
+            extraNodes.push_back(e);
+            if (!an.skinned) kids[(size_t)a.node].push_back(idx);
+            else if (opt.rootMotion) kids[(size_t)N].push_back(idx);
+            else topNodes.push_back(idx);
+            meshNodes.push_back({idx, ai});
+            continue;
+        }
         if (nodeMesh[(size_t)a.node] < 0 && (nodeSkin[(size_t)a.node] < 0 || nodeSkin[(size_t)a.node] == a.skin)) {
             nodeMesh[(size_t)a.node] = a.mesh;
             nodeSkin[(size_t)a.node] = a.skin;
@@ -415,7 +487,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         }
         Vec3 bt, bs;
         Quat bq;
-        const bool worldBake = !b.constBone && opt.rootMotion;  // брошен, поднят или передан: в мировых координатах рядом с Root, а не вслед за персонажем
+        const bool onRoot = !b.constBone && b.constRoot && opt.rootMotion;   // прицеплен к объекту целиком: ребёнок Root со своим смещением
+        const bool worldBake = !b.constBone && !b.constRoot && opt.rootMotion;  // брошен, поднят или передан: в мировых координатах рядом с Root, а не вслед за персонажем
         decompose(b.constBone ? b.off : (worldBake ? b.world[0] : b.rel[0]), bt, bq, bs);
         // подсказка для Godot: когда и к какой кости предмет был в руке (BoneAttachment3D / RemoteTransform3D)
         std::string extras;
@@ -440,7 +513,8 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         }
         extraNodes.insert(extraNodes.begin() + (long)(cont - (N + (opt.rootMotion ? 1 : 0))),
                           "{\"name\":\"" + esc(uname(it->name)) + "\",\"children\":[" + kidsIdx + "],\"translation\":" + vec3s(cleanT(bt)) + ",\"rotation\":" + quats(cleanQ(bq)) + ",\"scale\":" + vec3s(cleanS(bs)) + extras + "}");
-        if (b.constBone && b.node >= 0 && b.node < N) kids[(size_t)b.node].push_back(cont);
+        if (onRoot) kids[(size_t)N].push_back(cont);
+        else if (b.constBone && b.node >= 0 && b.node < N) kids[(size_t)b.node].push_back(cont);
         else if (worldBake) worldItems.push_back(cont);
         else if (opt.rootMotion) kids[(size_t)N].push_back(cont);
         else topNodes.push_back(cont);
@@ -510,7 +584,7 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
         if (opt.rootMotion) genChans(rootIdx, rT[0], rR[0], rS[0], rT, rR, rS, false);
         for (const ItemOut& io : itemOut) {
             const ItemBake& b = items[io.bi];
-            if (b.constBone) continue;  // прицеплен к кости: двигается вместе с ней
+            if (b.constBone || (b.constRoot && opt.rootMotion)) continue;  // прицеплен к кости или объекту: двигается вместе с ним
             std::vector<Vec3> it((size_t)F), is((size_t)F);
             std::vector<Quat> iq((size_t)F);
             const bool worldBake = opt.rootMotion;
@@ -519,6 +593,10 @@ bool exportSkeletalGlb(Scene& sc, int objectId, const GlbOptions& opt, std::vect
                 if (k > 0 && dot(iq[(size_t)k], iq[(size_t)k - 1]) < 0) iq[(size_t)k] = Quat(-iq[(size_t)k].x, -iq[(size_t)k].y, -iq[(size_t)k].z, -iq[(size_t)k].w);
             }
             genChans(io.cont, it[0], iq[0], is[0], it, iq, is, true);
+        }
+        for (const MeshNode& mn : meshNodes) {
+            const MeshAnim& an = manim[mn.ai];
+            genChans(mn.idx, an.t[0], an.r[0], an.s[0], an.t, an.r, an.s, true);
         }
         if (nS == 0) {  // нечего анимировать: всё равно пишем один канал, чтобы клип существовал
             std::vector<float> d;
@@ -817,6 +895,63 @@ bool exportCharactersGlb(Scene& sc, const std::vector<int>& chars, const GlbOpti
     if (!mergeGlbs(parts, names, all, err, &keep)) return false;
     files.emplace_back("Scene", std::move(all));
     return true;
+}
+
+// Вся сцена: каждый видимый объект (со скелетом и без), прицепленные - дочерними узлами хозяина, одна анимация "Scene".
+bool exportSceneGlb(Scene& sc, const GlbOptions& opt, std::vector<uint8_t>& out, std::string& err) {
+    const int f1 = std::max(opt.f0, opt.f1);
+    std::vector<int> cand;
+    for (auto& op : sc.objects) {
+        const Object* o = op.get();
+        if (o->type != ObjType::Model || o->model < 0 || o->model >= (int)sc.models.size() || !sc.models[o->model].model) continue;
+        if (!o->visible && o->visKeys.empty()) continue;
+        cand.push_back(o->id);
+    }
+    if (cand.empty()) { err = "В сцене нет видимых объектов"; return false; }
+    auto canBeItem = [&](int id) {
+        const Object* o = sc.find(id);
+        return o && sc.boneCount(*o) < 2 && o->meshXf.empty();
+    };
+    auto parentsIn = [&](int id, const std::vector<int>& set) {
+        const Object* o = sc.find(id);
+        if (o) for (const auto& pk : o->parents)
+            if (pk.frame <= f1 && std::find(set.begin(), set.end(), pk.parent) != set.end()) return pk.parent;
+        return -1;
+    };
+    std::vector<int> roots, rest;
+    for (int id : cand) (canBeItem(id) && parentsIn(id, cand) >= 0 ? rest : roots).push_back(id);
+    std::map<int, std::vector<int>> owned;
+    for (int id : rest) {
+        const int p = parentsIn(id, roots);
+        if (p >= 0) owned[p].push_back(id);
+        else roots.push_back(id);   // висит на другом прицепленном предмете: своим узлом в мировых координатах
+    }
+    std::vector<std::vector<uint8_t>> parts;
+    std::vector<std::string> names;
+    std::map<std::string, int> used;
+    for (int id : roots) {
+        const Object* o = sc.find(id);
+        if (!o) continue;
+        std::string nm = o->name.empty() ? "Object" : o->name;
+        for (char& ch : nm) if (!(std::isalnum((unsigned char)ch) || ch == '_' || ch == '-' || (unsigned char)ch >= 0x80)) ch = '_';
+        const int n = ++used[nm];
+        if (n > 1) nm += "_" + std::to_string(n);
+        GlbOptions op = opt;
+        op.animName = "Scene";
+        op.gameClips = false;
+        op.rootMotion = true;
+        op.mesh = true;
+        const std::vector<int> only = owned[id];
+        op.onlyItems = &only;
+        std::vector<uint8_t> glb;
+        if (!exportSkeletalGlb(sc, id, op, glb, err)) { err = "«" + nm + "»: " + err; return false; }
+        parts.push_back(std::move(glb));
+        names.push_back(nm);
+    }
+    if (parts.empty()) { err = "В сцене нет видимых объектов"; return false; }
+    if (parts.size() == 1) { out = std::move(parts[0]); return true; }
+    const std::vector<bool> keep(parts.size(), true);   // все анимации называются "Scene" и склеиваются в одну
+    return mergeGlbs(parts, names, out, err, &keep);
 }
 
 }  // namespace eng

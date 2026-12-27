@@ -147,6 +147,7 @@ void App::uploadPending() {
 
 // ============================================================ импорт и проекты
 bool App::importModelData(const std::string& displayName, const uint8_t* d, size_t n, const FileReader& rd, std::string* err) {
+    if (isRobloxFile(displayName)) return importRoblox(plat.dataDir + "/" + displayName, displayName, d, n, err, false);
     std::string e;
     auto m = importModel(displayName, d, n, rd, &e);
     if (!m) { if (err) *err = e; return false; }
@@ -169,6 +170,7 @@ bool App::importModelData(const std::string& displayName, const uint8_t* d, size
 bool App::importModelPath(const std::string& path, std::string* err) {
     std::vector<uint8_t> data;
     if (!readWhole(path, data)) { if (err) *err = "не удалось прочитать файл"; return false; }
+    if (isRobloxFile(path)) return importRoblox(path, baseOf(path), data.data(), data.size(), err, true);
     std::string e;
     auto m = importModel(baseOf(path), data.data(), data.size(), makeReader(dirOf(path)), &e);
     if (!m) { if (err) *err = e; return false; }
@@ -531,6 +533,7 @@ void App::frame(double now) {
         return;
     }
     advancePlayback(dt_);
+    if (exp_.kind == Export::None) scene.stepLivePhysics((float)frameF_, playing_ ? dt_ : 0.f);   // физика мешей: один шаг за кадр
     audioTick();
     syncMulti();
     if (!playing_ && exp_.kind == Export::None && scene.frame() != (float)(int)std::lround(frameF_)) scene.evaluate((float)(int)std::lround(frameF_));
@@ -539,10 +542,11 @@ void App::frame(double now) {
 
     ui.begin(W_, H_, density_ * settings.uiScale, primary_, dt_);
     ui.blocked = modal_.kind != Modal::None || settingsOpen_ || libOpen_;
+    if (ui.pointerDown() && ui.moved()) dtap_.key = 0;   // перетаскивание не считается первым тапом
     vpId_ = ui.zone(rVP_);
     drawTopBar();
     drawViewportOverlay();
-    if (tlFull_) { drawTimeline(); drawTlCollapse(); } else drawMiniTimeline();
+    if (tlFull_) { drawTimeline(); drawTlCollapse(); } else { drawMiniTimeline(); drawDelKeyButton(); }
     drawPanel();
     drawBottomBar();
     if (!ui.blocked) viewportGestures();
@@ -832,6 +836,7 @@ void App::pickAt(float x, float y) {
             const Object* ho = scene.find(h.obj);
             int visible = 0;
             if (ho) for (int mi = 0; mi < scene.modelMeshCount(*ho); mi++) if (!ho->meshHidden(mi)) visible++;
+            if (ho && visible <= 1) sel = h.obj;   // один меш: выбирается объект, в который попали, а не его соседняя коробка
             if (ho && visible > 1) {
                 if (h.obj == scene.selected && selMesh_ == h.mesh && selBone_ < 0) selMesh_ = -1;   // повторное касание снимает выбор меша
                 else selMesh_ = h.mesh;
@@ -971,8 +976,9 @@ int App::gizmoHit(float x, float y) {
     if (meshGizmo()) {
         gW0_ = Mat4();   // у меша дельта считается от единичной матрицы и складывается с позой меша
         gMeshPose0_ = Scene::meshPoseAt(scene.meshXfOf(*o, selMesh_), (float)curFrame());
+        const MeshBody* fb = scene.meshBodyOf(o->id, selMesh_);
         if (const MeshXf* mx = scene.meshXfOf(*o, selMesh_))
-            if (mx->bakedFrom > 0 && curFrame() >= mx->bakedFrom) {   // кадр запечённой физики: стартуем от текущего положения меша
+            if ((mx->bakedFrom > 0 && curFrame() >= mx->bakedFrom) || (fb && fb->released)) {   // физика (запечённая или вживую): стартуем от текущего положения меша
                 Vec3 pw;
                 scene.meshPivot(*o, selMesh_, pw);
                 gMeshPose0_ = TKey();
@@ -1491,7 +1497,9 @@ void App::skeletalExportMenu() {
     for (auto& op : scene.objects) if (op->type == ObjType::Model && scene.boneCount(*op) >= 2) chars.push_back(op->id);
     const Object* o = scene.find(scene.selected);
     const bool selOk = o && o->type == ObjType::Model && scene.boneCount(*o) >= 2;
-    if (chars.empty()) { toast("В сцене нет модели со скелетом"); return; }
+    bool anyModel = false;
+    for (auto& op : scene.objects) anyModel |= op->type == ObjType::Model;
+    if (!anyModel) { toast("В сцене нет объектов для экспорта"); return; }
     std::vector<std::string> items;
     std::vector<Icon> icons;
     std::vector<int> modes;
@@ -1500,10 +1508,11 @@ void App::skeletalExportMenu() {
         items.push_back("«" + o->name + "»: на месте (без движения по сцене)"); icons.push_back(Icon::Rig); modes.push_back(1);
         items.push_back("«" + o->name + "»: только скелет и анимация"); icons.push_back(Icon::Bone); modes.push_back(2);
     }
-    if (chars.size() >= 2 || !selOk) {
+    if (chars.size() >= 2 || (!selOk && !chars.empty())) {
         items.push_back("Все персонажи (" + std::to_string(chars.size()) + ") в одном GLB: сцена с дракой"); icons.push_back(Icon::Layers); modes.push_back(3);
         items.push_back("Все персонажи отдельными файлами"); icons.push_back(Icon::Save); modes.push_back(4);
     }
+    items.push_back("Вся сцена: все видимые объекты и анимация"); icons.push_back(Icon::Layers); modes.push_back(5);
     pickList("Экспорт анимации скелета (GLB для Godot)", items, [this, modes](int i) { exportSkeletalAnimation(modes[(size_t)i]); }, icons);
 }
 
@@ -1511,6 +1520,8 @@ void App::skeletalExportMenu() {
 // mode: 0 - выбранный с движением по сцене, 1 - на месте, 2 - без сетки, 3 - все персонажи в одном файле, 4 - все персонажи отдельными файлами.
 void App::exportSkeletalAnimation(int mode) {
     if (!plat.saveFile) { toast("Сохранение файлов недоступно на этом устройстве"); return; }
+    playing_ = false;
+    scene.resetLivePhysics();
     GlbOptions op;
     op.f0 = scene.proj.frameStart; op.f1 = scene.proj.frameEnd; op.fps = scene.proj.fps;
     std::string err;
@@ -1519,6 +1530,16 @@ void App::exportSkeletalAnimation(int mode) {
         scene.evaluate((float)frameF_);
         scene.simulateTo(curFrame());
     };
+    if (mode == 5) {
+        std::vector<uint8_t> glb;
+        const bool ok = exportSceneGlb(scene, op, glb, err);
+        finish();
+        if (!ok) { toast("Не удалось экспортировать: " + err); return; }
+        const std::string file = "Scene_" + stamp() + ".glb";
+        if (plat.saveFile(file, glb, "model/gltf-binary")) toast("Сохранено: Загрузки/PrismLab/" + file + " (" + std::to_string(glb.size() / 1024) + " КБ)");
+        else toast("Не удалось сохранить файл");
+        return;
+    }
     std::vector<int> chars;
     bool multi = mode >= 3;
     if (multi) {
@@ -1591,6 +1612,7 @@ bool App::startVideoRange(int first, int last, const std::string& name) {
     exp_.frame = exp_.first;
     exp_.name = name.empty() ? "PrismLab_" + stamp() + ".mp4" : name;
     playing_ = false;
+    scene.resetLivePhysics();
     modal_ = Modal();
     modal_.kind = Modal::Progress;
     modal_.title = "Рендер видео…";
@@ -1624,6 +1646,7 @@ void App::applyHistory() {
     // начатые жесты прерываются: они помнят номера из прежнего состояния
     gest_ = Gest::None; gizmoActive_ = -1; gOthersInit_ = false; gTrackPending_ = false; editStarted_ = false;
     if (!(dir < 0 ? scene.undo() : scene.redo())) return;
+    scene.resetLivePhysics();
     sanitizeSelection();
     scene.resetEffects();
     scene.simulateTo(curFrame());

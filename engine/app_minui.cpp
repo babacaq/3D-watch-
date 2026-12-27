@@ -104,11 +104,12 @@ void App::drawObjectPill() {
                 if (o->type != ObjType::Model || o->model < 0 || o->model >= (int)scene.models.size() || !scene.models[o->model].model) continue;
                 const Model& m = *scene.models[o->model].model;
                 std::vector<int> bones = scene.boneNodes(*o);
-                if (scene.isSel(o->id)) {
+                if (hierOpenNow(o->id)) {   // меши и ветка скелета: у выбранного раскрыты сами, у остальных - по «>»
                     std::vector<char> seenMesh(m.meshes.size(), 0);
-                    for (size_t ni = 0; ni < m.nodes.size(); ni++)
-                        for (int mi : m.nodes[ni].meshes)
-                            if (mi >= 0 && mi < (int)m.meshes.size() && !seenMesh[(size_t)mi]) { seenMesh[(size_t)mi] = 1; rows.push_back({1, o, po.second + 1, mi}); }
+                    if (m.meshes.size() > 1 || !bones.empty())
+                        for (size_t ni = 0; ni < m.nodes.size(); ni++)
+                            for (int mi : m.nodes[ni].meshes)
+                                if (mi >= 0 && mi < (int)m.meshes.size() && !seenMesh[(size_t)mi]) { seenMesh[(size_t)mi] = 1; rows.push_back({1, o, po.second + 1, mi}); }
                     if (!bones.empty()) rows.push_back({2, o, po.second + 1, (int)bones.size()});
                 }
                 if (dndActive_ && dndExpand_ == o->id) for (int n : bones) rows.push_back({3, o, po.second + 1, n});
@@ -154,8 +155,22 @@ void App::drawObjectPill() {
                 if (ui.record) ui.rects.emplace("hier:" + o.name, rr);
                 Col ic = o.visible ? theme::text : theme::textDim;
                 if (dndActive_ && dndId_ == o.id) ic = theme::textDim;
-                g.icon(typeIcon(o), Rect(rr.x + 8 * S + ind, rr.cy() - 10 * S, 20 * S, 20 * S), selected ? theme::accent2 : ic);
-                float tx = rr.x + 36 * S + ind;
+                float shift = 0.f;
+                const bool hasKids = o.type == ObjType::Model && o.model >= 0 && o.model < (int)scene.models.size() && scene.models[o.model].model &&
+                                     (scene.models[o.model].model->meshes.size() > 1 || !scene.boneNodes(o).empty());
+                if (hasKids) {   // «>»: раскрыть вложенные меши и скелет
+                    const bool opened = hierOpenNow(o.id);
+                    Rect cr(rr.x + 2 * S + ind, rr.y + 2 * S, 26 * S, rr.h - 4 * S);
+                    if (ui.record) ui.rects.emplace("hier:chev:" + o.name, cr);
+                    if (ui.iconBtn(cr, opened ? Icon::ChevDown : Icon::ChevRight, false, nullptr, false)) {
+                        if (opened) { hierOpen_.erase(o.id); hierClosed_.insert(o.id); }
+                        else { hierClosed_.erase(o.id); hierOpen_.insert(o.id); }
+                        tap = false;
+                    }
+                    shift = 20 * S;
+                }
+                g.icon(typeIcon(o), Rect(rr.x + 8 * S + ind + shift, rr.cy() - 10 * S, 20 * S, 20 * S), selected ? theme::accent2 : ic);
+                float tx = rr.x + 36 * S + ind + shift;
                 g.text(g.fit(o.name, fs, body.r() - tx - 4 * S), tx, rr.cy() + fs * 0.36f, fs, ic);
                 Rect eye(rr.r() - 36 * S, rr.y + 1 * S, 34 * S, rr.h - 2 * S);
                 if (att) {
@@ -488,14 +503,7 @@ void App::drawMiniTimeline() {
         }
     }
     if (ui.iconBtn(ex, Icon::ChevUp, false, nullptr, false)) { tlFull_ = true; return; }
-    if (ui.iconBtn(ak, Icon::KeyAdd, false, nullptr, false) && sel) {
-        beginEdit();
-        if (boneMode) { boneKeyNow(); toast("Ключ позы"); }
-        else if (meshMode) meshKeyNow();
-        else if (scene.insertKey(sel->id, cf)) toast("Ключ положения");
-        else toast("Ключ не создан");
-        editStarted_ = false;
-    }
+    keyButton(ak, false, nullptr);
 
     // ---- геометрия: линейка и дорожка ----
     float labW = (land_ ? 96 : 84) * S;
@@ -663,12 +671,12 @@ void App::drawMiniTimeline() {
             float xx = fx((float)f);
             if (xx < areaX || xx > areaR) continue;
             bool grabbed = clipDrag_.state == 4 && clipDrag_.objId == sel->id && f == clipDrag_.fe0;
-            bool picked = km >= 0 ? false : kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f);
+            bool picked = km >= 0 ? tlIsSel(1, km, f) : kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f);
             if (grabbed) {
                 diamond(xx, blk.cy(), 11.f * S, Col(1, 1, 1, 1));
                 diamond(xx, blk.cy(), 9.f * S, Col::hex(0xE87D0D));
             } else {
-                diamond(xx, blk.cy(), 7.f * S, picked ? Col(1, 1, 1, 0.8f) : f == cf ? Col(1, 1, 1, 0.6f) : Col(1, 1, 1, 0.35f));
+                diamond(xx, blk.cy(), picked ? 8.f * S : 7.f * S, picked ? Col::hex(0xE87D0D) : f == cf ? Col(1, 1, 1, 0.6f) : Col(1, 1, 1, 0.35f));
             }
         }
         g.popClip();
@@ -831,9 +839,10 @@ void App::drawMiniTimeline() {
             }
         }
         // касания (без перетаскивания)
-        if (!ignore && ui.tapOn(zM, blk)) {
-            if (clipSel_ == sel->id && scene.isCharacter(*sel)) gameClipMenu(sel->id, -1);   // повторное касание: имя и новые клипы
-            else clipSel_ = clipSel_ == sel->id ? -1 : sel->id;
+        if (!ignore && ui.tapOn(zM, blk)) {   // один тап - выбрать, двойной - меню
+            const bool dbl = blockDoubleTap(1, sel->id);
+            clipSel_ = sel->id;
+            if (dbl) { if (scene.isCharacter(*sel)) gameClipMenu(sel->id, -1); else objectBlockMenu(sel->id, ks, ke); }
         }
         if (!ignore && zP && ui.tapOn(zP, plusR)) {
             beginEdit();
@@ -853,7 +862,7 @@ void App::drawMiniTimeline() {
         for (auto& d : zDots)
             if (!ignore && ui.tapOn(d.second, keyHit(d.first))) {
                 playing_ = false; gotoFrame(d.first);
-                tlSel_.clear(); if (km < 0) tlSel_.push_back({kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
+                tlSel_.clear(); tlSel_.push_back(km >= 0 ? KeyRef{1, km, d.first} : KeyRef{kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
             }
         if (ui.record) for (auto& d : zDots) ui.rects.emplace("tl:key" + std::to_string(d.first), keyHit(d.first));
     } else if (sel && !has) {
@@ -1027,14 +1036,7 @@ void App::drawBlenderTimeline() {
     if (ui.record) { ui.rects.emplace("tl:expand", ex); ui.rects.emplace("tl:addkey", kr); ui.rects.emplace("tl:fx", fb); }
     if (ui.button(fb, fxLane_ ? "FX ON" : "FX +", fxLane_ ? 1 : 0, 11.5f)) fxAddMenu();
     if (ui.iconBtn(ex, Icon::ChevUp, false, &cText, false)) { tlFull_ = true; return; }
-    if (ui.iconBtn(kr, Icon::KeyAdd, false, &cText, false) && sel) {
-        beginEdit();
-        if (boneMode) { boneKeyNow(); toast("Ключ позы"); }
-        else if (meshMode) meshKeyNow();
-        else if (scene.insertKey(sel->id, cf)) toast("Ключ положения");
-        else toast("Ключ не создан");
-        editStarted_ = false;
-    }
+    keyButton(kr, false, &cText);
     {
         std::string partNm = sel ? sel->name : std::string("ничего не выбрано");
         if (boneMode && sel->model >= 0 && sel->model < (int)scene.models.size() && scene.models[sel->model].model) {
@@ -1144,7 +1146,7 @@ void App::drawBlenderTimeline() {
             const float xx = fx((float)f);
             if (xx < areaX - 8 * S || xx > areaR + 8 * S) continue;
             const bool grabbed = clipDrag_.state != 0 && clipDrag_.objId == sel->id && f == clipDrag_.fe0 && clipDrag_.state == 4;
-            const bool picked = grabbed || (km >= 0 ? f == cf : kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f));
+            const bool picked = grabbed || (km >= 0 ? (f == cf || tlIsSel(1, km, f)) : kb >= 0 ? tlIsSel(2, kb, f) : tlIsSel(0, -1, f));
             diamond(xx, ky, (grabbed ? 10.f : 8.f) * S, Col::hex(0x0F0F0F));
             diamond(xx, ky, (grabbed ? 8.5f : 6.5f) * S, picked ? cKeySel : cKey);
         }
@@ -1182,7 +1184,7 @@ void App::drawBlenderTimeline() {
             ClipDrag& cd = clipDrag_;
             if (cd.state == 4) {
                 const int to = frameAt(ui.px());
-                if (to != cd.fe0) { moveKeyFrameImpl(*sel, cd.fe0, to, kb, km); cd.fe0 = to; tlSel_.clear(); if (km < 0) tlSel_.push_back({kb >= 0 ? 2 : 0, kb, to}); tlSelObj_ = sel->id; scene.evaluate(frameF_); }
+                if (to != cd.fe0) { moveKeyFrameImpl(*sel, cd.fe0, to, kb, km); cd.fe0 = to; tlSel_.clear(); tlSel_.push_back(km >= 0 ? KeyRef{1, km, to} : KeyRef{kb >= 0 ? 2 : 0, kb, to}); tlSelObj_ = sel->id; scene.evaluate(frameF_); }
             } else if (fxObj) {
                 int ns = sel->fxStart, ne = sel->fxEnd;
                 if (cd.state == 1) {
@@ -1193,10 +1195,13 @@ void App::drawBlenderTimeline() {
                 if (ns != sel->fxStart || ne != sel->fxEnd) { sel->fxStart = ns; sel->fxEnd = ne; scene.resetEffects(); scene.simulateTo(curFrame()); }
             }
         }
+        if (fxObj && !ignore && ui.tapOn(zBar, bar.intersect(track))) {   // полоса эффекта: меню только по двойному тапу
+            if (blockDoubleTap(1, sel->id)) objectBlockMenu(sel->id, sel->fxStart, sel->fxEnd);
+        }
         for (auto& d : zDots)
             if (!ignore && ui.tapOn(d.second, keyHit(d.first))) {
                 playing_ = false; gotoFrame(d.first);
-                tlSel_.clear(); if (km < 0 && !fxObj) tlSel_.push_back({kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
+                tlSel_.clear(); if (!fxObj) tlSel_.push_back(km >= 0 ? KeyRef{1, km, d.first} : KeyRef{kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = sel->id;
             }
         if (ui.record) for (auto& d : zDots) ui.rects.emplace("tl:key" + std::to_string(d.first), keyHit(d.first));
     }

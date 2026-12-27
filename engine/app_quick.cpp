@@ -120,6 +120,7 @@ void App::openSearch() {
     add("Экспорт: видео MP4", "рендер ролик сохранить видео начало конец диапазон", Icon::Save, [=]() { videoRangeDialog(); });
     add("Следующий шот (Next Shot)", "шот сцена кадр камера дальше заморозить позу", Icon::Next, [=]() { nextShot(); });
     add("Библиотека поз и клипов", "поза клип удар стойка бег пресет зеркало отразить", Icon::Rig, [=]() { if (needObj()) goTo(Tab::Anim, "Библиотека поз"); });
+    add("Экспорт: Roblox .rbxm", "roblox rbxm роблокс анимация модель экспорт", Icon::Save, [=]() { robloxExportMenu(); });
     add("Экспорт: анимация скелета GLB (Godot)", "godot glb экспорт кости", Icon::Save, [=]() { goTo(Tab::Render, "Экспорт"); });
     add("Камера", "кадр съёмка вид", Icon::Camera, [=]() { openCategory(2); });
     add("Вид из камеры (вкл/выкл)", "камера режим кадра", Icon::Camera, [=]() { camView_ = !camView_; });

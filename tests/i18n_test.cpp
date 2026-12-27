@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
     // 2. все строки из кода
     int total = 0, left = 0;
     std::ostringstream names;
-    const char* files[] = {"app.cpp","app_audio.cpp","app_home.cpp","app_library.cpp","app_material.cpp","app_minui.cpp","app_panels.cpp","app_project.cpp","app_quick.cpp","app_settings.cpp","app_ui.cpp","ui.cpp","scene.cpp"};
+    const char* files[] = {"app.cpp","app_audio.cpp","app_home.cpp","app_library.cpp","app_material.cpp","app_minui.cpp","app_panels.cpp","app_project.cpp","app_quick.cpp","app_settings.cpp","app_ui.cpp","ui.cpp","scene.cpp","app_blocks.cpp","app_fx.cpp","app_clips.cpp","app_graph.cpp","app_shot.cpp","app_roblox.cpp","rbxm.cpp","rbxm_scene.cpp","glb_export.cpp"};
     for (const char* fn : files) {
         std::ifstream f(root + "/engine/" + fn);
         if (!f) continue;

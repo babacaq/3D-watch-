@@ -63,12 +63,27 @@ void App::gameClipMenu(int objId, int clipId) {
     Object* o = scene.find(objId);
     if (!o) return;
     if (clipId < 0) {   // ещё один общий блок без имени
-        pickList("Блок анимации", {"Переименовать", "Новый клип анимации", "Снять выделение", "Сохранить клип в библиотеку"}, [this, objId](int i) {
+        pickList("Блок анимации", {"Переименовать", "Новый клип анимации", "Снять выделение", "Сохранить клип в библиотеку", "Дублировать", "Удалить клип"}, [this, objId](int i) {
+            if (i == 4 || i == 5) {   // блок без имени: сначала он получает имя, потом действие
+                scene.pushUndo();
+                autoSaveDirty_ = true;
+                const int cid = scene.nameSingleClip(objId, "Clip_1");
+                if (cid < 0) return;
+                if (i == 4) { const int nid = scene.duplicateGameClip(objId, cid); if (nid >= 0) clipPick_ = nid; scene.evaluate((float)frameF_); }
+                else confirm("Удалить клип?", "Все ключи внутри этого блока будут удалены (можно вернуть отменой).", [this, objId, cid]() {
+                    scene.pushUndo();
+                    autoSaveDirty_ = true;
+                    scene.removeGameClip(objId, cid);
+                    clipPick_ = -1;
+                    scene.evaluate((float)frameF_);
+                }, "Удалить");
+                return;
+            }
             if (i == 0) gameClipRename(objId, -1);
             else if (i == 1) newGameClip(objId);
             else if (i == 3) librarySave(objId, true, curFrame());
             else clipSel_ = -1;
-        }, {Icon::Pencil, Icon::KeyAdd, Icon::Back, Icon::Save});
+        }, {Icon::Pencil, Icon::KeyAdd, Icon::Back, Icon::Save, Icon::Layers, Icon::Trash});
         return;
     }
     std::string title = "Клип";
@@ -283,17 +298,19 @@ void App::clipsLaneDraw(const FxLaneGeo& q, Object& sel, int kb, int km) {
             if (!ob) break;
             for (const auto& c : ob->gameClips) {
                 if (c.id != b.first || !ui.tapOn(b.second, blockRect(c).intersect(lane))) continue;
-                if (clipPick_ == c.id) gameClipMenu(objId, c.id);
-                else {   // выбрать клип и встать на него, чтобы сразу видеть его позы
-                    clipPick_ = c.id; clipSel_ = objId;
+                const bool dbl = blockDoubleTap(3, c.id);
+                const int cid = c.id;
+                if (clipPick_ != cid) {   // выбрать клип и встать на него, чтобы сразу видеть его позы
+                    clipPick_ = cid; clipSel_ = objId;
                     if (q.cf < c.start || q.cf > c.end) { playing_ = false; gotoFrame(c.start); }
-                }
+                } else clipSel_ = objId;
+                if (dbl) gameClipMenu(objId, cid);
                 break;
             }
         }
         for (auto& d : zDots) if (ui.tapOn(d.second, keyHit(d.first))) {
             playing_ = false; gotoFrame(d.first);
-            tlSel_.clear(); if (km < 0) tlSel_.push_back({kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = objId;
+            tlSel_.clear(); tlSel_.push_back(km >= 0 ? KeyRef{1, km, d.first} : KeyRef{kb >= 0 ? 2 : 0, kb, d.first}); tlSelObj_ = objId;
         }
         if (ui.tapOn(zP, plusR)) newGameClip(objId);
     }

@@ -1251,6 +1251,181 @@ int main(int argc, char** argv) {
         shot("u17_blender_empty");
         app.settings.timelineStyle = 0; app.settings.boneStyle = 2; app.saveSettings(); run(2);
     };
+    auto u18 = [&]() {   // 4.2: физика меша, двойной тап, кнопка ключа, меши, список, Roblox
+        std::string e18;
+        auto slow = [&](const std::string& k) {
+            for (int i = 0; i < 30; i++) {
+                const Rect pr = app.panelRect();
+                auto it = app.ui.rects.find(k);
+                if (it != app.ui.rects.end() && it->second.y >= pr.y && it->second.b() <= pr.b()) return true;
+                const bool below = it == app.ui.rects.end() || it->second.b() > pr.b();
+                drag(pr.cx(), pr.cy() + (below ? 30 : -30) * S, pr.cx(), pr.cy() + (below ? -30 : 30) * S, 14);
+                run(30);
+            }
+            return false;
+        };
+        app.newProject(); run(3);
+        app.settings.timelineStyle = 0;
+        app.setTlFull(false); run(2);
+        app.importModelPath(assets + "/test_two_blocks.gltf", &e18); run(3);
+        Scene& s8 = app.scene;
+        const int two = s8.selected;
+        CHECK(two > 0 && s8.modelMeshCount(*s8.find(two)) == 2, "u18: two-part model");
+        // физика меша: тумблер мгновенный и ничего не запекает
+        s8.find(two)->t = Vec3(0, 1.5f, 0); run(2);
+        app.setSelMesh(0);
+        app.goTo(Tab::Physics, ""); run(3);
+        const std::string togg = "Физика меша включена";
+        CHECK(slow(togg), "u18: mesh physics toggle visible");
+        tapW(togg); run(2);
+        {
+            const Object* o = s8.find(two);
+            const MeshXf* x = s8.meshXfOf(*o, 0);
+            CHECK(x && x->phys.enabled && x->keys.empty() && x->bakedFrom <= 0, "u18: toggle only enables");
+        }
+        shot("u18_mesh_physics");
+        // живое падение во время Play
+        app.setTab(Tab::None); app.setFrame(s8.proj.frameStart); run(3);
+        tapW("tl:play"); run(40);
+        CHECK(app.playing(), "u18: playing");
+        {
+            s8.evaluate((float)app.frameNow());
+            const Object* o = s8.find(two);
+            CHECK(o->meshM.size() > 0 && o->meshM[0].m[13] < -0.2f, "u18: mesh falls while playing (%f)", o->meshM.empty() ? 0.f : o->meshM[0].m[13]);
+        }
+        shot("u18_mesh_fall");
+        tapW("tl:play"); run(3);
+        CHECK(!app.playing(), "u18: stopped");
+        app.setSelMesh(0); app.goTo(Tab::Physics, ""); run(3);
+        CHECK(slow("Запечь в ключи"), "u18: bake button");
+        tapW("Запечь в ключи"); run(3);
+        {
+            const MeshXf* x = s8.meshXfOf(*s8.find(two), 0);
+            CHECK(x && x->bakedFrom > 0 && !x->keys.empty(), "u18: baked to keys");
+        }
+        // кнопки панели меша: прицепить / физика
+        app.newProject(); run(3);
+        app.addItem(1); run(3);
+        const int box = s8.selected;
+        app.importModelPath(assets + "/test_two_blocks.gltf", &e18); run(3);
+        const int two2 = s8.selected;
+        app.setSelMesh(1); app.setTab(Tab::Object); run(3);
+        CHECK(slow("mesh:attach"), "u18: attach button for a nested mesh");
+        shot("u18_mesh_panel");
+        {
+            const size_t n = s8.objects.size();
+            tapW("mesh:attach"); run(3);
+            CHECK(s8.objects.size() == n + 1, "u18: nested mesh separated (%zu -> %zu)", n, s8.objects.size());
+            CHECK(app.modalOpen(), "u18: asks where to attach");
+            app.onBack(); run(3);
+        }
+        const int part = s8.selected;
+        CHECK(part != two2 && part != box, "u18: the new part is selected");
+        CHECK(s8.attach(part, box, -1, app.frameNow()), "u18: attach part");
+        app.setTab(Tab::Object); run(3);
+        CHECK(app.ui.rects.count("parentKey") || slow("parentKey"), "u18: parent section");
+        // список сцены раскрывает составную модель
+        s8.selected = two2; app.setSelMesh(-1); app.setTab(Tab::None); run(3);
+        app.importModelPath(assets + "/test_two_blocks.gltf", &e18); run(3);
+        const std::string chev = "hier:chev:" + s8.find(s8.selected)->name;
+        s8.selected = box; run(3);
+        tapW("pill:expand"); run(3);
+        for (int i = 0; i < 12 && !app.ui.rects.count(chev); i++) {   // в альбомной список низкий: прокрутить
+            const Rect hp = widget("hier");
+            drag(hp.cx(), hp.y + hp.h * 0.55f, hp.cx(), hp.y + hp.h * 0.15f, 8);
+            run(30);
+        }
+        CHECK(app.hierOpen() && app.ui.rects.count(chev), "u18: chevron in the list");
+        if (app.ui.rects.count(chev)) { tapW(chev); run(3); }
+        shot("u18_outliner");
+        tapW("pill:expand"); run(3);
+        // двойной тап по блоку и кнопка ключа
+        app.newProject(); run(3);
+        app.addItem(1); run(3);
+        const int cube = s8.selected;
+        s8.insertKey(cube, 1); s8.insertKey(cube, 40); run(3);
+        app.setFrame(20); app.setTab(Tab::None); run(3);
+        auto quickTap = [&](const std::string& k) { const Rect r = widget(k); app.touch(0, 1, r.x + r.w * 0.3f, r.cy()); run(2); app.touch(2, 1, r.x + r.w * 0.3f, r.cy()); run(2); };
+        run(40);
+        quickTap("tl:block");
+        CHECK(!app.modalOpen(), "u18: single tap only selects");
+        run(40);
+        quickTap("tl:block");
+        CHECK(!app.modalOpen(), "u18: slow second tap is not a double tap");
+        quickTap("tl:block");
+        CHECK(app.modalOpen(), "u18: double tap opens the block menu");
+        shot("u18_block_menu");
+        app.onBack(); run(40);
+        quickTap("tl:block");
+        { const Rect r = widget("tl:block"); drag(r.x + r.w * 0.3f, r.cy(), r.x + r.w * 0.3f + 60 * S, r.cy(), 4); }
+        quickTap("tl:block");
+        CHECK(!app.modalOpen(), "u18: drag resets the double tap");
+        run(40);
+        // ключ: жёлтая кнопка удаляет
+        app.newProject(); run(3);
+        app.addItem(1); run(3);
+        const int c2 = s8.selected;
+        s8.insertKey(c2, 1); s8.insertKey(c2, 30); run(3);
+        app.setTab(Tab::None); app.setFrame(30); run(4);
+        CHECK(app.ui.rects.count("tl:delhere"), "u18: key button turns into delete");
+        shot("u18_key_delete");
+        { const size_t n = s8.find(c2)->keys.size(); if (app.ui.rects.count("tl:delhere")) tapW("tl:delhere"); run(4); CHECK(s8.find(c2)->keys.size() == n - 1, "u18: key deleted (%zu -> %zu)", n, s8.find(c2)->keys.size()); }
+        app.ui.rects.clear(); run(3);
+        CHECK(!app.ui.rects.count("tl:delhere"), "u18: button back to add");
+        // Roblox: экспорт из меню и импорт обратно
+        app.newProject(); run(3);
+        app.addItem(1); run(3);
+        app.importModelPath(assets + "/test_skinned.glb", &e18); run(3);
+        const int sk = s8.selected;
+        app.setTab(Tab::Render); run(3);
+        CHECK(slow("export:roblox"), "u18: roblox button");
+        shot("u18_render_panel");
+        tapW("export:roblox"); run(3);
+        CHECK(app.modalOpen(), "u18: roblox menu");
+        shot("u18_roblox_menu");
+        CHECK(app.ui.rects.count("item:Анимация персонажа (.rbxm)") && app.ui.rects.count("item:Модель / Сцена (.rbxm)"), "u18: two modes");
+        tapW("item:Модель / Сцена (.rbxm)"); run(5);
+        std::string sceneFile, animFile;
+        auto findRbx = [&](const char* prefix) {
+            std::string found;
+            if (DIR* d = opendir(out.c_str())) {
+                while (dirent* de = readdir(d)) {
+                    const std::string n = de->d_name;
+                    if (n.rfind(prefix, 0) == 0 && n.size() > 5 && n.substr(n.size() - 5) == ".rbxm") found = out + "/" + n;
+                }
+                closedir(d);
+            }
+            return found;
+        };
+        sceneFile = findRbx("Scene_");
+        CHECK(!sceneFile.empty(), "u18: scene file written");
+        s8.selected = sk; s8.setBoneKey(sk, s8.boneNodes(*s8.find(sk)).back(), 10, Vec3(), quatAxisAngle(Vec3(0, 0, 1), 1.f));
+        const std::string skName = s8.find(sk)->name;
+        app.setTab(Tab::Render); run(3);
+        CHECK(slow("export:roblox"), "u18: roblox button again");
+        tapW("export:roblox"); run(3);
+        tapW("item:Анимация персонажа (.rbxm)"); run(8);
+        animFile = findRbx(sanitizeName(skName).c_str());
+        CHECK(!animFile.empty(), "u18: animation file written");
+        if (!sceneFile.empty()) {
+            const size_t n = s8.objects.size();
+            CHECK(app.importModelPath(sceneFile, &e18), "u18: scene imported back %s", e18.c_str());
+            run(5);
+            CHECK(s8.objects.size() == n + 1, "u18: one more object (%zu -> %zu)", n, s8.objects.size());
+            shot("u18_rbx_imported");
+        }
+        if (!animFile.empty()) {
+            s8.selected = sk;
+            s8.find(sk)->boneTracks.clear(); s8.evaluate((float)app.frameNow()); run(2);
+            const size_t n = s8.objects.size();
+            app.setFrame(1); run(2);
+            CHECK(app.importModelPath(animFile, &e18), "u18: animation imported %s", e18.c_str());
+            run(5);
+            CHECK(s8.objects.size() == n && !s8.find(sk)->boneTracks.empty(), "u18: keys on the selected character (%zu)", s8.find(sk)->boneTracks.size());
+            app.takeImportNote();
+        }
+        app.newProject(); run(3);
+    };
     // ---- случайные действия вперемешку с Undo/Redo: ищем вылеты (сборка с ASan + _GLIBCXX_ASSERTIONS) ----
     if (const char* fz = std::getenv("FUZZ")) {
         unsigned rng = (unsigned)std::atoi(fz) * 2654435761u + 7u;
@@ -1289,6 +1464,7 @@ int main(int argc, char** argv) {
         printf("fuzz done\n");
         return 0;
     }
+    if (std::getenv("U18_ONLY")) { u18(); printf(fails ? "FAILED %d\n" : "u18 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U17_ONLY")) { u17(); printf(fails ? "FAILED %d\n" : "u17 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U16_ONLY")) { u16(); printf(fails ? "FAILED %d\n" : "u16 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U15M_ONLY")) { u15mat(); printf(fails ? "FAILED %d\n" : "u15m tests OK\n", fails); return fails ? 1 : 0; }
@@ -2218,7 +2394,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16(); u17();
+    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16(); u17(); u18();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

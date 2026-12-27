@@ -321,14 +321,19 @@ void App::panelPhysics(const Rect& r) {
                 beginEdit();
                 MeshXf* x = scene.meshXfOf(*ob, mi, true);
                 fn(x->phys);
-                if (x->phys.enabled) scene.bakeMeshPhysics(id, mi); else scene.clearMeshBake(id, mi);
+                scene.clearMeshBake(id, mi);   // параметры изменились: старое запекание больше не соответствует
+                // никаких расчётов в обработчике: только флаг, нулевая скорость и коробка по габаритам
+                if (x->phys.enabled) scene.initMeshBody(id, mi); else scene.resetMeshBody(id, mi);
                 scene.evaluate((float)frameF_);
                 editStarted_ = false;
             };
             {
                 Rect t = row(42);
                 bool v = mp.enabled;
-                if (ui.toggle(t, "Физика меша включена", v)) setPhys([&](MeshPhys& q) { q.enabled = v; if (v && q.start <= scene.proj.frameStart) q.start = std::max(cf, scene.proj.frameStart); });
+                if (ui.toggle(t, "Физика меша включена", v)) setPhys([&](MeshPhys& q) {
+                    q.enabled = v;
+                    if (v) { q.vel = Vec3(); if (q.start <= scene.proj.frameStart) q.start = std::max(cf, scene.proj.frameStart); }
+                });
             }
             if (mp.enabled) {
                 Rect seg2 = row(40);
@@ -365,13 +370,19 @@ void App::panelPhysics(const Rect& r) {
                 auto apv = [setPhys](float nv) { setPhys([&](MeshPhys& q) { q.vel.y = clampf(nv, -25.f, 25.f); }); };
                 if (slide(line, "Толчок вверх (Y), м/с", vy, -25.f, 25.f, "%.1f", 50.f / std::max(1.f, line.w / ui.S), apv)) apv(vy);
                 Rect b2 = row(42);
-                if (ui.button(b2, "Запечь заново", 0, 13.5f)) setPhys([&](MeshPhys&) {});
+                if (ui.button(b2, "Запечь в ключи", 0, 13.5f)) {
+                    beginEdit();
+                    const int n = scene.bakeMeshPhysics(id, mi);
+                    scene.evaluate((float)frameF_);
+                    editStarted_ = false;
+                    toast(n > 0 ? "Падение запечено в ключи: " + std::to_string(n) : "Не удалось запечь физику меша");
+                }
                 mx = scene.meshXfOf(*o, mi);
-                Rect hint = row(54);
-                ui.label(hint, mx && mx->bakedFrom > 0 ? "Падение запечено в ключи меша: они видны на шкале времени. Пол на высоте 0; препятствия - объекты с физикой «Неподвижный»." : "Меш пока не падает: проверьте кадр включения.", 11, theme::textDim, 0);
+                Rect hint = row(70);
+                ui.label(hint, mx && mx->bakedFrom > 0 ? "Падение запечено в ключи меша (не длиннее 250 кадров): они видны на шкале времени." : "Нажмите Play: меш падает вживую. Пол на высоте 0, препятствия - коробки других объектов. В видео и GLB падение попадёт только после «Запечь в ключи».", 11, theme::textDim, 0);
             } else {
                 Rect hint = row(54);
-                ui.label(hint, "Меш упадёт под тяжестью с выбранного кадра, отскочит от пола и неподвижных предметов. Результат запекается в ключи меша.", 11.5f, theme::textDim, 0);
+                ui.label(hint, "Меш будет падать во время Play с выбранного кадра и отскакивать от пола и других предметов. Для видео и GLB есть кнопка «Запечь в ключи».", 11.5f, theme::textDim, 0);
             }
             sectionLabel("Физика всего объекта");
         }

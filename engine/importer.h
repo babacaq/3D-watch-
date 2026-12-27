@@ -18,7 +18,7 @@ using FileReader = std::function<bool(const std::string& relPath, std::vector<ui
 // Единая точка входа. Диспетчеризация по расширению + проверка сигнатуры. Возвращает nullptr и err при ошибке.
 std::unique_ptr<Model> importModel(const std::string& fileName, const uint8_t* data, size_t size,
                                    const FileReader& reader, std::string* err);
-// По расширению (без учёта регистра): .glb .gltf .obj .stl
+// По расширению (без учёта регистра): .glb .gltf .obj .stl .rbxm .rbxmx
 bool isSupportedModelFile(const std::string& fileName);
 
 // ---- отдельные форматы (обычно вызываются через importModel) ----

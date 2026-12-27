@@ -41,8 +41,8 @@ void App::fxClipMenu(int id) {
     std::snprintf(b0, sizeof b0, "Сила: %d%%", (int)std::lround(c->strength * 100.f));
     std::snprintf(b1, sizeof b1, "Fade In: %d кадр.", c->fadeIn);
     std::snprintf(b2, sizeof b2, "Fade Out: %d кадр.", c->fadeOut);
-    std::vector<std::string> items = {b0, b1, b2, "Начало на курсор", "Дублировать", "Удалить"};
-    pickList(Scene::fxClipName(c->kind), items, [this, id](int i) {
+    std::vector<std::string> items = {b0, b1, b2, "Начало на курсор", "Дублировать", "Удалить", "Переименовать", "Снять выделение"};
+    pickList(c->name.empty() ? std::string(Scene::fxClipName(c->kind)) : c->name, items, [this, id](int i) {
         FxClip* c = scene.fxClipById(id);
         if (!c) return;
         auto apply = [this]() { editStarted_ = false; scene.evaluate(frameF_); };
@@ -66,7 +66,11 @@ void App::fxClipMenu(int id) {
             scene.removeFxClip(id);
             if (fxSel_ == id) fxSel_ = -1;
             apply();
-        }
+        } else if (i == 6) {
+            editText("Имя блока эффекта", c->name.empty() ? std::string(Scene::fxClipName(c->kind)) : c->name, [this, id, apply](const std::string& n) {
+                if (FxClip* k = scene.fxClipById(id)) { beginEdit(); k->name = n; apply(); }
+            });
+        } else fxSel_ = -1;
     });
 }
 
@@ -120,7 +124,7 @@ void App::fxLaneDraw(const FxLaneGeo& q) {
         }
         float fs = std::min(11.5f * S, bar.h * 0.45f);
         g.pushClip(bar);
-        g.text(g.fit(Scene::fxClipName(c.kind), fs, std::max(10.f, bar.w - 8 * S)), bar.x + 5 * S, bar.cy() + fs * 0.36f, fs, Col(1, 1, 1, 1));
+        g.text(g.fit(c.name.empty() ? std::string(Scene::fxClipName(c.kind)) : c.name, fs, std::max(10.f, bar.w - 8 * S)), bar.x + 5 * S, bar.cy() + fs * 0.36f, fs, Col(1, 1, 1, 1));
         g.popClip();
         g.stroke(bar, sel ? Col(1, 1, 1, 1) : Col(1, 1, 1, 0.5f), 6 * S, (sel ? 1.8f : 1.f) * S);
         if (sel) {   // ручки «<» «>» снаружи клипа
@@ -180,11 +184,13 @@ void App::fxLaneDraw(const FxLaneGeo& q) {
             }
         }
     }
-    // касание: выбрать; повторное касание выбранного клипа - меню клипа
+    // один тап - только выбрать; двойной тап - меню клипа
     if (!q.ignore)
         for (const Z& z : zs)
             if (ui.tapOn(z.m, z.bar)) {
-                if (fxSel_ == z.id) fxClipMenu(z.id); else fxSel_ = z.id;
+                const bool dbl = blockDoubleTap(2, z.id);
+                fxSel_ = z.id;
+                if (dbl) fxClipMenu(z.id);
             }
 }
 

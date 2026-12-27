@@ -214,9 +214,11 @@ void pollPending(Host& a) {
         if (a.papp.importModelPath(p, &err)) ok++;
         else { bad++; lastErr = err; }
     }
-    if (ok) a.papp.toast(ok == 1 ? "Модель добавлена" : "Моделей добавлено: " + std::to_string(ok));
+    const std::string note = a.papp.takeImportNote();
+    if (!note.empty()) a.papp.toast(note);
+    else if (ok) a.papp.toast(ok == 1 ? "Модель добавлена" : "Моделей добавлено: " + std::to_string(ok));
     if (bad) a.papp.toast("Не удалось открыть модель: " + lastErr);
-    if (!ok && !bad) a.papp.toast("Среди выбранных файлов нет моделей (OBJ, GLB, GLTF, STL)");
+    if (!ok && !bad) a.papp.toast("Среди выбранных файлов нет моделей (OBJ, GLB, GLTF, STL, RBXM)");
 }
 
 // --- EGL ---

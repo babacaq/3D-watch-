@@ -392,7 +392,7 @@ void App::drawHome() {
         ui.listRow(ib, false, &it);
         g.rectGrad(ib, theme::accent, theme::accentEnd, 14 * S);
         g.icon(Icon::Model, Rect(ib.x + 14 * S, ib.cy() - 14 * S, 28 * S, 28 * S), theme::onAccent);
-        g.text("Импортировать модель (GLB, glTF, OBJ, STL)", ib.x + 56 * S, ib.cy() + 6 * S, 15 * S, theme::onAccent);
+        g.text("Импортировать модель (GLB, glTF, OBJ, STL, RBXM)", ib.x + 56 * S, ib.cy() + 6 * S, 15 * S, theme::onAccent);
         if (it) { if (plat.importModels) { newProject(); home_ = false; plat.importModels(); } else toast("Импорт недоступен"); }
         if (lib_.empty()) {
             g.textIn(Rect(x0, y, cw, 70 * S), "Здесь появятся модели, сохранённые в библиотеку из редактора", 13.5f * S, theme::textDim, 1);
@@ -417,7 +417,7 @@ void App::drawHome() {
         y += 50 * S;
         struct Tl { const char* t; const char* s; Icon ic; int id; };
         const Tl tl[] = {{"Открыть проект из файла", ".prismpack и .prismlab", Icon::Folder, 0},
-                         {"Импортировать модель", "GLB, glTF, OBJ, STL", Icon::Model, 1},
+                         {"Импортировать модель", "GLB, glTF, OBJ, STL, RBXM", Icon::Model, 1},
                          {"Движения из видео", "Перенос на персонажа R6 в редакторе (вкладка «Объект»)", Icon::Rig, 2},
                          {"Звук и музыка", "Дорожки, обрезка, реверберация (вкладка «Звук»)", Icon::Sound, 3},
                          {"Папка экспорта", "Куда сохраняются PNG, MP4 и GLB", Icon::Save, 4}};

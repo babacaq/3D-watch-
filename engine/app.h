@@ -77,6 +77,7 @@ struct Settings {
 
 bool readWhole(const std::string& path, std::vector<uint8_t>& out);
 std::string sanitizeName(const std::string& name);
+bool isRobloxFile(const std::string& name);   // .rbxm / .rbxmx
 
 class App {
 public:
@@ -198,6 +199,14 @@ public:
     void startStillExport();
     void exportSkeletalAnimation(int mode);  // 0 всё, 1 на месте, 2 только скелет
     void skeletalExportMenu();
+    // Roblox .rbxm: анимация персонажа (KeyframeSequence) и модель/сцена (Part)
+    void robloxExportMenu();
+    void exportRobloxAnimation(int objId);
+    void exportRobloxScene();
+    bool importRoblox(const std::string& path, const std::string& displayName, const uint8_t* d, size_t n, std::string* err, bool addToLibrary);
+    void applyRobloxSequence(std::shared_ptr<struct RbxDoc> doc, int seq, int preferred);
+    std::string importNote_;   // что сообщить после импорта вместо «Модель добавлена»
+    std::string takeImportNote() { std::string s; s.swap(importNote_); return s; }
     void startVideoExport();
     bool exporting() const { return exp_.kind != Export::None; }
     Rect viewportRect() const { return rVP_; }
@@ -252,6 +261,15 @@ private:
     void clipsLaneDraw(const FxLaneGeo& q, Object& sel, int kb, int km);   // именованные игровые клипы (app_clips.cpp)
     void newGameClip(int objId);
     void gameClipMenu(int objId, int clipId);
+    bool blockDoubleTap(int kind, int id);               // второй быстрый тап по тому же блоку
+    void objectBlockMenu(int objId, int ks, int ke);     // меню блока объекта/эффекта
+    void duplicateBlockKeys(int objId, int ks, int ke);
+    void keyScope(int& bone, int& mesh) const;           // чьи ключи: кости, меша или всего объекта
+    bool keyAtCursor() const;
+    void addKeyHere();
+    void deleteKeysHere(int frame);
+    void keyButton(const Rect& r, bool filled, const Col* tint);
+    void drawDelKeyButton();
     void gameClipRename(int objId, int clipId);
     int clipPick_ = -1;                  // выбранный клип (id внутри объекта)
     int clipDragId_ = -1;                // какой клип тянут
@@ -363,6 +381,8 @@ private:
     void openMaterialPicker(Object& o, const std::string& title, bool withAll, bool openGallery, std::function<void(int)> cb);  // окно выбора материала
     void materialQuick(Object& o);                   // компактный материал: весь объект / слот, текстура, ползунки с ключами
     int matScope_ = 0, matSlot_ = 0;
+    std::set<int> hierOpen_, hierClosed_;   // «Список»: раскрытые и свёрнутые пользователем объекты
+    bool hierOpenNow(int id) const { return hierOpen_.count(id) || (scene.isSel(id) && !hierClosed_.count(id)); }
     std::set<int> treeOpen_;           // раскрытые ветки списка: объект*4 - меши/скелет, объект*4+1 - кости
     bool texDirect_ = false; int texTargetMesh_ = -1;   // выбор картинки из галереи напрямую в материал
     void materialSection(Object& o);                 // кровь на одежде и смена текстуры по ключам                     // перенос движений с видео на R6
@@ -465,6 +485,7 @@ private:
     bool goalOn_ = false, goalAng_ = false;         // плавный переход камеры к цели
     Vec3 goalTarget_;
     float goalDist_ = 7.5f, goalYaw_ = 0, goalPitch_ = 0;
+    struct DTap { uint64_t key = 0; double t = -10; float x = 0, y = 0; } dtap_;
     double lastTapT_ = -10;
     float lastTapX_ = 0, lastTapY_ = 0;
     void updateCameraMotion();
@@ -502,7 +523,7 @@ private:
     // таймлайн
     ScrollState scrollTL_;
     bool tlTall_ = false, tlBonesOpen_ = true;
-    struct KeyRef { int kind, node, frame; };  // kind: 0 тело, 2 кость
+    struct KeyRef { int kind, node, frame; };  // kind: 0 тело, 1 меш, 2 кость
     std::vector<KeyRef> tlSel_;                // выбранные ключи (у объекта tlSelObj_)
     int tlSelObj_ = -1;
     bool tlSelectMode_ = false, tlCtxBar_ = false;

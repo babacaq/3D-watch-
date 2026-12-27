@@ -14,6 +14,10 @@
 #include "geometry.h"
 #include "r6.h"
 #include "scene.h"
+#include "rbxm_scene.h"
+#include <dlfcn.h>
+#include <cstring>
+#include <set>
 #include "projpack.h"
 #include <sys/stat.h>
 
@@ -2290,6 +2294,306 @@ int main(int argc, char** argv) {
         int m = 0; while (s.redo() && m < 500) m++;
         CHECK(m == 40 && !s.redo(), "41u: redo back (%d)", m);
     }
+
+
+    // --- 4.2: Roblox .rbxm ---
+    {
+        // запись и чтение: все свойства возвращаются
+        RbxDoc d;
+        const int root = d.add("Model", "M", -1);
+        for (int i = 0; i < 70; i++) {
+            const int p = d.add("Part", "Часть " + std::to_string(i), root);
+            d.inst[p].props["CFrame"] = RbxValue::cframe(rbxCF(Vec3((float)i, -2.5f * i, 0.125f), quatAxisAngle(Vec3(1, 2, 3), 0.1f * i)));
+            d.inst[p].props["size"] = RbxValue::vec(Vec3(1.5f, 2, -0.0f));
+            d.inst[p].props["Color3uint8"] = RbxValue::color8(Vec3(i / 255.f, 0.5f, 1.f));
+            d.inst[p].props["Anchored"] = RbxValue::boolean(i & 1);
+            d.inst[p].props["Transparency"] = RbxValue::number(-0.15625f * i);
+            d.inst[p].props["shape"] = RbxValue::token(i % 3);
+        }
+        const int m6 = d.add("Motor6D", "J", 1);
+        d.inst[m6].props["Part0"] = RbxValue::ref(1);
+        d.inst[m6].props["Part1"] = RbxValue::ref(70);
+        const std::vector<uint8_t> bin = writeRbxm(d);
+        CHECK(bin.size() > 32 && !memcmp(bin.data(), "<roblox!\x89\xff\r\n\x1a\n", 14) && !memcmp(bin.data() + bin.size() - 9, "</roblox>", 9), "u18r: header and end");
+        auto same = [&](const RbxDoc& g) {
+            if (g.inst.size() != d.inst.size()) return false;
+            std::map<std::string, int> at;
+            for (size_t i = 0; i < g.inst.size(); i++) at[g.inst[i].name()] = (int)i;
+            for (size_t i = 0; i < d.inst.size(); i++) {
+                if (!at.count(d.inst[i].name())) return false;
+                const RbxInst& a = d.inst[i];
+                const RbxInst& b = g.inst[at[a.name()]];
+                if (a.cls != b.cls) return false;
+                const std::string pa = a.parent < 0 ? "" : d.inst[a.parent].name(), pb = b.parent < 0 ? "" : g.inst[b.parent].name();
+                if (pa != pb) return false;
+                for (const auto& kv : a.props) {
+                    const RbxValue* v = b.get(kv.first.c_str());
+                    if (!v || v->type != kv.second.type) return false;
+                    if (kv.second.type == RBX_REF) { if (g.inst[(int)v->n].name() != d.inst[(int)kv.second.n].name()) return false; continue; }
+                    if (v->s != kv.second.s || std::fabs(v->n - kv.second.n) > 1e-5) return false;
+                    if (kv.second.type == RBX_VECTOR3 && length(v->v - kv.second.v) > 1e-5f) return false;
+                    if (kv.second.type == RBX_COLOR3UINT8 && length(v->v - kv.second.v) > 0.01f) return false;
+                    if (kv.second.type == RBX_CFRAME) {
+                        if (length(v->cf.p - kv.second.cf.p) > 1e-4f) return false;
+                        for (int q = 0; q < 9; q++) if (std::fabs(v->cf.r[q] - kv.second.cf.r[q]) > 1e-5f) return false;
+                    }
+                }
+            }
+            return true;
+        };
+        RbxDoc g;
+        std::string e;
+        CHECK(parseRbx(bin.data(), bin.size(), g, &e) && same(g), "u18r: binary round trip %s", e.c_str());
+        // те же куски, сжатые настоящей библиотекой LZ4 (если она есть в системе)
+        if (void* lib = dlopen("liblz4.so.1", RTLD_NOW)) {
+            auto comp = (int (*)(const char*, char*, int, int))dlsym(lib, "LZ4_compress_default");
+            std::vector<uint8_t> z(bin.begin(), bin.begin() + 32);
+            size_t at = 32;
+            auto u32 = [&](size_t p) { uint32_t v; memcpy(&v, &bin[p], 4); return v; };
+            int packed = 0;
+            while (comp && at + 16 <= bin.size()) {
+                const uint32_t raw = u32(at + 8);
+                std::vector<uint8_t> out(raw + raw / 200 + 64);
+                int n = 0;
+                if (memcmp(&bin[at], "END", 3)) n = comp((const char*)&bin[at + 16], (char*)out.data(), (int)raw, (int)out.size());
+                z.insert(z.end(), bin.begin() + at, bin.begin() + at + 4);
+                const uint32_t cl = n > 0 ? (uint32_t)n : 0;
+                for (int k = 0; k < 4; k++) z.push_back((uint8_t)(cl >> (8 * k)));
+                z.insert(z.end(), bin.begin() + at + 8, bin.begin() + at + 16);
+                if (n > 0) { z.insert(z.end(), out.begin(), out.begin() + n); packed++; }
+                else z.insert(z.end(), bin.begin() + at + 16, bin.begin() + at + 16 + raw);
+                at += 16 + raw;
+            }
+            RbxDoc gz;
+            CHECK(packed > 5 && z.size() < bin.size() && parseRbx(z.data(), z.size(), gz, &e) && same(gz), "u18r: lz4 chunks (%d, %zu < %zu) %s", packed, z.size(), bin.size(), e.c_str());
+            // распаковка блоков разного вида против эталонной библиотеки
+            unsigned rnd = 12345;
+            int okN = 0;
+            for (int it = 0; it < 400; it++) {
+                std::vector<uint8_t> src(1 + (rnd = rnd * 1103515245u + 12345u) % 5000);
+                const int alpha = 1 + it % 40;
+                for (auto& c : src) c = (uint8_t)((rnd = rnd * 1103515245u + 12345u) >> 16) % alpha;
+                std::vector<uint8_t> out(src.size() + 300);
+                const int n = comp((const char*)src.data(), (char*)out.data(), (int)src.size(), (int)out.size());
+                std::vector<uint8_t> back(src.size());
+                if (n > 0 && rbxLz4Decompress(out.data(), (size_t)n, back) && back == src) okN++;
+                std::vector<uint8_t> shortOut(src.size() - 1);
+                if (n > 0) rbxLz4Decompress(out.data(), (size_t)n, shortOut);
+                if (n > 2) { std::vector<uint8_t> b2(src.size()); rbxLz4Decompress(out.data(), (size_t)n / 2, b2); }
+            }
+            CHECK(okN == 400, "u18r: lz4 blocks %d/400", okN);
+            printf("u18r lz4 blocks=%d\n", okN);
+            dlclose(lib);
+        }
+        // повреждённые файлы не роняют разбор
+        {
+            unsigned rnd = 7;
+            auto next = [&]() { return rnd = rnd * 1103515245u + 12345u; };
+            int parsed = 0;
+            for (int it = 0; it < 3000; it++) {
+                std::vector<uint8_t> x = bin;
+                const int n = 1 + (next() >> 8) % 6;
+                for (int k = 0; k < n; k++) x[14 + (next() >> 4) % (x.size() - 14)] = (uint8_t)(next() >> 20);
+                if (it % 5 == 0) x.resize(1 + (next() >> 4) % x.size());
+                RbxDoc q;
+                if (parseRbx(x.data(), x.size(), q, &e)) { parsed++; std::string e2; rbxToModel(q, "f", &e2); }
+            }
+            CHECK(parsed >= 0, "u18r: fuzz");
+        }
+        {   // то же с XML и с переносом анимации из испорченных файлов
+            Scene sa;
+            const int ch = sa.addPrimitive("r6");
+            sa.setBoneKey(ch, 4, 5, Vec3(), quatAxisAngle(Vec3(1, 0, 0), 1.f));
+            std::vector<uint8_t> anim;
+            std::string e;
+            exportRbxAnimation(sa, ch, 1, 6, 24, false, anim, nullptr, e);
+            unsigned rnd = 99;
+            auto next = [&]() { return rnd = rnd * 1103515245u + 12345u; };
+            for (int it = 0; it < 1500; it++) {
+                std::vector<uint8_t> x = anim;
+                for (int k = 0; k < 1 + (int)((next() >> 8) % 5); k++) x[14 + (next() >> 4) % (x.size() - 14)] = (uint8_t)(next() >> 20);
+                RbxDoc q;
+                if (!parseRbx(x.data(), x.size(), q, &e)) continue;
+                for (int sq : rbxSequences(q)) { applyRbxAnimation(sa, ch, q, sq, 1, e); break; }
+                if (it % 100 == 0) for (int f = 1; f <= 6; f++) sa.evaluate((float)f);
+            }
+            const std::string base = "<roblox><Item class=\"Part\" referent=\"a\"><Properties><string name=\"Name\">Torso &#x41;&amp;</string><CoordinateFrame name=\"CFrame\"><X>1</X></CoordinateFrame></Properties></Item>"
+                                     "<Item class=\"Part\" referent=\"b\"><Properties><string name=\"Name\"><![CDATA[Head]]></string></Properties></Item><Item class=\"Motor6D\" referent=\"m\"><Properties><Ref name=\"Part0\">a</Ref><Ref name=\"Part1\">b</Ref></Properties></Item></roblox>";
+            for (int it = 0; it < 4000; it++) {
+                std::string x = base;
+                for (int k = 0; k < 1 + (int)((next() >> 8) % 6); k++) x[8 + (next() >> 4) % (x.size() - 8)] = "<>/\"'&;= !-[]?abc019"[(next() >> 16) % 22];
+                if (it % 4 == 0) x.resize(8 + (next() >> 4) % (x.size() - 8));
+                std::vector<uint8_t> exact(x.begin(), x.end());   // без нуля в конце: ASan увидит выход за край
+                RbxDoc q;
+                if (parseRbx(exact.data(), exact.size(), q, &e)) rbxToModel(q, "f", &e);
+            }
+        }
+        // XML
+        const char* xml = "<?xml version=\"1.0\"?><roblox version=\"4\"><Item class=\"Model\" referent=\"R0\"><Properties><string name=\"Name\">Дом &amp; сад</string></Properties>"
+            "<Item class=\"Part\" referent=\"R1\"><Properties><string name=\"Name\"><![CDATA[Стена <1>]]></string><CoordinateFrame name=\"CFrame\"><X>1</X><Y>2</Y><Z>3</Z>"
+            "<R00>0</R00><R01>0</R01><R02>1</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>-1</R20><R21>0</R21><R22>0</R22></CoordinateFrame>"
+            "<Vector3 name=\"size\"><X>4</X><Y>2</Y><Z>1</Z></Vector3><Color3uint8 name=\"Color3uint8\">4294901760</Color3uint8><bool name=\"Anchored\">true</bool></Properties></Item>"
+            "<Item class=\"Weld\" referent=\"R2\"><Properties><Ref name=\"Part0\">R1</Ref><Ref name=\"Part1\">null</Ref></Properties></Item></Item></roblox>";
+        RbxDoc x;
+        CHECK(parseRbx((const uint8_t*)xml, strlen(xml), x, &e) && x.inst.size() == 3, "u18r: xml %s", e.c_str());
+        if (x.inst.size() == 3) {
+            CHECK(x.inst[0].name() == "Дом & сад" && x.inst[1].name() == "Стена <1>" && x.inst[1].parent == 0, "u18r: xml names");
+            const RbxValue* c = x.inst[1].get("Color3uint8");
+            CHECK(c && c->v.x > 0.99f && c->v.y < 0.01f, "u18r: xml color");
+            CHECK(x.inst[2].get("Part0")->n == 1 && x.inst[2].get("Part1")->n == -1, "u18r: xml refs");
+            auto m = rbxToModel(x, "x", &e);
+            CHECK(m && m->meshes.size() == 1, "u18r: xml model");
+            if (m) { const Vec3 sz = m->bmax - m->bmin; CHECK(std::fabs(sz.x - 0.3f) < 1e-3f && std::fabs(sz.y - 0.6f) < 1e-3f && std::fabs(sz.z - 1.2f) < 1e-3f, "u18r: rotated part size %f %f %f", sz.x, sz.y, sz.z); }
+        }
+        CHECK(!parseRbx((const uint8_t*)"hello", 5, x, &e) && !e.empty(), "u18r: not a roblox file");
+
+        // анимация: персонаж -> файл -> другой персонаж, вершины совпадают на всех кадрах
+        Scene a;
+        const int ch = a.addPrimitive("r6");
+        const Quat fwd = quatAxisAngle(Vec3(1, 0, 0), -3.14159265f / 2.f);   // правая рука вперёд
+        a.setBoneKey(ch, 4, 1, Vec3(), Quat());
+        a.setBoneKey(ch, 4, 9, Vec3(), fwd);
+        a.setBoneKey(ch, 3, 9, Vec3(), fwd);
+        a.setBoneKey(ch, 1, 1, Vec3(), Quat());
+        a.setBoneKey(ch, 1, 24, Vec3(0.05f, 0.1f, -0.02f), quatAxisAngle(Vec3(0.3f, 1, 0.2f), 0.9f));
+        a.setBoneKey(ch, 2, 12, Vec3(), quatAxisAngle(Vec3(0, 1, 0), 0.7f));
+        a.setBoneKey(ch, 5, 12, Vec3(0, 0.03f, 0), quatAxisAngle(Vec3(1, 0, 1), 0.5f));
+        a.find(ch)->t = Vec3(1, 0, -2);
+        a.insertKey(ch, 1);
+        a.setLocal(ch, Vec3(1.6f, 0.4f, -1.5f), Vec3(0, 1.1f, 0), Vec3(1, 1, 1));
+        a.insertKey(ch, 24);
+        std::vector<uint8_t> anim;
+        int frames = 0;
+        CHECK(exportRbxAnimation(a, ch, 1, 24, 24, true, anim, &frames, e) && frames == 24, "u18r: anim export %s", e.c_str());
+        RbxDoc ad;
+        CHECK(parseRbx(anim.data(), anim.size(), ad, &e), "u18r: anim parse %s", e.c_str());
+        const std::vector<int> seqs = rbxSequences(ad);
+        CHECK(seqs.size() == 1 && !rbxHasParts(ad), "u18r: one sequence");
+        if (seqs.size() == 1) {
+            // соглашения Roblox: правая рука вперёд - это +90° вокруг Z сустава, левая - -90°
+            const auto kids = ad.children();
+            int checked = 0;
+            for (size_t i = 0; i < ad.inst.size(); i++) {
+                const RbxInst& in = ad.inst[i];
+                if (in.cls != "Pose" || (in.name() != "Right Arm" && in.name() != "Left Arm")) continue;
+                int up = in.parent;
+                while (up >= 0 && ad.inst[up].cls != "Keyframe") up = ad.inst[up].parent;
+                if (std::fabs(ad.inst[up].get("Time")->n - 8.0 / 24.0) > 1e-4) continue;
+                CHECK(ad.inst[in.parent].name() == "Torso" && ad.inst[ad.inst[in.parent].parent].name() == "HumanoidRootPart", "u18r: pose hierarchy");
+                const float* r = in.get("CFrame")->cf.r;
+                const float sgn = in.name() == "Right Arm" ? 1.f : -1.f;
+                CHECK(std::fabs(r[0]) < 1e-4f && std::fabs(r[1] + sgn) < 1e-4f && std::fabs(r[3] - sgn) < 1e-4f && std::fabs(r[8] - 1) < 1e-4f,
+                      "u18r: %s Z%s90 (%f %f %f %f %f)", in.name().c_str(), sgn > 0 ? "+" : "-", r[0], r[1], r[3], r[4], r[8]);
+                CHECK(length(in.get("CFrame")->cf.p) < 1e-4f, "u18r: no offset");
+                checked++;
+            }
+            CHECK(checked == 2, "u18r: arm poses %d", checked);
+            Scene b;
+            const int ch2 = b.addPrimitive("r6");
+            const int got = applyRbxAnimation(b, ch2, ad, seqs[0], 1, e);
+            CHECK(got == 24, "u18r: apply %d %s", got, e.c_str());
+            float worst = 0;
+            a.evaluate(1);
+            const Mat4 obj0 = a.find(ch)->world;
+            for (int f = 1; f <= 24; f++) {
+                a.evaluate((float)f);
+                b.evaluate((float)f);
+                const Object* oa = a.find(ch);
+                const Object* ob = b.find(ch2);
+                const Mat4 M = inverse(obj0) * oa->world;
+                const MeshData& md = a.models[oa->model].model->meshes[0];
+                for (const Vertex& v : md.verts) {
+                    const Vec3 pa = transformPoint(M, skinVertex(v, oa->anim->jointMat[0]));
+                    const Vec3 pb = skinVertex(v, ob->anim->jointMat[0]);
+                    worst = std::max(worst, length(pa - pb));
+                }
+            }
+            CHECK(worst < 2e-3f, "u18r: transferred pose matches (%f)", worst);
+            printf("u18r transfer worst=%g bytes anim=%zu\n", worst, anim.size());
+        }
+        // сцена: персонаж и куб в руке
+        {
+            Scene sc;
+            const int r = sc.addPrimitive("r6");
+            const int cube = sc.addPrimitive("cube");
+            sc.find(cube)->s = Vec3(0.2f, 0.2f, 0.5f);
+            sc.find(cube)->t = Vec3(-0.45f, 0.7f, 0.2f);
+            sc.evaluate(1);
+            CHECK(sc.attach(cube, r, 4, 1), "u18r: attach");
+            std::vector<uint8_t> bytes;
+            int parts = 0;
+            CHECK(exportRbxScene(sc, 1, bytes, &parts, e) && parts == 8, "u18r: scene export %d %s", parts, e.c_str());
+            RbxDoc sd;
+            CHECK(parseRbx(bytes.data(), bytes.size(), sd, &e), "u18r: scene parse %s", e.c_str());
+            int motors = 0, hum = 0;
+            auto cfm = [](const RbxCF& c) { Mat4 m; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) m.at(i, j) = c.r[i * 3 + j]; m.m[12] = c.p.x; m.m[13] = c.p.y; m.m[14] = c.p.z; return m; };
+            float off = 0;
+            std::set<std::string> names;
+            for (const RbxInst& in : sd.inst) {
+                if (in.cls == "Humanoid") hum++;
+                if (in.cls != "Motor6D") continue;
+                motors++;
+                names.insert(in.name());
+                const Mat4 p0 = cfm(sd.inst[(int)in.get("Part0")->n].get("CFrame")->cf), p1 = cfm(sd.inst[(int)in.get("Part1")->n].get("CFrame")->cf);
+                const Mat4 back = p0 * cfm(in.get("C0")->cf) * inverse(cfm(in.get("C1")->cf));
+                for (int k = 0; k < 16; k++) off = std::max(off, std::fabs(back.m[k] - p1.m[k]));
+            }
+            printf("u18r scene parts=%d motors=%d off=%g bytes=%zu\n", parts, motors, off, bytes.size());
+            CHECK(motors == 7 && hum == 1 && names.count("Right Shoulder") && names.count("Neck") && names.count("RootJoint"), "u18r: motors %d", motors);
+            CHECK(off < 1e-3f, "u18r: Motor6D keeps parts in place (%f)", off);
+            for (const RbxInst& in : sd.inst)
+                if (in.name() == "Torso" && in.cls == "Part") CHECK(length(in.get("size")->v - Vec3(2, 2, 1)) < 1e-3f, "u18r: torso size in studs %f %f %f", in.get("size")->v.x, in.get("size")->v.y, in.get("size")->v.z);
+            // обратно: модель с костями, на неё ложится та же анимация
+            auto m = rbxToModel(sd, "back", &e);
+            CHECK(m && m->skins.size() == 1, "u18r: scene back %s", e.c_str());
+            if (m) {
+                Scene c;
+                const int id = c.addModel(std::move(m), "back.rbxm", "back");
+                CHECK(c.boneCount(*c.find(id)) >= 6, "u18r: bones %d", c.boneCount(*c.find(id)));
+                RbxDoc ad2;
+                parseRbx(anim.data(), anim.size(), ad2, &e);
+                CHECK(applyRbxAnimation(c, id, ad2, rbxSequences(ad2)[0], 1, e) == 24, "u18r: apply to imported rig %s", e.c_str());
+            }
+        }
+    }
+
+
+    // --- 4.2: случайные сочетания новых функций с отменой (ловим вылеты и порчу памяти) ---
+    for (unsigned seed = 1; seed <= 6; seed++) {
+        Scene s;
+        std::string e;
+        const int r6 = s.addPrimitive("r6");
+        s.addPrimitive("cube");
+        unsigned rnd = seed * 2654435761u;
+        auto next = [&](int n) { rnd = rnd * 1103515245u + 12345u; return n > 0 ? (int)((rnd >> 8) % (unsigned)n) : 0; };
+        int frame = 1;
+        for (int step = 0; step < 350; step++) {
+            if (s.objects.empty()) s.addPrimitive(next(2) ? "r6" : "cube");
+            const int id = s.objects[(size_t)next((int)s.objects.size())]->id;
+            const int other = s.objects[(size_t)next((int)s.objects.size())]->id;
+            Object* o = s.find(id);
+            const int meshes = s.modelMeshCount(*o), mi = meshes > 0 ? next(meshes) : 0;
+            const int a = next(16);
+            if (a == 0 && s.objects.size() < 12) s.addPrimitive(next(2) ? "cube" : "r6");
+            else if (a == 1 && meshes > 0) { s.pushUndo(); if (MeshXf* x = s.meshXfOf(*o, mi, true)) { x->phys.enabled = next(3) != 0; x->phys.start = 1 + next(30); } s.initMeshBody(id, mi); }
+            else if (a == 2) { for (int k = 0; k < 8; k++) { s.evaluate((float)frame); s.stepLivePhysics((float)frame, next(5) == 0 ? 2.f : 0.016f); frame += next(3); } }
+            else if (a == 3 && meshes > 0) { s.pushUndo(); s.bakeMeshPhysics(id, mi); }
+            else if (a == 4 && meshes > 1 && s.objects.size() < 12) { s.pushUndo(); s.separateMesh(id, mi, next(2) != 0, ""); }
+            else if (a == 5 && id != other) { s.pushUndo(); Object* p = s.find(other); const std::vector<int> bn = s.boneNodes(*p); s.attach(id, other, bn.empty() || next(2) ? -1 : bn[(size_t)next((int)bn.size())], 1 + next(40)); }
+            else if (a == 6) { s.pushUndo(); s.detach(id, 1 + next(40)); }
+            else if (a == 7) { s.pushUndo(); s.remove(id); }
+            else if (a == 8) { if (s.undo()) s.evaluate((float)frame); }
+            else if (a == 9) { if (s.redo()) s.evaluate((float)frame); }
+            else if (a == 10) { s.pushUndo(); s.insertKey(id, 1 + next(40)); if (meshes > 0 && next(2)) { TKey k; s.setMeshPose(id, mi, 1 + next(40), k); } }
+            else if (a == 11) { s.pushUndo(); s.deleteKeysAt(id, 1 + next(40), next(2) ? -1 : next(7), next(3) ? -1 : mi, next(2) != 0); }
+            else if (a == 12) { std::vector<uint8_t> out; int n = 0; if (exportRbxScene(s, 1 + next(40), out, &n, e)) { RbxDoc d; CHECK(parseRbx(out.data(), out.size(), d, &e), "u18s: scene file parses %s", e.c_str()); rbxToModel(d, "x", &e); } }
+            else if (a == 13) { std::vector<uint8_t> out; if (exportRbxAnimation(s, id, 1, 1 + next(20), 24, true, out, nullptr, e)) { RbxDoc d; if (parseRbx(out.data(), out.size(), d, &e) && !rbxSequences(d).empty()) { s.pushUndo(); applyRbxAnimation(s, id, d, rbxSequences(d)[0], 1 + next(20), e); } } }
+            else if (a == 14 && step % 3 == 0) { std::vector<uint8_t> out; GlbOptions go; go.f0 = 1; go.f1 = 6; exportSceneGlb(s, go, out, e); }
+            else { frame = 1 + next(60); s.evaluate((float)frame); }
+        }
+        for (int f = 1; f <= 60; f += 7) s.evaluate((float)f);
+    }
+    printf("u18s stress done\n");
 
     printf(fails ? "SCENE TESTS FAILED: %d\n" : "scene tests OK\n", fails);
     return fails ? 1 : 0;

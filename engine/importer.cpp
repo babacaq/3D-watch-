@@ -1,5 +1,6 @@
 // Единая точка импорта моделей + OBJ (с MTL) + STL.
 #include "importer.h"
+#include "rbxm.h"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +35,7 @@ static std::string baseName(const std::string& n) {
 
 bool isSupportedModelFile(const std::string& fileName) {
     std::string e = extOf(fileName);
-    return e == "glb" || e == "gltf" || e == "obj" || e == "stl";
+    return e == "glb" || e == "gltf" || e == "obj" || e == "stl" || e == "rbxm" || e == "rbxmx";
 }
 
 int addTextureFromMemory(Model& model, const uint8_t* data, size_t size, std::string* err) {
@@ -424,7 +425,12 @@ std::unique_ptr<Model> importModel(const std::string& fileName, const uint8_t* d
     if (ext == "stl") return importStl(name, data, size, err);
     if (ext == "obj") return importObj(name, data, size, reader, err);
     if (ext == "glb") return loadGlb(data, size, name, err, reader);
-    if (err) *err = "unsupported file type: ." + ext + " (supported: glb, gltf, obj, stl)";
+    if (ext == "rbxm" || ext == "rbxmx") {
+        RbxDoc doc;
+        if (!parseRbx(data, size, doc, err)) return nullptr;
+        return rbxToModel(doc, name, err);
+    }
+    if (err) *err = "unsupported file type: ." + ext + " (supported: glb, gltf, obj, stl, rbxm, rbxmx)";
     return nullptr;
 }
 

@@ -154,6 +154,25 @@ struct MeshXf {
     int bakedFrom = 0;      // с какого кадра ключи созданы запеканием физики (0 - нет)
 };
 
+// Тело меша для физики «вживую» (при Play): коробка по габаритам. В проект не сохраняется и в ключи не пишется.
+struct MeshBody {
+    int obj = -1, mesh = -1;
+    bool released = false;           // уже отпущен и падает
+    bool rest = false;               // улёгся
+    bool hasPrev = false;            // есть положение до отпускания (для скорости анимации)
+    float lastFrame = -1e9f;         // последний просчитанный кадр: перемотка назад возвращает меш на место
+    int startFrame = 1;
+    Vec3 pos, vel, rot, spin, half;  // центр, скорость, поворот (Эйлер), вращение, полуразмеры коробки
+    Vec3 scale{1, 1, 1};
+    Vec3 prev;
+    float prevDt = 0.f;
+    std::vector<std::pair<Vec3, Vec3>> obst;   // AABB других объектов (min, max)
+};
+Vec3 skinVertex(const Vertex& v, const std::vector<Mat4>& jointMat);   // вершина в позе скелета
+constexpr int kMeshBakeMaxFrames = 250;                  // «Запечь в ключи»: не длиннее
+constexpr float kMeshMinHalf = 0.025f;                   // коробка не тоньше 0.05
+void meshBodyStep(MeshBody& b, const MeshPhys& p, float h);   // один шаг: тяжесть, пол Y=0, AABB препятствий
+
 struct PhysProps {
     bool enabled = false;
     int kind = 0;        // 0 падает и сталкивается, 1 неподвижное препятствие (пол, стена)
@@ -387,6 +406,7 @@ struct FxClip {
     int start = 1, end = 24;         // кадры (включительно)
     float strength = 1.f;            // 0..1
     int fadeIn = 4, fadeOut = 4;     // кадры плавного нарастания и затухания
+    std::string name;                // своё имя блока (пусто - по виду эффекта)
 };
 // Сила клипа на кадре f (0, если клип не активен): ступенька с линейными краями Fade In / Fade Out, умноженная на strength.
 inline float fxClipEnv(const FxClip& c, float f) {
@@ -615,6 +635,10 @@ public:
     bool insertKey(int id, int frame);
     bool deleteKey(int id, int frame);
     bool hasKeyAt(const Object& o, int frame) const;
+    // любые ключи на кадре в области выбора: bone >= 0 - только кость, mesh >= 0 - только меш, иначе всё у объекта
+    bool hasAnyKeyAt(const Object& o, int frame, int bone, int mesh) const;
+    bool hasAttachKeyAt(const Object& o, int frame) const;       // на кадре ключ самого прицепления
+    bool deleteKeysAt(int id, int frame, int bone, int mesh, bool includeAttach);
     void setLocal(int id, Vec3 t, Vec3 r, Vec3 s);  // правка с авто-ключом; для прицеплённых - смещение относительно родителя
     void localTRS(const Object& o, Vec3& t, Vec3& r, Vec3& s) const;  // то, что показывается в панели
     // snap: в точку кости, поворот и размер прежние. activeFrom < frame: прицеп действует уже с этого кадра (с тем же смещением),
@@ -728,6 +752,13 @@ public:
     void updateMeshMatrices(Object& o, float f);
     int bakeMeshPhysics(int objId, int mi);                  // запекает падение меша в ключи; возвращает число ключей (0 - нечего запекать)
     void clearMeshBake(int objId, int mi);                   // убирает запечённые ключи, возвращая меш на анимацию
+    // ---- физика меша «вживую» ----
+    void initMeshBody(int objId, int mi);                    // коробка по габаритам меша и нулевая скорость (мгновенно)
+    void resetMeshBody(int objId, int mi);                   // меш снова на анимации
+    void resetLivePhysics();
+    void stepLivePhysics(float frame, float dt);             // один шаг за кадр отрисовки; dt = 0 - только сброс при перемотке назад
+    const MeshBody* meshBodyOf(int objId, int mi) const;
+    std::vector<std::pair<Vec3, Vec3>> meshObstacles(int objId, const Vec3& pos, const Vec3& half) const;
     int modelMeshCount(const Object& o) const;
 
     // Поставить эффект в точку поверхности: ось Z - по нормали (наружу), эффект цепляется к ближайшей кости и следует за телом.
@@ -815,6 +846,7 @@ private:
     Particles fx_;
     std::map<std::string, std::unique_ptr<VideoPack>> packs_;
     int simFrame_ = -1000000;
+    std::vector<MeshBody> live_;   // физика мешей «вживую» (не сохраняется)
     std::vector<std::string> undo_, redo_;
 };
 

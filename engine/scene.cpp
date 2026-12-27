@@ -113,6 +113,7 @@ std::string Scene::uniqueName(const std::string& base) const {
 Scene::Scene() { initDefault(); }
 
 void Scene::clear() {
+    live_.clear();
     objects.clear();
     models.clear();
     selected = -1;
@@ -826,6 +827,54 @@ void Scene::insertKeyRaw(Object& o, int frame, Vec3 t, Vec3 r, Vec3 s) {
 bool Scene::hasKeyAt(const Object& o, int frame) const {
     for (auto& k : o.keys) if (k.frame == frame) return true;
     return false;
+}
+
+static bool firstAttach(const Object& o, const ParentKey& k) {
+    if (k.parent < 0) return false;
+    for (const auto& q : o.parents) if (&q != &k && q.frame < k.frame && q.parent == k.parent && q.node == k.node) return false;
+    return true;
+}
+
+bool Scene::hasAttachKeyAt(const Object& o, int frame) const {
+    for (const auto& k : o.parents) if (k.frame == frame && firstAttach(o, k)) return true;
+    return false;
+}
+
+bool Scene::hasAnyKeyAt(const Object& o, int frame, int bone, int mesh) const {
+    auto at = [frame](const auto& v) { for (const auto& k : v) if (k.frame == frame) return true; return false; };
+    if (mesh >= 0) { for (const auto& x : o.meshXf) if (x.mesh == mesh) return at(x.keys); return false; }
+    if (bone >= 0) { for (const auto& t : o.boneTracks) if (t.node == bone && at(t.keys)) return true; return false; }
+    if (at(o.keys) || at(o.parents)) return true;
+    for (const auto& t : o.boneTracks) if (at(t.keys)) return true;
+    for (const auto& x : o.meshXf) if (at(x.keys)) return true;
+    return false;
+}
+
+bool Scene::deleteKeysAt(int id, int frame, int bone, int mesh, bool includeAttach) {
+    Object* o = find(id);
+    if (!o) return false;
+    if (mesh >= 0) { const bool ok = deleteMeshKey(id, mesh, frame); if (ok) evaluate(frame_); return ok; }
+    if (bone >= 0) return deleteBoneKey(id, bone, frame);
+    bool changed = false;
+    const size_t nk = o->keys.size();
+    o->keys.erase(std::remove_if(o->keys.begin(), o->keys.end(), [frame](const TKey& k) { return k.frame == frame; }), o->keys.end());
+    changed |= nk != o->keys.size();
+    for (auto& t : o->boneTracks) {
+        const size_t n = t.keys.size();
+        t.keys.erase(std::remove_if(t.keys.begin(), t.keys.end(), [frame](const BoneKey& k) { return k.frame == frame; }), t.keys.end());
+        changed |= n != t.keys.size();
+    }
+    o->boneTracks.erase(std::remove_if(o->boneTracks.begin(), o->boneTracks.end(), [](const BoneTrack& t) { return t.keys.empty(); }), o->boneTracks.end());
+    std::vector<int> meshes;
+    for (const auto& x : o->meshXf) meshes.push_back(x.mesh);
+    for (int mi : meshes) changed |= deleteMeshKey(id, mi, frame);
+    std::vector<ParentKey> keep;
+    for (const auto& k : o->parents)
+        if (k.frame != frame || (!includeAttach && firstAttach(*o, k))) keep.push_back(k);
+    changed |= keep.size() != o->parents.size();
+    o->parents.swap(keep);
+    if (changed) evaluate(frame_);
+    return changed;
 }
 
 const ParentKey* Scene::activeParent(const Object& o, float f) const {
@@ -1750,7 +1799,7 @@ std::string Scene::toJson() const {
             const FxClip& c = r.fxClips[q];
             if (q) o.raw(",");
             o.raw("["); o.num(c.id); o.raw(","); o.num(c.kind); o.raw(","); o.num(c.start); o.raw(","); o.num(c.end); o.raw(",");
-            o.num(c.strength); o.raw(","); o.num(c.fadeIn); o.raw(","); o.num(c.fadeOut); o.raw("]");
+            o.num(c.strength); o.raw(","); o.num(c.fadeIn); o.raw(","); o.num(c.fadeOut); o.raw(","); o.str(c.name); o.raw("]");
         }
         o.raw("],");
     }
@@ -2214,6 +2263,7 @@ bool Scene::applyScene(const Json& j, std::string* err) {
         FxClip c; c.id = (int)cj[(size_t)0].number(0); c.kind = (int)cj[(size_t)1].number(0);
         c.start = (int)cj[(size_t)2].number(1); c.end = (int)cj[(size_t)3].number(24);
         c.strength = (float)cj[(size_t)4].number(1); c.fadeIn = (int)cj[(size_t)5].number(0); c.fadeOut = (int)cj[(size_t)6].number(0);
+        c.name = cj[(size_t)7].string();
         if (c.id <= 0) c.id = render.fxClipNext;
         c.kind = std::max(0, std::min(c.kind, (int)FXC_COUNT - 1));
         render.fxClipNext = std::max(render.fxClipNext, c.id + 1);

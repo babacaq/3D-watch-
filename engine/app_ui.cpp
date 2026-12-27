@@ -287,14 +287,15 @@ void App::drawTopBar() {
 void App::exportMenu() {
     int n = scene.proj.frameEnd - scene.proj.frameStart + 1;
     pickList("Экспорт из камеры",
-             {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Настройки рендера…"},
+             {"Кадр PNG (текущий)", "Видео MP4 (" + std::to_string(n) + " кадров)", "Анимация скелета GLB (для Godot)…", "Roblox (.rbxm)…", "Настройки рендера…"},
              [this](int i) {
                  if (i == 0) startStillExport();
                  else if (i == 1) videoRangeDialog();
                  else if (i == 2) skeletalExportMenu();
+                 else if (i == 3) robloxExportMenu();
                  else tab_ = Tab::Render;
              },
-             {Icon::Image, Icon::Film, Icon::Rig, Icon::Gear});
+             {Icon::Image, Icon::Film, Icon::Rig, Icon::Model, Icon::Gear});
 }
 
 bool App::boneScreenPos(const Object& o, int node, float& sx, float& sy) const {
@@ -611,6 +612,8 @@ bool peekKey(Object& o, int kind, int node, int frame, KeyData& out) {
     out.kind = kind; out.node = node; out.frame = frame;
     if (kind == 0) {
         for (auto& k : o.keys) if (k.frame == frame) { out.tk = k; return true; }
+    } else if (kind == 1) {
+        for (auto& x : o.meshXf) if (x.mesh == node) for (auto& k : x.keys) if (k.frame == frame) { out.tk = k; return true; }
     } else if (kind == 2) {
         if (BoneTrack* tr = trackOf(o, node, false))
             for (auto& k : tr->keys) if (k.frame == frame) { out.bk = k; return true; }
@@ -622,6 +625,8 @@ bool takeKey(Object& o, int kind, int node, int frame, KeyData& out) {
     if (!peekKey(o, kind, node, frame, out)) return false;
     if (kind == 0) {
         o.keys.erase(std::remove_if(o.keys.begin(), o.keys.end(), [&](const TKey& k) { return k.frame == frame; }), o.keys.end());
+    } else if (kind == 1) {
+        for (auto& x : o.meshXf) if (x.mesh == node) x.keys.erase(std::remove_if(x.keys.begin(), x.keys.end(), [&](const TKey& k) { return k.frame == frame; }), x.keys.end());
     } else {
         BoneTrack* tr = trackOf(o, node, false);
         tr->keys.erase(std::remove_if(tr->keys.begin(), tr->keys.end(), [&](const BoneKey& k) { return k.frame == frame; }), tr->keys.end());
@@ -636,6 +641,15 @@ void putKey(Object& o, const KeyData& kd, int frame) {
         k.frame = frame;
         o.keys.push_back(k);
         std::sort(o.keys.begin(), o.keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
+    } else if (kd.kind == 1) {
+        for (auto& x : o.meshXf)
+            if (x.mesh == kd.node) {
+                x.keys.erase(std::remove_if(x.keys.begin(), x.keys.end(), [&](const TKey& k) { return k.frame == frame; }), x.keys.end());
+                TKey k = kd.tk;
+                k.frame = frame;
+                x.keys.push_back(k);
+                std::sort(x.keys.begin(), x.keys.end(), [](const TKey& a, const TKey& b) { return a.frame < b.frame; });
+            }
     } else {
         BoneTrack* tr = trackOf(o, kd.node, true);
         tr->keys.erase(std::remove_if(tr->keys.begin(), tr->keys.end(), [&](const BoneKey& k) { return k.frame == frame; }), tr->keys.end());
@@ -855,15 +869,14 @@ void App::drawTimeline() {
     if (ui.button(autoR, "Авто", scene.autoKey ? 1 : 0, 12)) scene.autoKey = !scene.autoKey;
     Rect delR(autoR.x - bs - 2 * S, y, bs, bs), addR(delR.x - bs - 2 * S, y, bs, bs);
     Rect nkR(addR.x - bs - 6 * S, y, bs, bs), pkR(nkR.x - bs - 2 * S, y, bs, bs);
-    if (ui.iconBtn(addR, Icon::KeyAdd, false, nullptr, true) && sel) {
-        beginEdit();
-        if (boneMode) { boneKeyNow(); toast("Ключ позы: " + boneName(selBone_)); }
-        else if (isModel && selMesh_ >= 0) meshKeyNow();
-        else if (scene.insertKey(sel->id, cf)) toast(isModel ? "Ключ положения всего тела (чтобы ключить кость, выберите её точкой)" : "Ключ положения");
-        else toast("Ключ не создан");
-        editStarted_ = false;
+    keyButton(addR, true, nullptr);
+    const bool diamondSel = sel && !tlSel_.empty() && tlSelObj_ == sel->id;
+    const bool delTap = ui.iconBtn(delR, Icon::Trash, false, nullptr, true);
+    if (diamondSel) {   // выбран ромб: красная «Удалить ключ»
+        ui.g.rect(delR, theme::danger, 8 * ui.S);
+        ui.g.icon(Icon::Trash, delR.inset(std::min(delR.w, delR.h) * 0.2f), Col(1, 1, 1, 1));
     }
-    if (ui.iconBtn(delR, Icon::Trash, false, nullptr, true) && sel) {
+    if (delTap && sel) {
         if (!tlSel_.empty()) tlDeleteSel();
         else {
             beginEdit();
@@ -1755,7 +1768,7 @@ void App::panelScene(const Rect& r) {
         if (!open) continue;
         // ---- вложенные меши ----
         const float ind2 = ind + 24 * S;
-        if (visMeshes > 1) {
+        if (visMeshes > 1 || (visMeshes == 1 && !bones.empty())) {
             std::vector<char> seen((size_t)visMeshes, 0);
             for (size_t ni = 0; ni < mdl->nodes.size(); ni++)
                 for (int mi : mdl->nodes[ni].meshes) {
@@ -1937,6 +1950,25 @@ void App::panelObject(const Rect& r) {
             if (ui.record) { ui.rects["mesh:separate"] = b0; ui.rects["mesh:copy"] = b1; }
             if (ui.button(b0, "Отсоединить меш", 1, 13)) { if (separateMeshNow(false) >= 0) toast("Меш стал отдельным объектом: его можно двигать, анимировать, цеплять к кости и включать физику"); }
             if (ui.button(b1, "Копия меша", 0, 13)) { if (separateMeshNow(true) >= 0) toast("Скопирован только этот меш: новый объект на том же месте"); }
+            Rect pc = row(42);
+            Rect b2 = cell(pc, 0, 2), b3 = cell(pc, 1, 2);
+            if (ui.record) { ui.rects["mesh:attach"] = b2; ui.rects["mesh:physics"] = b3; }
+            if (ui.button(b2, "Прицепить к…", 1, 13)) {   // меш сначала становится самостоятельным объектом на том же месте
+                const int nid = separateMeshNow(false);
+                if (nid >= 0) { scene.selected = nid; attachFlow(nid); return; }
+            }
+            if (ui.button(b3, "Физика меша", 0, 13)) { goTo(Tab::Physics); return; }
+            if (scene.activeParent(*o, (float)curFrame())) {
+                Rect pd = row(42);
+                if (ui.record) ui.rects["mesh:detach"] = pd;
+                if (ui.button(pd, "Отцепить объект", 2, 13)) {
+                    const int oid = o->id, f = curFrame();
+                    scene.pushUndo();
+                    autoSaveDirty_ = true;
+                    if (scene.detach(oid, f)) toast("Отцеплено: предмет останется на месте и продолжит двигаться сам");
+                    scene.resetEffects(); scene.simulateTo(f);
+                }
+            }
             Rect ph = row(44);
             ui.label(ph, "Меш запекается в текущей позе без костей, начало координат — в центре его габаритов.", 11, theme::textDim, 0);
         }
@@ -2166,7 +2198,7 @@ void App::panelObject(const Rect& r) {
                     scene.resetEffects(); scene.simulateTo(cf);
                 }
             }
-            if (ui.button(cell(b, 1, 2), "Сменить прицеп…", 0, 13)) attachFlow(id);
+            if (ui.button(cell(b, 1, 2), "Сменить цель…", 0, 13)) attachFlow(id);
             Rect b2 = row(38);
             if (ui.button(b2, "Поставить в точку кости (сброс смещения)", 0, 12.5f) && p) {
                 scene.pushUndo();
@@ -2508,6 +2540,11 @@ void App::panelRender(const Rect& r) {
         if (ui.button(gb, "Анимация скелета GLB (Godot 4)", 0, 14)) skeletalExportMenu();
         Rect gh = row(62);
         ui.label(gh, "Запекает движение костей по кадрам: клип, ключи, рэгдолл. Предметы в руках уходят в файл (брошенные - в мировых координатах), можно экспортировать сразу всех персонажей сцены. Файл появится в «Загрузки/PrismLab». Ткань в GLB не попадает.", 11, theme::textDim, 0);
+        Rect rb = row(44);
+        if (ui.record) ui.rects["export:roblox"] = rb;
+        if (ui.button(rb, "Roblox: экспорт .rbxm", 0, 14)) robloxExportMenu();
+        Rect rh = row(62);
+        ui.label(rh, "Анимация персонажа (KeyframeSequence) или модель/сцена из блоков Part по габаритам мешей. Саму форму 3D-меша в .rbxm вложить нельзя: Roblox берёт её только со своих серверов.", 11, theme::textDim, 0);
     }
     {
         sectionLabel("Формат кадра и видео");
