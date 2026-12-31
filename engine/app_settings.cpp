@@ -35,6 +35,7 @@ void App::loadSettings() {
         else if (k == "boneStyle") s.boneStyle = (int)d;
         else if (k == "timeline") s.timelineStyle = d != 0 ? 1 : 0;
         else if (k == "shadowCascades") s.shadowCascades = (int)d;
+        else if (k == "bgRender") s.bgRender = d != 0;
         else if (k == "lang") s.lang = d >= 1 ? 1 : 0;
         else if (k == "font") s.font = v;
     }
@@ -57,7 +58,7 @@ void App::saveSettings() const {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "theme=" << settings.theme << "\nuiScale=" << settings.uiScale << "\norbitSens=" << settings.orbitSens << "\ninertia=" << (settings.inertia ? 1 : 0)
-      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nboneStyle=" << settings.boneStyle << "\ntimeline=" << settings.timelineStyle << "\nshadowCascades=" << settings.shadowCascades << "\nlang=" << settings.lang << "\nfont=" << settings.font << "\n";
+      << "\ninvertY=" << (settings.invertY ? 1 : 0) << "\ndoubleTapFocus=" << (settings.doubleTapFocus ? 1 : 0) << "\nwallpaper=" << settings.wallpaper << "\nboneLines2=" << (settings.boneLines ? 1 : 0) << "\nboneStyle=" << settings.boneStyle << "\ntimeline=" << settings.timelineStyle << "\nshadowCascades=" << settings.shadowCascades << "\nlang=" << settings.lang << "\nfont=" << settings.font << "\nbgRender=" << (settings.bgRender ? 1 : 0) << "\n";
 }
 
 // Полноэкранные настройки поверх главного экрана или редактора.

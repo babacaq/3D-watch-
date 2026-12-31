@@ -37,6 +37,7 @@ final class VideoExporter {
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private byte[] row = new byte[0];
     private String audioWav;  // звук сцены (WAV), который нужно вклеить в готовое видео
+    private Uri savedUri;     // куда сохранено последнее готовое видео (для уведомления «открыть»)
 
     VideoExporter(Context ctx, ExportDir dir) {
         this.ctx = ctx;
@@ -45,9 +46,12 @@ final class VideoExporter {
 
     void attachAudio(String wavPath) { audioWav = (wavPath == null || wavPath.isEmpty()) ? null : wavPath; }
 
+    Uri savedUri() { return savedUri; }
+
     boolean begin(int w, int h, int fps, int mbps, String name) {
         cleanup();
         audioWav = null;
+        savedUri = null;
         try {
             this.width = w & ~1;
             this.height = h & ~1;
@@ -221,7 +225,10 @@ final class VideoExporter {
 
     private boolean saveToGallery() {
         try (InputStream in = new FileInputStream(temp)) {
-            if (dir.copy(name, "video/mp4", in)) return true;
+            if (dir.copy(name, "video/mp4", in)) {
+                savedUri = dir.lastDocument();
+                return true;
+            }
         } catch (Throwable ignored) { }
         try {
             ContentResolver cr = ctx.getContentResolver();
@@ -241,6 +248,7 @@ final class VideoExporter {
             ContentValues done = new ContentValues();
             done.put(MediaStore.Video.Media.IS_PENDING, 0);
             cr.update(uri, done, null, null);
+            savedUri = uri;
             return true;
         } catch (Throwable e) {
             android.util.Log.e("PrismLab", "save video failed", e);

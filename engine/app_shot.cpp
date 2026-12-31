@@ -264,7 +264,7 @@ void App::editRangeField(bool first) {
 void App::drawRangeDialog(bool dimTap) {
     Gfx& g = ui.g;
     float S = ui.S;
-    const float cw = std::min(W_ - 32 * S, 380 * S), ch = 290 * S;
+    const float cw = std::min(W_ - 32 * S, 380 * S), ch = (plat.bgStart ? 338 : 290) * S;
     Rect card((W_ - cw) * 0.5f, std::max(8.f * S, (H_ - ch) * 0.5f), cw, ch);
     g.rect(card, theme::panel, 16 * S);
     g.stroke(card, theme::line, 16 * S, 1.5f * S);
@@ -294,12 +294,17 @@ void App::drawRangeDialog(bool dimTap) {
     const int n = rangeLast_ - rangeFirst_ + 1;
     ui.label(Rect(x, y, w, 22 * S), "Кадров: " + std::to_string(n) + ", это " + secText((double)n / fps) + " с", 12, theme::textDim, 0);
     Rect br(x, card.b() - 58 * S, w, 46 * S);
+    if (plat.bgStart) {
+        Rect tg(x, br.y - 48 * S, w, 40 * S);
+        if (ui.record) ui.rects["range:bg"] = tg;
+        if (ui.toggle(tg, "Рендерить в фоне (при сворачивании)", settings.bgRender)) saveSettings();
+    }
     Rect no = cell(br, 0, 2, 8), yes = cell(br, 1, 2, 8);
     if (ui.record) { ui.rects["range:cancel"] = no; ui.rects["range:render"] = yes; }
     if (ui.button(no, "Отмена", 0, 15)) { modal_ = Modal(); return; }
     if (ui.button(yes, "Рендер", 1, 15)) {
         modal_ = Modal();
-        startVideoRange(rangeFirst_, rangeLast_, "");
+        exportVideo(rangeFirst_, rangeLast_);
         return;
     }
     if (dimTap) modal_ = Modal();

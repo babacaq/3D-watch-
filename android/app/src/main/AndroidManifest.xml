@@ -3,6 +3,13 @@
 
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
+    <!-- фоновый рендер MP4 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:label="PrismLab"
         android:icon="@mipmap/ic_launcher"
@@ -42,5 +49,13 @@
                 <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.stl" />
             </intent-filter>
         </activity>
+
+        <!-- отдельный процесс: рендер не зависит от окна приложения и переживает его закрытие -->
+        <service
+            android:name=".RenderForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":render"
+            android:foregroundServiceType="mediaProcessing|dataSync" />
     </application>
 </manifest>

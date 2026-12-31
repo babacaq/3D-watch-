@@ -11,7 +11,7 @@ file(GLOB ENGINE_SRC ${ROOT}/engine/*.cpp)
 add_library(app_glue STATIC ${GLUE}/android_native_app_glue.c)
 target_include_directories(app_glue PUBLIC ${GLUE})
 
-add_library(prismlab SHARED ${ENGINE_SRC} ${ROOT}/platform/android_main.cpp)
+add_library(prismlab SHARED ${ENGINE_SRC} ${ROOT}/platform/android_main.cpp ${ROOT}/platform/android_render.cpp)
 target_include_directories(prismlab PRIVATE ${ROOT}/engine)
 target_compile_options(prismlab PRIVATE -Wall)
 # ANativeActivity_onCreate должен остаться в библиотеке

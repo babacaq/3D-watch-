@@ -21,6 +21,7 @@ final class ExportDir {
     private final Context ctx;
     private volatile Uri tree;
     private volatile String label = "";
+    private volatile Uri lastDocument;  // последний созданный в выбранной папке файл
 
     ExportDir(Context ctx) {
         this.ctx = ctx;
@@ -36,6 +37,8 @@ final class ExportDir {
     String label() { return label; }
 
     boolean has() { return tree != null; }
+
+    Uri lastDocument() { return lastDocument; }
 
     private void set(Uri t) {
         tree = t;
@@ -91,6 +94,7 @@ final class ExportDir {
         Uri parent = DocumentsContract.buildDocumentUriUsingTree(t, DocumentsContract.getTreeDocumentId(t));
         Uri doc = DocumentsContract.createDocument(cr, parent, mime, name);
         if (doc == null) return null;
+        lastDocument = doc;
         return cr.openOutputStream(doc);
     }
 

@@ -1,14 +1,17 @@
 package dev.mobile3d.engine;
 
+import android.Manifest;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.WindowManager;
@@ -32,6 +35,8 @@ public class MainActivity extends NativeActivity {
     private static final int REQ_PICK = 1001;
     private static final int REQ_DIR = 1002;
     private static final int REQ_VIDEO = 1003;
+    private static final int REQ_NOTIFY = 1004;
+    private long bgStartedAt = 0, bgCheckedAt = 0;
     private int videoPurpose = 0;
     private volatile boolean videoBusy = false;
     private final List<String> videoResults = new ArrayList<>();
@@ -147,6 +152,64 @@ public class MainActivity extends NativeActivity {
     public boolean videoEnd() { return video.end(); }
     public void videoAudio(String wavPath) { video.attachAudio(wavPath); }
     public void videoCancel() { video.cancel(); }
+
+    /** Из C++: запустить фоновый рендер (RenderForegroundService) по файлу задания. */
+    public boolean bgStart(String dataDir, String jobPath, int total, boolean english) {
+        try {
+            RenderForegroundService.writeStatus(this, "run\t0\t" + total);
+            bgStartedAt = SystemClock.elapsedRealtime();
+            Intent i = new Intent(this, RenderForegroundService.class).setAction(RenderForegroundService.ACTION_START)
+                    .putExtra(RenderForegroundService.EXTRA_DATA, dataDir)
+                    .putExtra(RenderForegroundService.EXTRA_JOB, jobPath)
+                    .putExtra(RenderForegroundService.EXTRA_TOTAL, total)
+                    .putExtra(RenderForegroundService.EXTRA_ENGLISH, english);
+            startForegroundService(i);
+        } catch (Throwable e) {
+            android.util.Log.e("PrismLab", "cannot start the render service", e);
+            RenderForegroundService.clearStatus(this);
+            return false;
+        }
+        // Android 13+: без этого разрешения уведомление с прогрессом не видно (сам рендер всё равно идёт)
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            runOnUiThread(() -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY));
+        }
+        return true;
+    }
+
+    /** Из C++: ход фонового рендера "run\tготово\tвсего", итог "ok\tтекст" / "fail\tтекст" (отдаётся один раз) или "". */
+    public String bgStatus() {
+        String s = RenderForegroundService.readStatus(this);
+        if (s == null) return "";
+        if (s.startsWith("run")) {
+            long now = SystemClock.elapsedRealtime();
+            // процесс рендера мог убить телефон: проверяем, что он жив (на запуск даём 15 секунд)
+            if (now - bgStartedAt < 15000 || now - bgCheckedAt < 2000) return s;
+            bgCheckedAt = now;
+            if (RenderForegroundService.processAlive(this)) return s;
+            String again = RenderForegroundService.readStatus(this);  // вдруг он только что дописал итог
+            s = (again != null && !again.startsWith("run")) ? again : "fail\tФоновый рендер прерван системой";
+        }
+        RenderForegroundService.clearStatus(this);
+        return s;
+    }
+
+    /** Из C++: отменить фоновый рендер. */
+    public void bgCancel() {
+        try {
+            startService(new Intent(this, RenderForegroundService.class).setAction(RenderForegroundService.ACTION_CANCEL));
+        } catch (Throwable e) {
+            android.util.Log.e("PrismLab", "cannot cancel the render", e);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(req, permissions, results);
+        if (req == REQ_NOTIFY && results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Уведомления запрещены: рендер идёт, но прогресса в шторке не будет", Toast.LENGTH_LONG).show();
+        }
+    }
 
     /** Из C++: версия приложения (versionName из сборки). */
     public String appVersion() {

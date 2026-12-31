@@ -1464,6 +1464,117 @@ int main(int argc, char** argv) {
         printf("fuzz done\n");
         return 0;
     }
+    auto u19 = [&]() {   // 4.3: фоновый рендер - кадры процесса без окна должны совпадать с обычными
+        app.newProject(); run(3);
+        std::string e19;
+        app.importModelPath(assets + "/test_skinned.glb", &e19); run(3);
+        Scene& s9 = app.scene;
+        const int man = s9.selected;
+        app.importModelPath(assets + "/test_two_blocks.gltf", &e19); run(3);
+        const int two = s9.selected;
+        CHECK(man > 0 && two > 0 && man != two, "u19: models (%s)", e19.c_str());
+        s9.find(two)->t = Vec3(1.2f, 1.6f, 0);
+        const int fire = s9.addEffect(FxKind::Fire), blood = s9.addEffect(FxKind::Blood), muz = s9.addEffect(FxKind::Muzzle);
+        s9.find(fire)->t = Vec3(-1.1f, 0, 0); s9.find(blood)->t = Vec3(0, 1.2f, 0.3f); s9.find(muz)->t = Vec3(0.6f, 1.f, 0.4f);
+        s9.find(blood)->fxStart = 2; s9.find(muz)->fxStart = 5;
+        const int cube = s9.addPrimitive("cube");
+        s9.find(cube)->t = Vec3(-0.6f, 0.4f, 0.6f); s9.insertKey(cube, 1);
+        s9.find(cube)->t = Vec3(0.9f, 1.1f, 0.2f); s9.insertKey(cube, 12);
+        s9.proj.frameStart = 1; s9.proj.frameEnd = 12;
+        s9.render.exportW = 160; s9.render.exportH = 96; s9.render.videoSamples = 2;
+        s9.render.mbExport = true; s9.render.dofExport = true; s9.render.dofAuto = true; s9.render.dofTarget = man;
+        s9.render.dfog = true;
+        s9.addFxClip(0, 1, 12);
+        app.setFrame(1); run(3);
+        app.saveProjectAs("u19", true);
+        // эталон: обычный экспорт на экране
+        std::vector<std::vector<uint8_t>> ref, bg;
+        std::vector<std::string> names;
+        int ends = 0;
+        app.plat.videoBegin = [&](int, int, int, int, const std::string& n) { names.push_back(n); return true; };
+        app.plat.videoFrame = [&](const uint8_t* p, int w, int h, int) { ref.emplace_back(p, p + (size_t)w * h * 4); return true; };
+        app.plat.videoEnd = [&]() { ends++; return true; };
+        app.settings.bgRender = false;
+        app.startVideoExport();
+        CHECK(app.exporting(), "u19: foreground export starts");
+        for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+        CHECK(ref.size() == 12 && ends == 1, "u19: 12 reference frames: %zu", ref.size());
+        // запуск в фоне из редактора
+        std::string job, status;
+        int totalSent = 0, cancels = 0;
+        app.plat.bgStart = [&](const std::string& j, int total, bool) { job = j; totalSent = total; status = "run\t0\t" + std::to_string(total); return true; };
+        app.plat.bgStatus = [&]() { std::string r = status; if (r.rfind("run", 0) != 0) status.clear(); return r; };
+        app.plat.bgCancel = [&]() { cancels++; };
+        app.settings.bgRender = true;
+        const size_t beginsBefore = names.size();
+        app.startVideoExport(); run(3);
+        CHECK(totalSent == 12 && !job.empty(), "u19: job sent (%d)", totalSent);
+        CHECK(app.backgroundActive() && app.exporting() && names.size() == beginsBefore, "u19: editor is blocked and does not encode itself");
+        CHECK(app.onBack(), "u19: back handled"); run(2);
+        app.ui.rects.clear(); run(30);
+        CHECK(app.ui.rects.count("bg:cancel") == 1, "u19: progress window stays after back");
+        status = "run\t6\t12"; run(30); shot("19a_bg_progress");
+        // фоновый процесс: отдельный App без окна
+        {
+            App worker;
+            worker.plat.dataDir = app.plat.dataDir;
+            std::string outName;
+            worker.plat.videoBegin = [&](int, int, int, int, const std::string& n) { outName = n; return true; };
+            worker.plat.videoFrame = [&](const uint8_t* p, int w, int h, int) { bg.emplace_back(p, p + (size_t)w * h * 4); return true; };
+            worker.plat.videoEnd = [&]() { return true; };
+            worker.setTargetFbo(fbo);
+            CHECK(worker.initGL(540, 960, 2.f), "u19: worker initGL");
+            std::string werr;
+            CHECK(worker.headlessOpen(job, &werr), "u19: worker opens job: %s", werr.c_str());
+            int done = 0, total = 0;
+            for (int i = 0; i < 4000 && worker.headlessStep(); i++) worker.headlessProgress(done, total);
+            CHECK(worker.lastExportOk(), "u19: worker result ok: %s", worker.lastExportInfo.c_str());
+            CHECK(outName.rfind("PrismLab_", 0) == 0, "u19: output name %s", outName.c_str());
+            worker.shutdown();
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        CHECK(bg.size() == ref.size(), "u19: same frame count %zu vs %zu", bg.size(), ref.size());
+        for (size_t i = 0; i < bg.size() && i < ref.size(); i++) {
+            long diff = 0; int worst = 0;
+            for (size_t k = 0; k < ref[i].size() && k < bg[i].size(); k++) { int d = std::abs((int)ref[i][k] - (int)bg[i][k]); if (d) diff++; worst = std::max(worst, d); }
+            CHECK(bg[i].size() == ref[i].size() && worst <= 2, "u19: frame %zu differs: %ld bytes, worst %d", i + 1, diff, worst);
+            printf("u19 frame %zu: differing bytes %ld, worst %d\n", i + 1, diff, worst);
+        }
+        { long moved = 0; if (ref.size() == 12) for (size_t k = 0; k < ref[0].size(); k++) moved += ref[0][k] != ref[11][k];
+          CHECK(moved > 500, "u19: the animation really changes the picture: %ld", moved); }
+        status = "ok\tВидео сохранено в галерею (Movies/PrismLab)"; run(40);
+        CHECK(!app.backgroundActive() && !app.exporting(), "u19: finished state reaches the editor");
+        shot("19b_bg_done");
+        app.onBack(); run(2);
+        // отмена из приложения
+        app.startVideoExport(); run(30);
+        app.ui.rects.clear(); run(3);
+        { Rect cb = app.ui.rects["bg:cancel"]; tap(cb.cx(), cb.cy()); }
+        CHECK(cancels == 1, "u19: cancel reaches the platform: %d", cancels);
+        status = "fail\tЭкспорт отменён"; run(40);
+        CHECK(!app.backgroundActive(), "u19: cancelled");
+        app.onBack(); run(2);
+        // переключатель в окне диапазона; выключен - рендер на экране, как раньше
+        app.exportMenu(); run(3);
+        { Rect mi = widget("item:Видео MP4 (12 кадров)"); tap(mi.cx(), mi.cy()); }
+        run(3);
+        app.ui.rects.clear(); run(3);
+        CHECK(app.ui.rects.count("range:bg") == 1, "u19: toggle in the range window");
+        shot("19c_range");
+        { Rect tg = app.ui.rects["range:bg"]; tap(tg.r() - 20 * S, tg.cy()); }
+        CHECK(!app.settings.bgRender, "u19: toggle switches off");
+        job.clear(); ref.clear();
+        { Rect rb = app.ui.rects["range:render"]; tap(rb.cx(), rb.cy()); }
+        for (int i = 0; i < 4000 && app.exporting(); i++) run(1);
+        CHECK(job.empty() && ref.size() == 12, "u19: foreground path when off: %zu", ref.size());
+        app.loadSettings();
+        CHECK(!app.settings.bgRender, "u19: the switch is remembered");
+        app.settings.bgRender = true; app.saveSettings();
+        app.plat.bgStart = nullptr; app.plat.bgStatus = nullptr; app.plat.bgCancel = nullptr;
+        app.plat.videoBegin = nullptr; app.plat.videoFrame = nullptr; app.plat.videoEnd = nullptr;
+        app.onBack(); run(2);
+    };
+    if (std::getenv("U19_ONLY")) { u19(); printf(fails ? "FAILED %d\n" : "u19 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U18_ONLY")) { u18(); printf(fails ? "FAILED %d\n" : "u18 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U17_ONLY")) { u17(); printf(fails ? "FAILED %d\n" : "u17 tests OK\n", fails); return fails ? 1 : 0; }
     if (std::getenv("U16_ONLY")) { u16(); printf(fails ? "FAILED %d\n" : "u16 tests OK\n", fails); return fails ? 1 : 0; }
@@ -2394,7 +2505,7 @@ int main(int argc, char** argv) {
         }
     }
     miniUi();
-    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16(); u17(); u18();
+    u13(); u13mat(); u14(); u15(); u15mat(); u15scrub(); u16(); u17(); u18(); u19();
     {   // окно «Новый проект»: FPS, формат, длительность
         app.openNewProject(); run(3); shot("08k_new_project");
         CHECK(app.modalOpen(), "new project dialog opens");

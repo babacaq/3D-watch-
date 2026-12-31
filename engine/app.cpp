@@ -348,7 +348,7 @@ bool App::onBack() {
     if (settingsOpen_ && modal_.kind == Modal::None) { settingsOpen_ = false; return true; }
     if (libOpen_ && modal_.kind == Modal::None) { libOpen_ = false; return true; }
     if (modal_.kind != Modal::None) {
-        if (exp_.kind == Export::None) modal_ = Modal();
+        if (exp_.kind == Export::None && !bgActive_) modal_ = Modal();
         return true;
     }
     if (home_) return false;
@@ -487,6 +487,7 @@ void App::frame(double now) {
         scene.outMesh = (selBone_ < 0) ? selMesh_ : -1;
     }
     pollVideoJobs(now);
+    pollBackground(now);
 
     // события касаний: не больше одного фронта (нажатие/отпускание) за кадр
     while (!events_.empty()) {
@@ -536,9 +537,16 @@ void App::frame(double now) {
     if (exp_.kind == Export::None) scene.stepLivePhysics((float)frameF_, playing_ ? dt_ : 0.f);   // физика мешей: один шаг за кадр
     audioTick();
     syncMulti();
+    if (bgActive_) playing_ = false;
     if (!playing_ && exp_.kind == Export::None && scene.frame() != (float)(int)std::lround(frameF_)) scene.evaluate((float)(int)std::lround(frameF_));
 
-    renderViewport();
+    if (bgActive_) {   // пока идёт фоновый рендер, 3D-вид не рисуется: видеочип отдан рендеру
+        glBindFramebuffer(GL_FRAMEBUFFER, targetFbo_);
+        glViewport(0, 0, W_, H_);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(theme::bg.r, theme::bg.g, theme::bg.b, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    } else renderViewport();
 
     ui.begin(W_, H_, density_ * settings.uiScale, primary_, dt_);
     ui.blocked = modal_.kind != Modal::None || settingsOpen_ || libOpen_;
@@ -1597,7 +1605,7 @@ void App::startStillExport() {
     modal_.msg = std::to_string(scene.render.exportW) + "×" + std::to_string(scene.render.exportH) + ", проходов: " + std::to_string(scene.render.stillSamples);
 }
 
-void App::startVideoExport() { startVideoRange(scene.proj.frameStart, scene.proj.frameEnd, ""); }
+void App::startVideoExport() { exportVideo(scene.proj.frameStart, scene.proj.frameEnd); }
 
 // name пустой - «PrismLab_<время>.mp4»
 bool App::startVideoRange(int first, int last, const std::string& name) {
@@ -1630,6 +1638,7 @@ void App::finishExport(bool ok, const std::string& msg) {
     modal_ = Modal();
     renderer.freeStillTargets();
     lastExportInfo = msg;
+    lastExportOk_ = ok;
     toast(msg);
     if (video && batchAt_ >= 0 && batchAt_ < (int)batch_.size()) {   // очередь: следующий проект откроется в конце кадра
         if (ok) batchOk_++;

@@ -26,6 +26,10 @@ struct Platform {
     std::function<void(const std::string& wavPath)> videoAudio;  // звук сцены (WAV) для вклейки в видео; вызывается перед videoEnd
     std::function<void()> videoCancel;
     std::function<void(bool on)> keepScreenOn;   // не гасить экран, пока идёт рендер (необязательно)
+    // фоновый рендер (необязательно): запуск сервиса, ход "run\t<готово>\t<всего>" / "ok\t<текст>" / "fail\t<текст>", отмена
+    std::function<bool(const std::string& jobPath, int totalFrames, bool english)> bgStart;
+    std::function<std::string()> bgStatus;
+    std::function<void()> bgCancel;
     std::function<void(const std::string&)> toast;
     std::string appVersion;                               // версия сборки (из Android)
     std::function<void()> pickExportDir;                  // выбрать папку для экспорта (необязательно)
@@ -70,6 +74,7 @@ struct Settings {
     int timelineStyle = 0;      // 0 Prisma3D (синий клип), 1 Blender (ромбы и синий бегунок)
     int boneStyle = 2;          // вид костей: 0 пирамидки (Octahedral), 1 рамки (Custom Shapes), 2 линии (Stick), 3 скрыть
     bool boneLines = true;      // линии между костями (белые, X-Ray: видно сквозь меш)
+    bool bgRender = true;       // рендерить MP4 в фоне (при сворачивании)
     int shadowCascades = 3;     // качество теней: 1 каскад (быстро) или 3 каскада CSM
     int lang = 0;               // язык интерфейса: 0 русский, 1 English
     std::string font;           // файл шрифта в папке fonts (.pfont); пусто - встроенный Inter
@@ -208,7 +213,16 @@ public:
     std::string importNote_;   // что сообщить после импорта вместо «Модель добавлена»
     std::string takeImportNote() { std::string s; s.swap(importNote_); return s; }
     void startVideoExport();
-    bool exporting() const { return exp_.kind != Export::None; }
+    bool exporting() const { return exp_.kind != Export::None || bgActive_; }
+    // ---- фоновый рендер (app_bg.cpp) ----
+    bool exportVideo(int first, int last);            // в фоне или на экране, по настройке
+    bool backgroundActive() const { return bgActive_; }
+    void cancelBackgroundRender();
+    bool headlessOpen(const std::string& jobPath, std::string* err);  // фоновый процесс: открыть задание после initGL
+    bool headlessStep();                              // один кадр; false - рендер окончен
+    void headlessCancel();
+    void headlessProgress(int& done, int& total) const;
+    bool lastExportOk() const { return lastExportOk_; }
     Rect viewportRect() const { return rVP_; }
     int gizmoMode() const { return gizmoMode_; }
     std::string lastExportInfo;
@@ -640,6 +654,13 @@ private:
     Modal modal_;
     std::string toastMsg_;
     float toastT_ = 0;
+
+    bool startBackgroundRender(int first, int last);
+    void showBackgroundModal();
+    void pollBackground(double now);
+    bool bgActive_ = false, bgCancelSent_ = false, lastExportOk_ = false;
+    int bgDone_ = 0, bgTotal_ = 0;
+    double bgPollAt_ = -10;
 
     struct Export {
         enum Kind { None, Still, Video } kind = None;

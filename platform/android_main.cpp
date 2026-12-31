@@ -39,6 +39,7 @@ struct Host {
     jmethodID midVBegin = nullptr, midVFrame = nullptr, midVEnd = nullptr, midVCancel = nullptr, midVAudio = nullptr;
     jmethodID midPickDir = nullptr, midResetDir = nullptr, midDirName = nullptr;
     jmethodID midPickMedia = nullptr, midTakeMedia = nullptr;
+    jmethodID midBgStart = nullptr, midBgStatus = nullptr, midBgCancel = nullptr;
     std::string dirName;       // кэш названия папки экспорта
     double dirNameAt = -10;    // когда обновляли кэш (сек)
 };
@@ -80,6 +81,9 @@ bool attachJni(Host& a) {
     a.midDirName = a.env->GetMethodID(cls, "exportDirName", "()Ljava/lang/String;");
     a.midPickMedia = a.env->GetMethodID(cls, "pickMedia", "(I)V");
     a.midTakeMedia = a.env->GetMethodID(cls, "takeMediaResult", "()Ljava/lang/String;");
+    a.midBgStart = a.env->GetMethodID(cls, "bgStart", "(Ljava/lang/String;Ljava/lang/String;IZ)Z");
+    a.midBgStatus = a.env->GetMethodID(cls, "bgStatus", "()Ljava/lang/String;");
+    a.midBgCancel = a.env->GetMethodID(cls, "bgCancel", "()V");
     a.env->DeleteLocalRef(cls);
     if (clearExc(a.env)) return false;
     return true;
@@ -158,6 +162,28 @@ void setupPlatform(Host& a) {
         std::string r = jstr(h->env, js);
         h->env->DeleteLocalRef(js);
         return r;
+    };
+    p.bgStart = [h](const std::string& jobPath, int total, bool english) {
+        if (!h->env || !h->midBgStart) return false;
+        jstring jd = h->env->NewStringUTF(h->papp.plat.dataDir.c_str());
+        jstring jj = h->env->NewStringUTF(jobPath.c_str());
+        jboolean ok = h->env->CallBooleanMethod(h->app->activity->clazz, h->midBgStart, jd, jj, (jint)total, (jboolean)english);
+        h->env->DeleteLocalRef(jd);
+        h->env->DeleteLocalRef(jj);
+        return !clearExc(h->env) && ok;
+    };
+    p.bgStatus = [h]() -> std::string {
+        if (!h->env || !h->midBgStatus) return std::string();
+        jstring js = (jstring)h->env->CallObjectMethod(h->app->activity->clazz, h->midBgStatus);
+        if (clearExc(h->env) || !js) return std::string();
+        std::string r = jstr(h->env, js);
+        h->env->DeleteLocalRef(js);
+        return r;
+    };
+    p.bgCancel = [h]() {
+        if (!h->env || !h->midBgCancel) return;
+        h->env->CallVoidMethod(h->app->activity->clazz, h->midBgCancel);
+        clearExc(h->env);
     };
     p.videoBegin = [h](int w, int hh, int fps, int mbps, const std::string& name) {
         if (!h->env || !h->midVBegin) return false;

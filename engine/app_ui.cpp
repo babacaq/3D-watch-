@@ -2535,6 +2535,11 @@ void App::panelRender(const Rect& r) {
     Rect eb = row(46);
     if (ui.button(cell(eb, 0, 2), "Кадр PNG", 1, 15)) startStillExport();
     if (ui.button(cell(eb, 1, 2), "Видео MP4", 1, 15)) startVideoExport();
+    if (plat.bgStart) {
+        Rect tg = row(40);
+        if (ui.record) ui.rects["export:bg"] = tg;
+        if (ui.toggle(tg, "Рендерить в фоне (при сворачивании)", settings.bgRender)) saveSettings();
+    }
     {
         Rect gb = row(44);
         if (ui.button(gb, "Анимация скелета GLB (Godot 4)", 0, 14)) skeletalExportMenu();
@@ -3307,7 +3312,8 @@ void App::drawModal() {
         return;
     }
     if (modal_.kind == Modal::Progress) {
-        Rect card((W_ - cw) * 0.5f, H_ * 0.5f - 90 * S, cw, 190 * S);
+        const bool bg = bgActive_ && exp_.kind == Export::None;
+        Rect card((W_ - cw) * 0.5f, H_ * 0.5f - 90 * S, cw, (bg ? 222 : 190) * S);
         g.rect(card, theme::panel, 16 * S);
         g.stroke(card, theme::accent, 16 * S, 1.5f * S);
         ui.zone(card);
@@ -3321,12 +3327,22 @@ void App::drawModal() {
                 head = "Шот " + std::to_string(batchAt_ + 1) + " из " + std::to_string(batch_.size()) + ": " + std::to_string((int)(frac * 100.f)) + "%";
                 m = batch_[(size_t)batchAt_] + "  |  " + m;
             }
+        } else if (bg) {
+            frac = bgTotal_ > 0 ? clampf((float)bgDone_ / bgTotal_, 0.f, 1.f) : 0.f;
+            head = "Фоновый рендер: " + std::to_string((int)(frac * 100.f)) + "%";
+            m = bgCancelSent_ ? std::string("Останавливаю…") : "Кадр " + std::to_string(std::min(bgDone_ + 1, std::max(1, bgTotal_))) + " из " + std::to_string(bgTotal_);
         } else frac = jobPurpose_ >= 0 ? jobFrac_ : 0.5f;
         ui.label(Rect(card.x + 16 * S, card.y + 12 * S, card.w - 32 * S, 36 * S), head, 17, theme::text, 0);
         ui.label(Rect(card.x + 16 * S, card.y + 54 * S, card.w - 32 * S, 24 * S), m, 13, theme::textDim, 0);
         Rect bar(card.x + 16 * S, card.y + 88 * S, card.w - 32 * S, 12 * S);
         g.rect(bar, theme::widget, 6 * S);
         g.rect(Rect(bar.x, bar.y, bar.w * frac, bar.h), theme::accent, 6 * S);
+        if (bg) {
+            ui.label(Rect(card.x + 16 * S, card.y + 108 * S, card.w - 32 * S, 40 * S), "Можно свернуть приложение или выключить экран. Прогресс есть в уведомлении.", 11, theme::textDim, 0);
+            Rect cb(card.x + 16 * S, card.b() - 56 * S, card.w - 32 * S, 44 * S);
+            if (ui.record) ui.rects["bg:cancel"] = cb;
+            if (ui.button(cb, "Отмена", 2, 14)) cancelBackgroundRender();
+        }
         if (exp_.kind == Export::Video) {
             if (ui.button(Rect(card.x + 16 * S, card.b() - 56 * S, card.w - 32 * S, 44 * S), "Отмена", 2, 14)) {
                 if (plat.videoCancel) plat.videoCancel();
