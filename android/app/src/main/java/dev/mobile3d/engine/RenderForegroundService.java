@@ -50,11 +50,24 @@ public class RenderForegroundService extends Service {
     private boolean finished = false;
     private int total = 1;
     private long lastNotifyAt = 0, lastStatusAt = 0;
+    private volatile int framesDone = 0;
+
+    /** Пока процесс жив, раз в 2 с обновляет файл состояния: по этому окно приложения видит, что рендер идёт. */
+    private final Runnable heartbeat = new Runnable() {
+        @Override
+        public void run() {
+            synchronized (RenderForegroundService.this) {
+                if (finished || worker == null) return;
+                writeStatus(RenderForegroundService.this, "run\t" + framesDone + "\t" + total);
+            }
+            main.postDelayed(this, 2000);
+        }
+    };
 
     private native String nativeRender(String dataDir, String jobPath);
 
     // ---------------------------------------------------------------- файл состояния (общий для двух процессов)
-    static void writeStatus(Context ctx, String line) {
+    static synchronized void writeStatus(Context ctx, String line) {
         try {
             File tmp = new File(ctx.getFilesDir(), STATUS_FILE + "." + android.os.Process.myPid());
             try (FileOutputStream os = new FileOutputStream(tmp)) {
@@ -79,6 +92,11 @@ public class RenderForegroundService extends Service {
         }
     }
 
+    /** Когда файл состояния обновлялся в последний раз (мс), 0 - файла нет. */
+    static long statusTime(Context ctx) {
+        return new File(ctx.getFilesDir(), STATUS_FILE).lastModified();
+    }
+
     static void clearStatus(Context ctx) {
         new File(ctx.getFilesDir(), STATUS_FILE).delete();
     }
@@ -101,10 +119,29 @@ public class RenderForegroundService extends Service {
     public IBinder onBind(Intent intent) { return null; }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        // необработанная ошибка Java в этом процессе попадёт в журнал рендера
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            RenderDiag.log(this, "необработанная ошибка в потоке " + t.getName(), e);
+            if (previous != null) previous.uncaughtException(t, e);
+        });
+        RenderDiag.log(this, "сервис создан, pid " + android.os.Process.myPid());
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        RenderDiag.log(this, "телефон просит освободить память, уровень " + level);
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_CANCEL.equals(action)) {
             cancelRequested = true;
+            RenderDiag.log(this, "нажата отмена");
             if (worker == null) {  // отменять уже нечего: закрываем зависшее состояние
                 String s = readStatus(this);
                 if (s != null && s.startsWith("run")) writeStatus(this, "fail\t" + text("Экспорт отменён", "Export cancelled"));
@@ -127,6 +164,7 @@ public class RenderForegroundService extends Service {
         english = intent.getBooleanExtra(EXTRA_ENGLISH, false);
         total = Math.max(1, intent.getIntExtra(EXTRA_TOTAL, 1));
         createChannels();
+        RenderDiag.log(this, "команда запуска, кадров " + total);
         if (!goForeground()) {
             finished = true;
             writeStatus(this, "fail\t" + text("Android не дал запустить фоновый сервис", "Android refused to start the background service"));
@@ -139,6 +177,7 @@ public class RenderForegroundService extends Service {
         final String jobPath = intent.getStringExtra(EXTRA_JOB);
         worker = new Thread(null, () -> render(dataDir, jobPath), "prism-render", 8L << 20);
         worker.start();
+        main.postDelayed(heartbeat, 2000);
         return START_NOT_STICKY;
     }
 
@@ -146,8 +185,11 @@ public class RenderForegroundService extends Service {
     @Override
     public void onTimeout(int startId, int fgsType) {
         cancelRequested = true;
-        finished = true;
-        writeStatus(this, "fail\t" + text("Android остановил рендер: закончился лимит фоновой работы", "Android stopped the render: background time limit"));
+        RenderDiag.log(this, "onTimeout, тип " + fgsType);
+        synchronized (this) {
+            finished = true;
+            writeStatus(this, "fail\t" + text("Android остановил рендер: закончился лимит фоновой работы", "Android stopped the render: background time limit"));
+        }
         releaseWakeLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
@@ -156,6 +198,7 @@ public class RenderForegroundService extends Service {
     @Override
     public void onDestroy() {
         cancelRequested = true;
+        RenderDiag.log(this, "сервис остановлен, finished=" + finished);
         releaseWakeLock();
         super.onDestroy();
         // Следующий рендер начнётся в чистом процессе (свежие настройки, папка экспорта и графика).
@@ -167,11 +210,14 @@ public class RenderForegroundService extends Service {
     private void render(String dataDir, String jobPath) {
         String result;
         try {
+            RenderDiag.log(this, "загрузка библиотеки");
             System.loadLibrary("prismlab");
+            RenderDiag.log(this, "библиотека загружена, создаётся кодер и графика");
             video = new VideoExporter(this, new ExportDir(this));
             result = nativeRender(dataDir == null ? "" : dataDir, jobPath == null ? "" : jobPath);
         } catch (Throwable e) {
             android.util.Log.e("PrismLab", "background render failed", e);
+            RenderDiag.log(this, "ошибка фонового рендера", e);
             result = "fail\t" + text("Фоновый рендер остановился из-за ошибки", "The background render stopped with an error");
         }
         Uri saved = null;
@@ -186,9 +232,12 @@ public class RenderForegroundService extends Service {
 
     private void finish(String result, Uri uri) {
         if (finished) return;
-        finished = true;
         boolean ok = result.startsWith("ok\t");
-        writeStatus(this, result);
+        RenderDiag.log(this, "итог: " + result.replace('\t', ' '));
+        synchronized (this) {
+            finished = true;
+            writeStatus(this, result);
+        }
         releaseWakeLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         if (!cancelRequested || ok) notifyDone(ok, result.substring(result.indexOf('\t') + 1), uri);
@@ -202,13 +251,17 @@ public class RenderForegroundService extends Service {
     public void videoAudio(String wavPath) { video.attachAudio(wavPath); }
     public void videoCancel() { video.cancel(); }
     public boolean isCancelled() { return cancelRequested; }
+    public void onStage(String line) { RenderDiag.log(this, line); }
 
     public void onProgress(int done, int all) {
         total = Math.max(1, all);
+        framesDone = done;
         long now = SystemClock.elapsedRealtime();
         if (now - lastStatusAt >= 250) {
             lastStatusAt = now;
-            writeStatus(this, "run\t" + done + "\t" + total);
+            synchronized (this) {
+                if (!finished) writeStatus(this, "run\t" + done + "\t" + total);
+            }
         }
         // Android отбрасывает слишком частые обновления уведомлений: не чаще раза в 0,7 с
         if (now - lastNotifyAt >= 700 || done >= total) {
@@ -272,16 +325,20 @@ public class RenderForegroundService extends Service {
         if (Build.VERSION.SDK_INT >= 35) {
             try {
                 startForeground(ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING);
+                RenderDiag.log(this, "foreground: mediaProcessing");
                 return true;
             } catch (Throwable e) {
                 android.util.Log.w("PrismLab", "mediaProcessing refused, trying dataSync", e);
+                RenderDiag.log(this, "mediaProcessing отклонён", e);
             }
         }
         try {
             startForeground(ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            RenderDiag.log(this, "foreground: dataSync");
             return true;
         } catch (Throwable e) {
             android.util.Log.e("PrismLab", "startForeground failed", e);
+            RenderDiag.log(this, "startForeground не удался", e);
             return false;
         }
     }

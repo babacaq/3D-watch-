@@ -68,13 +68,23 @@ std::string run(JNIEnv* env, jobject service, const std::string& dataDir, const 
     const jmethodID midCancel = env->GetMethodID(cls, "videoCancel", "()V");
     const jmethodID midCancelled = env->GetMethodID(cls, "isCancelled", "()Z");
     const jmethodID midProgress = env->GetMethodID(cls, "onProgress", "(II)V");
+    const jmethodID midStage = env->GetMethodID(cls, "onStage", "(Ljava/lang/String;)V");
     env->DeleteLocalRef(cls);
     if (threw(env)) return "fail\tВнутренняя ошибка фонового рендера";
+    // этапы пишутся в журнал: по нему видно, где рендер остановился (только ASCII и кириллица из BMP)
+    const auto stage = [=](const std::string& line) {
+        jstring js = env->NewStringUTF(line.c_str());
+        env->CallVoidMethod(service, midStage, js);
+        env->DeleteLocalRef(js);
+        threw(env);
+    };
 
     const int kW = 540, kH = 960;   // размер pbuffer не влияет на видео: кадры рисуются в свои буферы нужного разрешения
     Offscreen gl;                   // объявлен раньше приложения: удаляется после него
     if (!gl.open(kW, kH)) return "fail\tНе удалось создать OpenGL-контекст для фона";
 
+    const auto glText = [](GLenum what) { const GLubyte* s = glGetString(what); return std::string(s ? (const char*)s : "?"); };
+    stage("EGL готов: " + glText(GL_RENDERER) + ", " + glText(GL_VERSION));
     auto app = std::make_unique<App>();
     app->plat.dataDir = dataDir;
     app->plat.videoBegin = [=](int w, int h, int fps, int mbps, const std::string& name) {
@@ -106,16 +116,21 @@ std::string run(JNIEnv* env, jobject service, const std::string& dataDir, const 
     };
 
     if (!app->initGL(kW, kH, 2.f)) return "fail\tНе удалось запустить OpenGL ES 3.0 в фоне";
+    stage("графика движка готова, открывается проект");
     std::string out, err;
     if (!app->headlessOpen(jobPath, &err)) {
         out = "fail\t" + err;
     } else {
+        stage("проект открыт, объектов " + std::to_string(app->scene.objects.size()));
+        int logged = 0;
         for (;;) {
             const bool stop = env->CallBooleanMethod(service, midCancelled);
             if (threw(env) || stop) { app->headlessCancel(); break; }
             if (!app->headlessStep()) break;
             int done = 0, total = 0;
             app->headlessProgress(done, total);
+            // первые кадры по одному, дальше каждый десятый
+            if (done != logged && (done <= 3 || done % 10 == 0)) { logged = done; stage("кадр " + std::to_string(done) + " из " + std::to_string(total)); }
             env->CallVoidMethod(service, midProgress, (jint)done, (jint)total);
             threw(env);
         }

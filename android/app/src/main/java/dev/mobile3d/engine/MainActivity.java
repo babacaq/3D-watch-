@@ -156,6 +156,7 @@ public class MainActivity extends NativeActivity {
     /** Из C++: запустить фоновый рендер (RenderForegroundService) по файлу задания. */
     public boolean bgStart(String dataDir, String jobPath, int total, boolean english) {
         try {
+            RenderDiag.start(this, "версия " + appVersion() + ", кадров " + total);
             RenderForegroundService.writeStatus(this, "run\t0\t" + total);
             bgStartedAt = SystemClock.elapsedRealtime();
             Intent i = new Intent(this, RenderForegroundService.class).setAction(RenderForegroundService.ACTION_START)
@@ -166,6 +167,7 @@ public class MainActivity extends NativeActivity {
             startForegroundService(i);
         } catch (Throwable e) {
             android.util.Log.e("PrismLab", "cannot start the render service", e);
+            RenderDiag.log(this, "сервис не запустился", e);
             RenderForegroundService.clearStatus(this);
             return false;
         }
@@ -186,12 +188,29 @@ public class MainActivity extends NativeActivity {
             // процесс рендера мог убить телефон: проверяем, что он жив (на запуск даём 15 секунд)
             if (now - bgStartedAt < 15000 || now - bgCheckedAt < 2000) return s;
             bgCheckedAt = now;
+            // живой процесс обновляет файл каждые 2 с; список процессов - запасная проверка
+            if (System.currentTimeMillis() - RenderForegroundService.statusTime(this) < 10000) return s;
             if (RenderForegroundService.processAlive(this)) return s;
             String again = RenderForegroundService.readStatus(this);  // вдруг он только что дописал итог
-            s = (again != null && !again.startsWith("run")) ? again : "fail\tФоновый рендер прерван системой";
+            if (again != null && !again.startsWith("run")) {
+                s = again;
+            } else {
+                String[] r = RenderDiag.report(this, "Процесс рендера пропал без результата. Последнее состояние: " + s.replace('\t', ' '));
+                s = "fail\tФоновый рендер прерван: " + r[0] + "." + saveReport(r[1]);
+            }
+        } else if (s.startsWith("fail") && !s.contains("отмен") && !s.contains("cancel")) {
+            String[] r = RenderDiag.report(this, "Сервис сообщил об ошибке: " + s.replace('\t', ' '));
+            s = s + (s.endsWith(".") ? "" : ".") + saveReport(r[1]);
         }
         RenderForegroundService.clearStatus(this);
         return s;
+    }
+
+    /** Отчёт о неудачном рендере - в выбранную папку экспорта или в Загрузки/PrismLab. Возвращает приписку для окна. */
+    private String saveReport(String text) {
+        String name = "PrismLab_report_" + new java.text.SimpleDateFormat("HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".txt";
+        boolean ok = saveFile(name, text.getBytes(java.nio.charset.StandardCharsets.UTF_8), "text/plain");
+        return ok ? " Отчёт сохранён: " + name + " (Загрузки/PrismLab или папка экспорта)" : "";
     }
 
     /** Из C++: отменить фоновый рендер. */
